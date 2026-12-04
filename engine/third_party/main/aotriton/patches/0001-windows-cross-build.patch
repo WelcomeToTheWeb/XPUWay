@@ -1,0 +1,35 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -96,9 +96,22 @@
+ endif()
+ 
+ find_package(Python3 ${AOTRITON_MIN_PYTHON} COMPONENTS Interpreter REQUIRED)
++# AOTRITON_HIP_WINDOWS: a cross build for Windows gives HIP's headers (include/) and an import library of the HIP
++# runtime (lib/amdhip64.lib) in this folder; hip::host and hip::amdhip64 are made of them, as hip's CMake package for
++# Linux would not do
++set(AOTRITON_HIP_WINDOWS "" CACHE PATH "Windows: HIP's headers and import library (a cross build)")
++if(AOTRITON_HIP_WINDOWS)
++  add_library(hip::host INTERFACE IMPORTED)
++  set_target_properties(hip::host PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${AOTRITON_HIP_WINDOWS}/include"
++                        INTERFACE_COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__")
++  add_library(hip::amdhip64 UNKNOWN IMPORTED)
++  set_target_properties(hip::amdhip64 PROPERTIES IMPORTED_LOCATION "${AOTRITON_HIP_WINDOWS}/lib/amdhip64.lib"
++                        INTERFACE_LINK_LIBRARIES hip::host)
++else()
+ # Sets ROCM_PATH and CMAKE_PREFIX_PATH (env, then `rocm-sdk`, then /opt/rocm),
+ # then find_package(hip REQUIRED).
+ include(cmake/LoadHIP.cmake)
++endif()
+ 
+ set(VENV_DIR "${CMAKE_CURRENT_BINARY_DIR}/venv" CACHE STRING "Virtual Environment Directory")
+ option(AOTRITON_NO_PYTHON "Disable python binding build" OFF)
+@@ -359,7 +372,7 @@
+ 
+ set(ENV{VIRTUAL_ENV} "${VENV_DIR}")
+ message("VENV_DIR ${VENV_DIR}")
+-if(WIN32)
++if(CMAKE_HOST_WIN32)   # the build machine's venv (a cross build's is Linux's)
+   set(VENV_REL_PYTHON "Scripts/python")
+   set(VENV_REL_TRITON "triton/_C/libtriton.pyd")
+ else()

@@ -1,0 +1,80 @@
+{
+  "exe": "@RELEASE_QWEN4@/engine/strata",
+  "args": [
+    "--pack",
+    "@PACKS@/MODEL",
+    "--native",
+    "@MODELS@/MODEL.gguf",
+    "--ple-gguf",
+    "@MODELS@/MODEL.gguf",
+    "--expert-profile-save",
+    "@STATE@/expert-profile-template-qwen4-35b-a3b.bin",
+    "--expert-cache",
+    "auto",
+    "--spec",
+    "4",
+    "--mtp",
+    "@PACKS@/MODEL/mtp-rt",
+    "--prefill",
+    "4096",
+    "--max-context",
+    "131072",
+    "--kv",
+    "int8",
+    "--kv-resident",
+    "0",
+    "--mmap-experts",
+    "--resident-budget-gib",
+    "10",
+    "--vram-reserve-mib",
+    "512",
+    "--pool-workers",
+    "13",
+    "--conversation-cache-mib",
+    "2048",
+    "--conversation-cache-slots",
+    "4",
+    "--conversation-cache-min-tokens",
+    "4096",
+    "--conversation-save",
+    "@STATE@/conv-save-template-qwen4-35b-a3b",
+    "--conversation-save-mib",
+    "8192",
+    "--vision"
+  ],
+  "parallel": 2,
+  "cwd": "@XPUWAY@/configs/template-qwen4-35b-a3b",
+  "tokenizer": "@XPUWAY@/configs/template-qwen4-35b-a3b/tokenizer",
+  "model_name": "template-qwen4-35b-a3b",
+  "log": "@STATE@/template-qwen4-35b-a3b.engine.log",
+  "env": {
+    "STRATA_PIPED_MTP": "0",
+    "STRATA_PREFILL_MMQ": "0",
+    "STRATA_YIELDS_MAX": "2",
+    "STRATA_YIELD_AFTER_S": "0"
+  },
+  "sampling": {
+    "temperature": 1
+  },
+  "reasoning_close_retry": true,
+  "xpuway": {
+    "description": "built-in template: Qwen4-35B-A3B on one card, 128K x 2, MTP drafts",
+    "server_env": {
+      "STRATA_ADMIT_SHORT_FIRST": "0",
+      "STRATA_YIELD_SHORT_FIRST": "1",
+      "STRATA_YIELDS_MAX": "2",
+      "STRATA_YIELD_AFTER_S": "0",
+      "STRATA_ADMIT_FRESH": "1",
+      "XESTRATA_YIELD_DRAIN": "1"
+    },
+    "port": 32123,
+    "network": false
+  },
+  "template": {
+    "families": [
+      "qwen4-35b-unsloth",
+      "qwen4-35b-atomicchat"
+    ],
+    "arch": "qwen"
+  }
+}

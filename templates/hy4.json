@@ -1,0 +1,71 @@
+{
+  "exe": "@RELEASE@/engine/strata",
+  "args": [
+    "--native",
+    "@MODELS@/MODEL.gguf",
+    "--max-context",
+    "262144",
+    "--layer-split",
+    "23",
+    "--split-device",
+    "@CARD1@",
+    "--vram-reserve-mib",
+    "512",
+    "--no-pcie-split",
+    "--adapt-every",
+    "0",
+    "--prefill-cpu-share",
+    "0",
+    "--mtp-gguf",
+    "@MODELS@/MODEL-mtp.gguf",
+    "--spec",
+    "3",
+    "--conversation-cache-mib",
+    "4096",
+    "--conversation-cache-slots",
+    "4",
+    "--reply-checkpoint-every",
+    "128",
+    "--prompt-cache",
+    "3"
+  ],
+  "cwd": "@XPUWAY@/configs/template-hy4",
+  "tokenizer": "@XPUWAY@/configs/template-hy4/tokenizer",
+  "model_name": "template-hy4",
+  "log": "@STATE@/template-hy4.engine.log",
+  "env": {
+    "ONEAPI_DEVICE_SELECTOR": "level_zero:0,1",
+    "STRATA_P41_COMPLEMENT_HEADROOM_GIB": "24",
+    "XEMAYA_HY4FLASH_CHUNK": "1024",
+    "XEMAYA_PROMPT_HEAD": "0",
+    "STRATA_P41_PIPE_NOCPU": "1",
+    "STRATA_P41_DIRECT_PINNED": "1",
+    "XEMAYA_SERVE_YIELD": "1"
+  },
+  "layer_split": "23",
+  "xpuway": {
+    "description": "built-in template: Hy4-Flash, two 32 GB cards (layer split 23), MTP drafter, one chat at a time",
+    "server_env": {
+      "STRATA_ADMIT_SHORT_FIRST": "0",
+      "STRATA_YIELD_SHORT_FIRST": "1",
+      "STRATA_YIELDS_MAX": "2",
+      "STRATA_YIELD_AFTER_S": "0",
+      "STRATA_SOLO_YIELD": "1"
+    },
+    "port": 32123,
+    "network": false
+  },
+  "template": {
+    "families": [
+      "hy4-maya"
+    ],
+    "arch": "hy4",
+    "one_card": {
+      "drop": [
+        "--layer-split",
+        "--split-device"
+      ],
+      "args": {}
+    }
+  }
+}

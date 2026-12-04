@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors -->
+  <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22e5f0"/><stop offset=".55" stop-color="#8b93ff"/><stop offset="1" stop-color="#ff6ee7"/></linearGradient></defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0d1236"/>
+  <g stroke="url(#g)" stroke-width="3" stroke-linecap="round" fill="none">
+    <path d="M14 22h-6M14 32h-6M14 42h-6M56 22h-6M56 32h-6M56 42h-6M22 14v-6M32 14v-6M42 14v-6M22 56v-6M32 56v-6M42 56v-6"/>
+    <rect x="14" y="14" width="36" height="36" rx="6"/>
+  </g>
+  <path d="M23 23l18 18M41 23L23 41" stroke="url(#g)" stroke-width="5" stroke-linecap="round"/>
+</svg>

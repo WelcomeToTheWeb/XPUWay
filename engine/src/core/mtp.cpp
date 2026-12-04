@@ -1,0 +1,1581 @@
+// SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// src/core/mtp.cpp - see include/strata/core/mtp.hpp.
+#include "strata/core/mtp.hpp"
+#include "strata/kernels/draft_head.hpp"
+#include "strata/core/coupled_draft.hpp"
+#include "strata/core/on_device.hpp"
+#include "strata/core/progress.hpp"
+
+#include "strata/core/native_head.hpp"
+#include "strata/platform/memory.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cpu/expert.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/gr.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/core/runtime.hpp"
+#include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/native_router.hpp"
+#include "strata/kernels/ngram.hpp"
+#include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_split_attn.hpp"
+#include "strata/kernels/quantize_act.hpp"
+#include "strata/kernels/rope.hpp"
+#include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/sampler.hpp"
+#include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/platform/env.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <fstream>
+#include <immintrin.h>
+#include <new>
+#include <sstream>
+#include <vector>
+
+namespace strata::core {
+namespace {
+
+constexpr float EPS = 1e-6f;
+
+// STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
+bool mtp_catchup_all() {
+    static const bool on = [] {
+        const char* v = strata::env_get("MTP_CATCHUP_ALL");
+        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+constexpr int GGML_Q8_0 = 8;
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+struct Bump {
+    uint8_t* base = nullptr;
+    uint64_t used = 0;
+    template <typename T> T* take(uint64_t n) {
+        T* p = base ? reinterpret_cast<T*>(base + used) : nullptr;
+        used += (n * sizeof(T) + 255) & ~255ull;
+        return p;
+    }
+};
+
+bool mapped(size_t bytes, void** h, void** d) {
+    if (!strata::gpu::alloc_host(h, bytes)) return false;
+    std::memset(*h, 0, bytes);
+    return strata::gpu::device_pointer(d, *h);
+}
+
+strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
+    strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
+    s.n_head = g.n_head;
+    s.n_head_kv = g.n_head_kv;
+    s.head_dim = g.head_dim;
+    s.idx_n_head = g.idx_q_heads;
+    s.idx_dim = g.idx_key_dim;
+    return s;
+}
+
+// 64-bit seek/tell on a `FILE*`: `fseek`/`ftell` take a 32-bit `long` on Windows and would wrap past 2 GiB.
+#if defined(_WIN32)
+#define STRATA_FILE_SEEK64(f, o, w) _fseeki64((f), (long long) (o), (w))
+#define STRATA_FILE_TELL64(f) _ftelli64(f)
+#else
+#define STRATA_FILE_SEEK64(f, o, w) fseeko((f), (off_t) (o), (w))
+#define STRATA_FILE_TELL64(f) ftello(f)
+#endif
+
+bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+    // Read the dense blob in large chunks through fread.
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    // A `FILE*` has no destructor and the short-read path below returns early: the guard closes on every path.
+    struct Closer {
+        FILE* f;
+        ~Closer() { if (f != nullptr) std::fclose(f); }
+    } closer{f};
+    if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
+    const long long n = (long long) STRATA_FILE_TELL64(f);
+    if (n < 0 || STRATA_FILE_SEEK64(f, 0, SEEK_SET) != 0) return false;
+#if !defined(_WIN32)
+    strata::platform::advise_willneed(fileno(f), 0, (uint64_t) n);
+#endif
+    out.resize((size_t) n);
+    return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
+}
+
+}  // namespace
+
+MtpDrafter::~MtpDrafter() {
+    if (cs_) strata::gpu::stream_sync(cs_);
+    for (auto& e : prefill_exec_) if (e) strata::gpu::graph_destroy(e);
+    for (auto& e : prefill_dev_exec_) if (e) strata::gpu::graph_destroy(e);
+    if (pf_dev_) strata::gpu::free(pf_dev_);
+    if (pf_ev_) strata::gpu::event_destroy(pf_ev_);
+    if (pf_host_) strata::gpu::free(pf_host_);
+    for (auto& e : round_exec_) if (e) strata::gpu::graph_destroy(e);
+    for (auto& e : step_exec_) if (e) strata::gpu::graph_destroy(e);
+    for (auto& e : round_exec_c_) if (e) strata::gpu::graph_destroy(e);
+    for (auto& e : step_exec_c_) if (e) strata::gpu::graph_destroy(e);
+    if (cparams_) strata::gpu::free(cparams_);
+    if (cring_) strata::gpu::free(cring_);
+    if (dinv_) strata::gpu::free(dinv_);
+    if (cscratch_) strata::gpu::free(cscratch_);
+    if (h_cparams_) strata::gpu::free(h_cparams_);
+    if (h_chist_) strata::gpu::free(h_chist_);
+    if (ev_chain_) strata::gpu::event_destroy(ev_chain_);
+    for (strata::gpu::Event* e : ev_step_) if (e) strata::gpu::event_destroy(e);
+    if (h_force_) strata::gpu::free(h_force_);
+    if (cs_) strata::gpu::stream_destroy(cs_);
+    if (side_) strata::gpu::stream_destroy(side_);
+    if (owns_weights_ && dense_) strata::gpu::free(dense_);
+    if (owns_weights_ && experts_) strata::gpu::free(experts_);
+    if (state_arena_) strata::gpu::free(state_arena_);
+    if (arena_) strata::gpu::free(arena_);
+    if (head_logits_) strata::gpu::free(head_logits_);
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_};
+    for (void* h : hosts) if (h) strata::gpu::free(h);
+}
+
+void MtpDrafter::release() {
+    this->~MtpDrafter();
+    new (this) MtpDrafter();
+}
+
+void MtpDrafter::release_weights(bool keep_head) {
+    if (dense_ == nullptr) return;
+    const OnDevice on_device(device_);
+    if (cs_) strata::gpu::stream_sync(cs_);
+    if (side_) strata::gpu::stream_sync(side_);
+    for (strata::gpu::Graph** arr : {prefill_exec_, prefill_dev_exec_, round_exec_, step_exec_, round_exec_c_, step_exec_c_})
+        for (int i = 0; i < 9; ++i)
+            if (arr[i]) { strata::gpu::graph_destroy(arr[i]); arr[i] = nullptr; }
+    auto drop = [](auto*& p) {
+        if (p) strata::gpu::free(p);
+        p = nullptr;
+    };
+    drop(pf_dev_);
+    drop(pf_host_);
+    drop(cparams_);
+    drop(cring_);
+    drop(dinv_);
+    drop(cscratch_);
+    drop(h_cparams_);
+    drop(h_chist_);
+    drop(h_force_);
+    drop(arena_);
+    drop(head_logits_);
+    if (owns_weights_) {
+        drop(dense_);
+        drop(experts_);
+    }
+    dense_ = nullptr;
+    experts_ = nullptr;
+    drop(h_tok_);
+    drop(h_step_);
+    drop(h_pos_);
+    drop(h_row_);
+    drop(h_out_);
+    drop(h_prob_);
+    if (pf_ev_) { strata::gpu::event_destroy(pf_ev_); pf_ev_ = nullptr; }
+    if (ev_chain_) { strata::gpu::event_destroy(ev_chain_); ev_chain_ = nullptr; }
+    for (strata::gpu::Event*& e : ev_step_)
+        if (e) { strata::gpu::event_destroy(e); e = nullptr; }
+    int2_.reset();
+    if (!keep_head) {
+        subset_.reset();
+        dhead_ = nullptr;
+        dvocab_ = nullptr;
+    }
+    tensors_.clear();
+}
+
+const float* MtpDrafter::f32(const char* name) const {
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "f32") return (const float*) (dense_ + t.off);
+    return nullptr;
+}
+const uint16_t* MtpDrafter::bf16(const char* name) const {
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "bf16") return (const uint16_t*) (dense_ + t.off);
+    return nullptr;
+}
+int MtpDrafter::q8_type(const char* name) const {
+    for (const auto& t : tensors_)
+        if (t.name == name && t.kind == "q8_0") return t.q8_rows ? (int) strata::kernels::kNativeQ8Rows : GGML_Q8_0;
+    return GGML_Q8_0;
+}
+
+const void* MtpDrafter::q8(const char* name) const {
+    for (const auto& t : tensors_) if (t.name == name && t.kind == "q8_0") return dense_ + t.off;
+    return nullptr;
+}
+
+bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
+                      int64_t window, const MtpDrafter* shared) {
+    device_ = current_device();   // with a layer split, the last stage's GPU (OnDevice)
+    g_ = &g;
+    ss_ = &ss;
+    max_t_ = max_t;
+    rt_dir_ = rt_dir;
+    if (max_t < 1 || max_t > strata::kernels::kVerifyNarrowT) { err = "mtp: max_t out of range"; return false; }
+    if (shared != nullptr) {   // --batch-mtp: a slot's drafter on the main one's weights
+        if (shared->device_ != device_ || shared->g_ != &g || shared->dense_ == nullptr || shared->experts_ == nullptr ||
+            shared->rt_dir_ != rt_dir) {
+            err = "mtp: incompatible shared weights";
+            return false;
+        }
+        dense_ = shared->dense_;
+        experts_ = shared->experts_;
+        experts_host_ = shared->experts_host_;
+        tensors_ = shared->tensors_;
+        owns_weights_ = false;
+        owns_draft_head_ = false;
+    }
+    // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
+    // them apart from the rest of the stage is what makes the next regression visible.
+    const auto t_files = std::chrono::steady_clock::now();
+    // ---- the index and the dense weights
+    if (shared == nullptr) {
+        std::ifstream idx(rt_dir + "/dense.txt");
+        if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
+        std::string line;
+        while (std::getline(idx, line)) {
+            if (line.empty()) continue;
+            std::istringstream is(line);
+            Tensor t;
+            is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
+            if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
+            tensors_.push_back(t);
+        }
+        std::vector<uint8_t> blob;
+        if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
+        if (!strata::gpu::alloc_device((void**) &dense_, blob.size())) {
+            size_t free_bytes = 0, total_bytes = 0;
+            const bool info = strata::gpu::mem_info(&free_bytes, &total_bytes);
+            err = "mtp: dense weights allocation failed (" + std::string(strata::gpu::last_error()) +
+                  "), requested " + std::to_string(blob.size() >> 20) + " MiB, device free " +
+                  (info ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
+            return false;
+        }
+        strata::gpu::copy(dense_, blob.data(), blob.size());
+        vram_ += blob.size();
+        // The projections native_mmvq reads go into kNativeQ8Rows' layout (each row's values, then its scales: every
+        // load 32-bit aligned), as the main layers' Q8_0 matrices do at load: the Q8_0 blocks' 2-byte alignment read
+        // 2560 x 10240 at 176 us a call against 34 in the rows layout (B70, 2026-10-24).  The same values reach the
+        // same dot in the same order, so the drafts are the same.  The prompt path's MTP pass reads four of them too,
+        // with the type tensor_q8_type gives (its dequantization knows the layout).  The shared expert's matrices
+        // too: its kernel reads them through native_mmvq.
+        {
+            static const char* const rows_names[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.k_proj.weight",
+                                                     "self_attn.v_proj.weight", "self_attn.q_proj.weight",
+                                                     "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
+                                                     "mlp.shared_expert.up_proj.weight",
+                                                     "mlp.shared_expert.down_proj.weight"};
+            void* const cs0 = &Runtime::get().compute();
+            for (Tensor& t : tensors_) {
+                if (t.kind != "q8_0" || t.cols > INT_MAX || t.rows > INT_MAX ||
+                    !strata::kernels::native_q8_0_rows_ok((int) t.cols))
+                    continue;
+                bool wanted = false;
+                for (const char* n : rows_names) wanted = wanted || t.name == n;
+                if (!wanted) continue;
+                strata::kernels::native_q8_0_to_rows(dense_ + t.off, (int) t.cols, (int) t.rows, cs0);
+                t.q8_rows = true;
+            }
+            Runtime::get().finish(Runtime::get().compute());
+        }
+    }
+    // ---- the 512 routed experts, one blob each
+    if (shared == nullptr) {
+        const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+        FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
+        if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
+        struct Closer {
+            FILE* f;
+            ~Closer() { if (f != nullptr) std::fclose(f); }
+        } closer{f};
+        if (!strata::gpu::alloc_device((void**) &experts_, bytes)) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+#if !defined(_WIN32)
+        strata::platform::advise_willneed(fileno(f), 0, bytes);
+#endif
+        std::vector<uint8_t> chunk(64u << 20);
+        for (uint64_t off = 0; off < bytes;) {
+            const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+            if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+            strata::gpu::copy(experts_ + off, chunk.data(), n);
+            off += n;
+        }
+        vram_ += bytes;
+    }
+    const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
+                              "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
+                              "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
+    for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
+
+    // ---- the layer's own K/V (dense attention: no indexer state is read)
+    const strata::kernels::QsaShapes s = shapes_of(g);
+    const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
+    // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
+    // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
+    // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
+    // Without a window shorter than the context there is no ring, and the K/V stays whole in VRAM: ring 0 would
+    // plan the main layers' streamed map, whose blocks only kv_stream_resolve makes resident, and the drafter
+    // never resolves.
+    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : -1;
+    // K8V4 never applies to the drafter (its attention paths take whole formats only): under --kv k8v4 its state is
+    // plain INT8, whatever ring shape it takes (upstream 2aa8f72)
+    const bool kv_hybrid_was = qsa_kv_hybrid(), kv_int8_was = qsa_kv_int8();
+    qsa_set_kv_hybrid(false);
+    if (kv_hybrid_was) qsa_set_kv_int8(true);
+    struct Restore {
+        bool h, i;
+        ~Restore() { qsa_set_kv_int8(i); qsa_set_kv_hybrid(h); }
+    } restore{kv_hybrid_was, kv_int8_was};
+    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
+    if (!strata::gpu::alloc_device(&state_arena_, sb)) { err = "mtp: the K/V state does not fit"; return false; }
+    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+        if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
+        std::fprintf(stderr, "xestrata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
+        strata::gpu::free(state_arena_);
+        st_ = QsaState{};
+        ring = -1;   // fully resident
+        sb = qsa_state_bytes(g, max_cells, false, ring);
+        if (!strata::gpu::alloc_device(&state_arena_, sb)) { err = "mtp: the K/V state does not fit"; return false; }
+        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+            err = "mtp: state init failed";
+            return false;
+        }
+    }
+    qsa_set_kv_int8(kv_int8_was);
+    qsa_set_kv_hybrid(kv_hybrid_was);
+    qsa_state_zero(st_, g, nullptr);
+    strata::gpu::device_sync();
+    vram_ += sb;
+
+    // ---- buffers
+    window_ = (window > 0 && window < max_cells) ? window : 0;
+    cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
+    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
+    const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
+    const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
+    bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
+              mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
+              mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
+              mapped(64, (void**) &h_row_, (void**) &m_row_) &&
+              mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
+              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
+    if (!ok) { err = "mtp: mapped staging failed"; return false; }
+    if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
+    auto carve = [&](Bump& b) {
+        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
+        ident_ = b.take<int32_t>(T * (uint64_t) cap_);
+        Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
+        emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
+        hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);
+        mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
+        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
+        xn_ = b.take<float>(T * HC * N);
+        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+        qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
+        kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
+        attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
+        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
+        sample_ = b.take<float>(T * N);
+        {
+            const strata::kernels::GrShapes gsh{g.n_embd, g.hc, g.hc_lr};
+            uint8_t* gr_mem = b.take<uint8_t>(strata::kernels::gr_workspace_bytes(gsh));
+            if (gr_mem != nullptr) strata::kernels::gr_workspace_init(gsh, gr_mem, own_gr_);
+        }
+        hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
+        grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
+        grp_counts_ = b.take<int32_t>(4);
+        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
+        hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
+        out_ids_ = b.take<int32_t>(T + 4);
+        probs_ = b.take<float>(T + 4);
+        dummy_inj_ = b.take<float>(HC);
+    };
+    Bump count;
+    carve(count);
+    if (!strata::gpu::alloc_device(&arena_, count.used)) { err = "mtp: buffers do not fit"; return false; }
+    strata::gpu::memset(arena_, 0, count.used);
+    Bump real;
+    real.base = (uint8_t*) arena_;
+    carve(real);
+    vram_ += count.used;
+    {
+        std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
+        for (uint64_t t = 0; t < T; ++t)
+            for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
+        strata::gpu::copy(ident_, id.data(), id.size() * 4);
+    }
+    cs_ = strata::gpu::stream_create();
+    side_ = cs_ ? strata::gpu::stream_create() : nullptr;
+    if (!cs_ || !side_) {
+        err = "mtp: stream";
+        return false;
+    }
+    const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
+    if (shared != nullptr)
+        std::fprintf(stderr, "xestrata mtp: shared draft weights, %.0f MiB of private state and buffers\n",
+                     (double) vram_ / 1048576.0);
+    else
+        std::fprintf(stderr, "xestrata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in "
+                             "%.2f s (%.0f MiB/s)\n",
+                     (double) vram_ / 1048576.0, (double) g.n_expert * strata::kernels::cpu::BLOB / 1048576.0,
+                     (double) tensors_.back().off / 1048576.0, files_s,
+                     files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                                       1048576.0 / files_s : 0.0);
+    return true;
+}
+
+namespace {
+// STRATA_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
+// rt/draft_vocab.bin's subset - the reference head, to measure what the subset costs in acceptance
+bool full_head_env() {
+    static const bool on = [] { const char* v = strata::env_get("MTP_FULL_HEAD"); return v && v[0] == '1'; }();
+    return on;
+}
+}  // namespace
+
+bool MtpDrafter::top2_env() {
+    static const bool on = [] { const char* v = strata::env_get("MTP_TOP2"); return v && v[0] == '1'; }();
+    return on;
+}
+
+// STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
+// the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
+void MtpDrafter::record_top2(int j) {
+    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
+    if ((int64_t) lg_host_.size() < nv) lg_host_.resize((size_t) nv);
+    if ((int) top2_.size() < max_t_) top2_.assign((size_t) max_t_, -1);
+    if (j < 0 || j >= max_t_) return;
+    if (!strata::gpu::copy(lg_host_.data(), head_logits_, (size_t) nv * sizeof(float))) {
+        top2_[(size_t) j] = -1;
+        return;
+    }
+    int64_t b1 = -1, b2 = -1;
+    for (int64_t i = 0; i < nv; ++i) {
+        const float v = lg_host_[(size_t) i];
+        if (b1 < 0 || v > lg_host_[(size_t) b1]) { b2 = b1; b1 = i; }
+        else if (b2 < 0 || v > lg_host_[(size_t) b2]) b2 = i;
+    }
+    top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
+}
+
+namespace {
+// STRATA_DRAFT_INT2=0: never the draft head at 2 bits (1: always, 0 or 1 skips the measurement)
+bool int2_allowed(int64_t n_embd) {
+    const char* v = strata::env_get("DRAFT_INT2");
+    return n_embd % strata::kernels::kInt2Group == 0 && (v == nullptr || v[0] == 0 || std::strtol(v, nullptr, 10) != 0);
+}
+}  // namespace
+
+bool MtpDrafter::experts_to_host(std::string& err) {
+    if (experts_host_) return true;
+    if (!owns_weights_ || experts_ == nullptr || g_ == nullptr) {
+        err = "mtp: no routed experts of its own to move";
+        return false;
+    }
+    const OnDevice on(device_);
+    const uint64_t bytes = (uint64_t) g_->n_expert * strata::kernels::cpu::BLOB;
+    uint8_t* h = nullptr;
+    if (!strata::gpu::alloc_host((void**) &h, bytes)) {
+        err = "mtp: " + std::to_string(bytes >> 20) + " MiB of pinned memory for the routed experts: " +
+              strata::gpu::last_error();
+        return false;
+    }
+    if (!strata::gpu::kernels_read_host(h)) {
+        strata::gpu::free(h);
+        err = "mtp: this GPU's kernels do not read pinned host memory in place";
+        return false;
+    }
+    if (!strata::gpu::copy(h, experts_, bytes)) {
+        strata::gpu::free(h);
+        err = std::string("mtp: the routed experts' copy to pinned memory: ") + strata::gpu::last_error();
+        return false;
+    }
+    strata::gpu::free(experts_);
+    experts_ = h;
+    experts_host_ = true;
+    vram_ -= std::min<uint64_t>(vram_, bytes);
+    return true;
+}
+
+bool MtpDrafter::use_vocab_file(const std::string& name) {
+    if (dhead_ != nullptr || full_head_env()) return false;
+    const int64_t now = DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
+    const int64_t then = DraftSubset::file_tokens(rt_dir_ + "/" + name);
+    if (then <= 0 || (now > 0 && then >= now)) return false;
+    vocab_file_ = name;
+    return true;
+}
+
+uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
+    uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    if (dhead_ == nullptr && owns_draft_head_ && !full_head_env())
+        bytes += (uint64_t) DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_) * (head_row_bytes + 4);
+    // the draft head at 2 bits, an upper bound (it is dropped again where it does not measure faster)
+    if (int2_ == nullptr && owns_draft_head_ && !coupled_draft_env() && g_ != nullptr && int2_allowed(g_->n_embd)) {
+        const int64_t sub = full_head_env() ? 0 : DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
+        const int64_t rows = sub > 0 ? sub : n_vocab;
+        constexpr int kMaxCand = strata::kernels::kTopKMax;
+        bytes += (uint64_t) rows * strata::kernels::int2_row_bytes((int) g_->n_embd) +
+                 (uint64_t) kMaxCand * (8 + head_row_bytes) + strata::kernels::topk_scratch_bytes(rows, kMaxCand);
+    }
+    // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
+    // the split scratch (64 lists of 64 entries at most) and the parameters
+    if (coupled_draft_env() && cparams_ == nullptr)
+        bytes += (uint64_t) n_vocab * 4 + (uint64_t) (kCoupledHistCap + max_t_) * 4 + strata::kernels::coupled_draft_scratch_bytes((int) n_vocab) + 4096;
+    return bytes;
+}
+
+bool MtpDrafter::setup_coupled(std::string& err) {
+    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
+    const size_t scratch = strata::kernels::coupled_draft_scratch_bytes((int) nv);
+    if (scratch == 0) {
+        std::fprintf(stderr, "xestrata mtp: XESTRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
+                             "argmax drafts\n", (long long) nv);
+        return true;
+    }
+    const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
+    if (strata::gpu::alloc_device((void**) &cparams_, sizeof(strata::kernels::SamplerParams)) != true ||
+        strata::gpu::alloc_device((void**) &cring_, ring) != true || strata::gpu::alloc_device(&cscratch_, scratch) != true ||
+        !mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||
+        !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_)) {
+        err = "mtp: the coupled draft sampler's buffers do not fit";
+        return false;
+    }
+    strata::gpu::memset(cring_, 0xff, ring);   // -1: no token
+    std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
+    vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
+    if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
+        std::vector<int32_t> sub((size_t) n_dvocab_), inv((size_t) n_vocab_, -1);
+        strata::gpu::copy(sub.data(), dvocab_, sub.size() * sizeof(int32_t));
+        for (size_t i = 0; i < sub.size(); ++i)
+            if (sub[i] >= 0 && sub[i] < n_vocab_ && inv[(size_t) sub[i]] < 0) inv[(size_t) sub[i]] = (int32_t) i;
+        if (strata::gpu::alloc_device((void**) &dinv_, inv.size() * sizeof(int32_t)) != true) {
+            err = "mtp: the coupled draft sampler's token map does not fit";
+            return false;
+        }
+        strata::gpu::copy(dinv_, inv.data(), inv.size() * sizeof(int32_t));
+        vram_ += inv.size() * sizeof(int32_t);
+    }
+    if (strata::gpu::device_sync() != true) {
+        err = std::string("mtp: coupled setup: ") + strata::gpu::last_error();
+        return false;
+    }
+    coupled_ok_ = true;
+    std::fprintf(stderr, "xestrata mtp: coupled draft sampling on (XESTRATA_SPEC_COUPLED): sampled requests draft with the "
+                         "target's chain and Philox draw over %lld tokens\n", (long long) nv);
+    return true;
+}
+
+void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
+    coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f;
+    if (!coupled_active_) return;
+    *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)
+    std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
+}
+
+void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next) {
+    if (!coupled_active_) return;
+    const int h = coupled_hist_len(h_cparams_->penalty_last_n, kCoupledHistCap);
+    coupled_hist_base(tail, n_tail, next, h, h_chist_ + (kCoupledHistCap - h));
+}
+
+
+MtpDrafter::SharedHead MtpDrafter::shared_head() const {
+    return {dhead_, dvocab_, n_dvocab_, head_ != nullptr ? head_->type() : -1};
+}
+
+bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
+                      const MtpDrafter* shared, bool prompt_only) {
+    const OnDevice on_device(device_);
+    wt_ = &wt;
+    head_ = head;
+    window_R_ = window_R;
+    const WeightRef* wo = wt.find("output.weight");
+    if (!wo) { err = "mtp: output.weight is missing"; return false; }
+    n_vocab_ = wo->ne1;
+    if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
+    if (prompt_only) return true;
+    if (head_logits_ == nullptr &&
+        !strata::gpu::alloc_device((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float))) {
+        err = "mtp: the draft logits do not fit";
+        return false;
+    }
+    if (shared != nullptr) {   // --batch-mtp: the main drafter's draft head
+        if (shared->head_ != head || shared->device_ != device_ || shared->n_vocab_ != n_vocab_) {
+            err = "mtp: incompatible shared draft head";
+            return false;
+        }
+        subset_ = shared->subset_;
+        dhead_ = shared->dhead_;
+        dvocab_ = shared->dvocab_;
+        dvocab_host_ = shared->dvocab_host_;
+        n_dvocab_ = shared->n_dvocab_;
+        owns_draft_head_ = false;
+    }
+    // the draft head's token subset, when tools/draft_vocab.py wrote one (the shared part: core/draft_head)
+    const std::string vocab = rt_dir_ + "/" + vocab_file_;
+    if (dhead_ == nullptr && shared == nullptr && !full_head_env() && DraftSubset::file_tokens(vocab) > 0) {
+        auto sub = std::make_shared<DraftSubset>();
+        if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err, parkable_head_)) return false;
+        if (sub->size() > 0) {
+            subset_ = sub;
+            dhead_ = const_cast<uint8_t*>(sub->rows());
+            dvocab_ = const_cast<int32_t*>(sub->ids_device());
+            dvocab_host_ = sub->ids();
+            n_dvocab_ = sub->size();
+            vram_ += sub->bytes();
+        }
+    }
+    if (shared != nullptr) int2_ = shared->int2_;
+    else if (int2_ == nullptr && !coupled_draft_env()) setup_int2();   // coupled sampling reads the whole head's logits
+    if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    return true;
+}
+
+// The draft head at 2 bits: its rows (the subset, or the whole head) copied to the host, packed, and kept when this
+// device drafts faster with them.  A failure keeps the head as it is.
+void MtpDrafter::setup_int2() {
+    using namespace strata::kernels;
+    const int64_t N = g_->n_embd;
+    if (!int2_allowed(N)) return;
+    const bool sub = dhead_ != nullptr;
+    const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+    const size_t rb = head_->row_bytes();
+    const auto* rows = (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights());
+    // the head comes back through pinned memory: into pageable memory the B70's Level Zero copied a whole head (Gyro-M's
+    // 675 MB Q5_K one) at under 1 MB/s, pinning and mapping it piece by piece (16 minutes of a start, 2026-10-28)
+    const size_t bytes = (size_t) nv * rb;
+    uint8_t* host = nullptr;
+    if (!strata::gpu::alloc_host(&host, bytes)) {
+        std::fprintf(stderr, "xestrata mtp: the drafts' head stays as it is (no pinned memory for its copy)\n");
+        return;
+    }
+    std::string e;
+    auto h = std::make_shared<DraftHeadInt2>();
+    const bool built = strata::gpu::copy(host, rows, bytes) &&
+                       h->build(head_->type(), nv, (int) N, [&](int64_t i) { return host + (size_t) i * rb; }, rb, e);
+    strata::gpu::free(host);
+    if (!built) {
+        std::fprintf(stderr, "xestrata mtp: the drafts' head stays as it is (%s)\n", e.empty() ? "copy" : e.c_str());
+        return;
+    }
+    const int type = head_->type();
+    const DraftHeadInt2::Exact exact = [this, type, N](const uint8_t* r, int n, float* y, void* s) {
+        native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
+    };
+    strata::gpu::Stream s = strata::gpu::stream_create();
+    const bool on = s != nullptr &&
+                    h->choose(sample_, rows, exact, [&](float* out, void* st) { native_mmvq(type, rows, xq_, out, (int) N, (int) nv, 1, st); },
+                              head_logits_, s, "xestrata mtp");
+    if (s != nullptr) strata::gpu::stream_destroy(s);
+    if (!on) return;
+    int2_ = h;
+    vram_ += h->bytes();
+}
+
+// The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
+// STRATA_MTP_PROFILE=1 (a diagnostic, slow): the chain's steps run outside their graphs, the stream waited for after
+// each part of the layer, and the parts' times are printed at the end.  Each part's time includes one wait, so the
+// sum is more than a step's; the parts compare with each other.
+namespace {
+struct StepProfile {
+    bool eager = false;                       ///< record_forward is running a step directly: tick() waits and adds
+    std::vector<std::pair<const char*, double>> parts;
+    Clock::time_point t;
+    int64_t steps = 0;
+    void add(const char* name) {
+        const double ms = ms_since(t);
+        for (auto& pr : parts)
+            if (pr.first == name) { pr.second += ms; t = Clock::now(); return; }
+        parts.emplace_back(name, ms);
+        t = Clock::now();
+    }
+    ~StepProfile() {
+        if (steps == 0) return;
+        double sum = 0;
+        for (const auto& pr : parts) sum += pr.second;
+        std::fprintf(stderr, "strata mtp profile: %lld steps run directly, %.3f ms each (a wait after every part):\n",
+                     (long long) steps, sum / (double) steps);
+        for (const auto& pr : parts)
+            std::fprintf(stderr, "strata mtp profile:   %-28s %.3f ms  %4.1f%%\n", pr.first, pr.second / (double) steps,
+                         100.0 * pr.second / sum);
+    }
+};
+StepProfile g_step_profile;
+bool step_profile_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_PROFILE"); return v && v[0] == '1'; }();
+    return on;
+}
+}  // namespace
+
+bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, std::string& err, bool rest_only) {
+    using namespace strata::kernels;
+    auto tick = [&](const char* name) {
+        if (!g_step_profile.eager) return;
+        (void) strata::gpu::stream_sync(cs);
+        g_step_profile.add(name);
+    };
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T).
+    // rest_only: the layer from the q projection on, for row 0 at step row step_row0, on the front's R_, inj_ and
+    // mixed_ (its q8_1 in xq_) left in row 0 (upstream ca833116: the round graph runs the front once)
+    const bool full = step_row0 >= 0;
+    const int row0 = full ? step_row0 : -1 - step_row0;
+    if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }
+    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
+    const QsaShapes s = shapes_of(g);
+    const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    const int32_t* step = step_ + (int64_t) row0 * 4;
+    const int32_t* pos = pos_ + (int64_t) row0 * NH;
+    const bool fused_nr = native_norm_rope_usable((int) HD, (int) s.n_rot);
+    auto norm_rope = [&](float* data, const float* gamma, int rows, int cols, const int32_t* p) {
+        if (fused_nr && cols == (int) HD) {
+            native_qsa_rms_norm_rope(data, cols, gamma, data, rows, cols, (int) s.n_rot, EPS, rope_scaling(), p, cs);
+            return;
+        }
+        native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
+        native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
+    };
+    try {
+      if (!rest_only) {
+        // ---- the two input branches
+        if (!embed_rows(*wt_, g, tok_, 0, T, emb_, cs, err)) {
+            err = "mtp: " + err;
+            return false;
+        }
+        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+        native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+        native_mmvq(q8_type("fc_embedding.weight"), q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
+        tick("embed: gather, norm, q8, fc");
+        if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
+            native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+        else
+            native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+        for (int c0 = 0; c0 < T * HC; c0 += 8) {
+            const int nc = (int) std::min<int64_t>(8, T * HC - c0);
+            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
+            native_mmvq(q8_type("fc_hidden.weight"), q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        }
+        add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
+        tick("hidden: norm, q8, fc, add");
+        // ---- the attention hyper-connection
+        {
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
+                fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
+                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
+                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);
+        }
+        tick("attn hc read");
+        // ---- attention: K/V into the layer's own cache, then (full) dense attention over every cell
+        native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+        native_mmvq(q8_type("self_attn.k_proj.weight"), q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(q8_type("self_attn.v_proj.weight"), q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        tick("q8, k and v proj");
+        // the T tokens' K norm, rotation and K/V append each run once over all T rows (the rope keeps each token's
+        // positions)
+        native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
+        for (int t = 0; t < T; ++t) {
+            float* kc = kcur_ + t * NKV * HD;
+            native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos + t * NH, cs);
+        }
+        if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp)
+            fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
+            fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
+        }
+        if (st_.kv_q4)
+            kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
+        else if (st_.kv_int8)
+            kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
+                               (int) (NKV * HD), T, s, cs, &st_.host);
+        else
+        for (int t = 0; t < T; ++t) {
+            if (st_.kv_q4) {
+                kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + (int64_t) t * 4, kcur_ + (int64_t) t * NKV * HD,
+                                  vcur_ + (int64_t) t * NKV * HD, s, cs, &st_.host);
+            } else if (st_.kv_int8)
+                kv_append_q8_step(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step + (int64_t) t * 4,
+                                  kcur_ + (int64_t) t * NKV * HD, vcur_ + (int64_t) t * NKV * HD, s, cs, &st_.host);
+            else
+                kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + (int64_t) t * 4, kcur_ + (int64_t) t * NKV * HD,
+                               vcur_ + (int64_t) t * NKV * HD, s, cs, &st_.host);
+        }
+      }
+        tick("k norm, rope, fwht, append");
+        if (!full) return true;
+        native_mmvq(q8_type("self_attn.q_proj.weight"), q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        if (fused_nr) {   // every token's q at once, read out of its q|gate rows (row-independent)
+            native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH), (int) HD,
+                                     (int) s.n_rot, EPS, rope_scaling(), pos, cs);
+            if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
+        } else
+        for (int t = 0; t < T; ++t) {
+            float* qc = qcur_ + t * NH * HD;
+            if (!strata::gpu::copy2d_async(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4, (size_t) NH, cs)) {
+                err = "mtp: q split failed";
+                return false;
+            }
+            norm_rope(qc, f32("self_attn.q_norm.weight"), (int) NH, (int) HD, pos + t * NH);
+            if (st_.kv_rot) fwht256_inplace_cuda(qc, NH, cs);
+        }
+        tick("q proj, norm, rope, fwht");
+        const QsaAttnPools pools = qsa_attn_pools(st_);
+        if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+        // XeMaya: on the matrix engines where the device and the pools allow (qsa_split_attn.hpp, XPUWay R3b), else the
+        // scalar kernel.  XEMAYA_MTP_ATTN=ref: the scalar kernel
+        if (!qsa_split_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs))
+            qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        tick("window ids, attention");
+        if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+        for (int t = 0; t < T; ++t)
+            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
+        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+        native_mmvq(q8_type("self_attn.o_proj.weight"), q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        tick("fwht, gate, q8, o proj");
+        // ---- the MLP hyper-connection (the attention write folded in)
+        {
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
+                fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
+                fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
+                fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
+                fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);
+        }
+        tick("mlp hc read");
+        // ---- MoE: router, the 512 resident experts, the shared expert, the combine, the write.  A window of more than
+        // one token routes in two launches (one router GEMV, one top-10 over all rows; each row bitwise the single
+        // call) and combines in one (upstream 868f2ef0)
+        const bool multi = T > 1 && g.n_expert == 512 && K == 10;
+        // The shared expert reads mixed_ (and xq_, its scratch) and writes shared_ only: a branch beside the
+        // router and the routed experts, joined before the combine (upstream 4a5713fb).  STRATA_MTP_SHARED_BRANCH=0:
+        // one queue.
+        static const bool branch_on = [] {
+            const char* v = strata::env_get("MTP_SHARED_BRANCH");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        const bool branch = branch_on && side_ != nullptr;
+        if (branch && !strata::gpu::stream_fork(cs, side_)) {
+            err = std::string("mtp: the shared expert's branch: ") + strata::gpu::last_error();
+            return false;
+        }
+        strata::gpu::Stream sh_cs = branch ? side_ : cs;
+        NativeSharedWeights nsw;
+        nsw.gate_type = q8_type("mlp.shared_expert.gate_proj.weight"); nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
+        nsw.up_type = q8_type("mlp.shared_expert.up_proj.weight"); nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
+        nsw.down_type = q8_type("mlp.shared_expert.down_proj.weight"); nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
+        nsw.q8_1 = xq_;
+        const SForm none{};
+        for (int t = 0; t < T; ++t) {
+            shared_expert(nullptr, nullptr, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none,
+                          nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, shared_ + t * N,
+                          N, g.n_ff, 32, sh_cs, mixed_ + t * N, &nsw);
+        }
+        tick("shared expert (branch launch)");
+        if (multi) {
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N,
+                                      (int) g.n_expert, T, cs);
+            native_router_top10_multi(logits_, ids_, w_, T, cs);
+        } else
+        for (int t = 0; t < T; ++t) {
+            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+            if (g.n_expert == 512 && K == 10)
+                native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
+        }
+        tick("router gemv, top10");
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                       hit_xs_, hit_scratch_, parts_, cs);
+        tick("group, q8_0, routed experts");
+        if (branch && !strata::gpu::stream_join(cs, side_)) {
+            err = std::string("mtp: the shared expert's branch: ") + strata::gpu::last_error();
+            return false;
+        }
+        for (int t = 0; t < T && !multi; ++t)
+            native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+        if (multi) native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
+        tick("join, combine");
+        gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);   // the T residual writes in one launch
+        // ---- the final mixer and the main model's head: the rows in one fused read (upstream edc592b1; the layers'
+        // read without an injection weight); STRATA_HEAD_MIX_MULTI=0: gr_read per row
+        static const bool head_mix_multi_on = [] {
+            const char* v = strata::env_get("HEAD_MIX_MULTI");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        if (head_mix_multi_on && fused_gr_supported(N, HC, g.hc_lr)) {
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
+                fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
+                fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+                fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);
+        } else
+        for (int t = 0; t < T; ++t)
+            gr_read(R_ + (size_t) t * HC * N, f32("hyper_connection_mixer.hc_norm.weight"),
+                    bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
+                    bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
+                    sample_ + t * N, dummy_inj_, cs);
+        tick("write, mixer read");
+        native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        const bool sub = dhead_ != nullptr;
+        const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        if (int2_ != nullptr && T == 1) {   // the head at 2 bits, its best rows taken again from the head
+            const int type = head_->type();
+            int2_->logits(sample_, (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights()),
+                          [this, type, N](const uint8_t* r, int n, float* y, void* s) {
+                              native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
+                          },
+                          head_logits_, cs, pos);
+        } else {
+            native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
+        }
+        tick("q8, head");
+        if (coupled_rec_) {
+            // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
+            // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
+            coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                                 cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
+            return true;
+        }
+        SamplerParams sp;
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+        sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
+        row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+        if (sub) map_ids(out_ids_, dvocab_, T, cs);
+        tick("sample, top prob, map");
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+namespace {
+bool finish_capture(strata::gpu::Stream cs, bool ok, strata::gpu::Graph*& exec, const char* what, std::string& err) {
+    if (!ok) {
+        strata::gpu::abandon_capture(cs);
+        return false;
+    }
+    if (!strata::gpu::end_capture(cs, &exec)) {
+        err = std::string("mtp: ") + what + " capture: " + strata::gpu::last_error();
+        return false;
+    }
+    strata::gpu::stream_sync(cs);
+    return true;
+}
+}  // namespace
+
+bool MtpDrafter::capture_prefill(int T, std::string& err) {
+    if (T < 1 || T >= (int) std::size(prefill_exec_)) { err = "mtp: no prefill graph for " + std::to_string(T) + " rows"; return false; }
+    if (prefill_exec_[T]) return true;
+    using namespace strata::kernels;
+    if (!strata::gpu::begin_capture(cs_)) { err = "mtp: begin capture"; return false; }
+    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
+    copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
+    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
+    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+    return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
+}
+
+bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
+    if (T < 1 || T >= (int) std::size(prefill_dev_exec_)) { err = "mtp: no prefill graph for " + std::to_string(T) + " rows"; return false; }
+    if (prefill_dev_exec_[T]) return true;
+    if (!strata::gpu::begin_capture(cs_)) { err = "mtp: begin capture"; return false; }
+    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
+    return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+}
+
+bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
+    strata::gpu::Graph*& exec = coupled ? round_exec_c_[T] : round_exec_[T];
+    if (exec) return true;
+    using namespace strata::kernels;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    if (!strata::gpu::begin_capture(cs_)) { err = "mtp: begin capture"; return false; }
+    bool ok = true;
+    // coupled: the request's chain and the penalty history's base, for this round's drafts
+    if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+    const int ra = 2 * max_t_ - 1;
+    const int64_t NH = g_->n_head;
+    // the round's small inputs in one launch (upstream 4a5713fb), row a's cell (step row ra) among them; the window's
+    // residuals keep a launch of their own, a work-item a word (in the one launch they took twice as long on CUDA)
+    const int64_t sa = (int64_t) ra * 4, pa = ra * NH;
+    const MappedCopy in[6] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, NH * 2 * T},
+                              {row_, m_row_, 2}, {step_ + sa, m_step_ + sa, 4}, {pos_ + pa, m_pos_ + pa, NH}};
+    copy_from_mapped_multi(in, 6, cs_);
+    copy_from_mapped(Rin_, window_R_, T * HCN, cs_);
+    // the catch-up: the layer's front for the window's T cells (their K/V), then its rest for row a only, on row
+    // a's intermediates copied to row 0, at the cell the host staged in step row 2*max_t - 1 (upstream ca833116: the
+    // full layer for row a ran its front again); the draft chain is one graph per step (`capture_step`) so the host
+    // can stop it when a draft is unlikely
+    ok = record_forward(T, -1, cs_, err);
+    if (ok && T > 1) {
+        copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, g_->n_embd, cs_);
+        native_quantize_q8_1(mixed_, xq_, (int) g_->n_embd, 1, cs_);
+    }
+    if (ok) {
+        coupled_rec_ = coupled;
+        coupled_j_ = 0;
+        ok = record_forward(1, ra, cs_, err, /*rest_only=*/true);
+        coupled_rec_ = false;
+    }
+    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+}
+
+// Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
+// residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
+bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
+    strata::gpu::Graph*& exec = coupled ? step_exec_c_[j] : step_exec_[j];
+    if (exec) return true;
+    using namespace strata::kernels;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    const int row = max_t_ + j - 1;
+    if (!strata::gpu::begin_capture(cs_)) { err = "mtp: begin capture"; return false; }
+    const int64_t sr = (int64_t) row * 4, pr = (int64_t) row * g_->n_head;
+    const MappedCopy in[2] = {{step_ + sr, m_step_ + sr, 4}, {pos_ + pr, m_pos_ + pr, g_->n_head}};
+    copy_from_mapped_multi(in, 2, cs_);
+    coupled_rec_ = coupled;
+    coupled_j_ = j;
+    bool ok = record_forward(1, row, cs_, err);
+    coupled_rec_ = false;
+    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+}
+
+void MtpDrafter::kv_restore(int64_t upto) {
+    const OnDevice on_device(device_);
+    if (st_.kv_mode != 2 || upto <= 0) return;
+    // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
+    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
+    strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
+    strata::gpu::stream_sync(cs_);
+}
+
+bool MtpDrafter::idle(std::string& err) {
+    const OnDevice on_device(device_);
+    if (cs_ && !strata::gpu::stream_sync(cs_)) {
+        err = std::string("mtp: its stream failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::prepare_prefill(std::string& err) {
+    const OnDevice on_device(device_);
+    const int64_t per_row = 1 + 4 + g_->n_head;
+    if (pf_cap_ < (int64_t) max_t_ * per_row) {
+        if (pf_dev_) strata::gpu::free(pf_dev_);
+        pf_dev_ = nullptr;
+        pf_cap_ = 0;
+        if (!strata::gpu::alloc_device((void**) &pf_dev_, (size_t) (max_t_ * per_row) * sizeof(int32_t))) {
+            err = "mtp prefill: the input records do not fit";
+            return false;
+        }
+        pf_cap_ = max_t_ * per_row;
+    }
+    for (int T = 1; T <= max_t_; ++T)
+        if (!capture_prefill_dev(T, err)) return false;
+    return true;
+}
+
+bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
+                         bool sync) {
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    const int64_t HCN = g_->hc * g_->n_embd;
+    // cells the window can never reach again need no K/V
+    const int64_t skip_below = first_needed();
+    // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
+    // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
+    // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
+    // order.  STRATA_MTP_PREFILL_SYNC=1 keeps the old loop, =0 forces E-4.
+    // HIP defaults to the old loop.  This pass runs whenever E-9 (Prefill::draft_kv) declines, which it does for the
+    // drafter's ring (KV streaming, --kv-resident), and on gfx1201 / ROCm 7.2.4 the E-4 queue (a graph launch and four
+    // device copies per group, ~2,000 groups per 8192-token chunk, no sync) sometimes never completes: the prompt hangs
+    // in hipGraphLaunch or the final sync until the watchdog ends the engine.  R9700, full IQ3_XXS, --kv-resident
+    // 32768, mixed load (chats, 32K and 7K prompts, deep follow-ups): E-4 hung in the first round on 2 of 2 tries,
+    // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
+    static const bool per_group_sync = [] {
+        if (const char* v = strata::env_get("MTP_PREFILL_SYNC")) return std::strtol(v, nullptr, 10) != 0;
+#if defined(STRATA_USE_HIP)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
+    if (!per_group_sync && n > 0) {
+        if (pf_cap_ < n * per_row) {
+            if (pf_dev_) strata::gpu::free(pf_dev_);
+            pf_dev_ = nullptr;
+            pf_cap_ = 0;
+            if (!strata::gpu::alloc_device((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t))) {
+                err = "mtp prefill: the input records do not fit";
+                return false;
+            }
+            pf_cap_ = n * per_row;
+        }
+        // the records go up from pinned memory (upstream #1996): with !sync this returns before the copy has read
+        // them, and a pageable vector would be gone by then.  Without pinned memory, the copy is waited for.
+        const int64_t need = n * per_row;
+        if (pf_host_ != nullptr && pf_ev_ != nullptr && !strata::gpu::event_sync(pf_ev_)) {   // the last copy read it
+            err = std::string("mtp prefill: ") + strata::gpu::last_error();
+            return false;
+        }
+        if (pf_host_cap_ < need) {
+            if (pf_host_) strata::gpu::free(pf_host_);
+            pf_host_ = nullptr;
+            pf_host_cap_ = 0;
+            if (strata::gpu::alloc_host(&pf_host_, (size_t) need * sizeof(int32_t))) pf_host_cap_ = need;
+            else pf_host_ = nullptr;
+        }
+        if (pf_host_ != nullptr && pf_ev_ == nullptr && !strata::gpu::event_create(&pf_ev_)) pf_ev_ = nullptr;
+        const bool pinned = pf_host_ != nullptr && pf_ev_ != nullptr;
+        std::vector<int32_t> rec(pinned ? 0 : (size_t) need);
+        int32_t* tk = pinned ? pf_host_ : rec.data();
+        int32_t* stp = tk + n;
+        int32_t* ps = stp + 4 * n;
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t cell = cell0 + i;
+            tk[i] = next_tokens[i];
+            stp[i * 4 + 0] = (int32_t) cell;
+            stp[i * 4 + 1] = (int32_t) (cell + 1);
+            stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
+            stp[i * 4 + 3] = (int32_t) (cell + 1);
+            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
+        }
+        if (!strata::gpu::copy_async(pf_dev_, tk, (size_t) need * sizeof(int32_t), cs_) ||
+            !(pinned ? strata::gpu::event_record(pf_ev_, cs_) : strata::gpu::stream_sync(cs_))) {
+            err = "mtp prefill: the input records upload failed";
+            return false;
+        }
+        const int32_t* d_tk = pf_dev_;
+        const int32_t* d_stp = d_tk + n;
+        const int32_t* d_ps = d_stp + 4 * n;
+        for (int64_t c = 0; c < n; c += max_t_) {
+            const int T = (int) std::min<int64_t>(max_t_, n - c);
+            if (cell0 + c + T <= skip_below) continue;
+            if (!capture_prefill_dev(T, err)) return false;
+            if (!strata::gpu::copy_async(tok_, d_tk + c, (size_t) T * 4, cs_) ||
+                !strata::gpu::copy_async(step_, d_stp + c * 4, (size_t) T * 16, cs_) ||
+                !strata::gpu::copy_async(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cs_) ||
+                !strata::gpu::copy_async(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_) ||
+                !strata::gpu::graph_launch(prefill_dev_exec_[T], cs_)) {
+                err = std::string("mtp prefill: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+        if (!sync) {   // the caller orders on stream(); the records are staged
+            ms_prefill += ms_since(t0);
+            return true;
+        }
+        if (!strata::gpu::stream_sync(cs_)) {
+            err = std::string("mtp prefill: ") + strata::gpu::last_error();
+            return false;
+        }
+        ms_prefill += ms_since(t0);
+        return true;
+    }
+    for (int64_t c = 0; c < n; c += max_t_) {
+        const int T = (int) std::min<int64_t>(max_t_, n - c);
+        if (cell0 + c + T <= skip_below) continue;
+        if (!capture_prefill(T, err)) return false;
+        for (int t = 0; t < T; ++t) {
+            const int64_t cell = cell0 + c + t;
+            h_tok_[t] = next_tokens[c + t];
+            h_step_[t * 4 + 0] = (int32_t) cell;
+            h_step_[t * 4 + 1] = (int32_t) (cell + 1);
+            h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
+            h_step_[t * 4 + 3] = (int32_t) (cell + 1);
+            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
+        }
+        if (!strata::gpu::copy_async(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_) ||
+            !strata::gpu::graph_launch(prefill_exec_[T], cs_) ||
+            !strata::gpu::stream_sync(cs_)) {
+            err = std::string("mtp prefill: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    ms_prefill += ms_since(t0);
+    return true;
+}
+
+// STRATA_MTP_TIMING=1 (a diagnostic): where a draft round's time goes on the host's clock - the staging before the
+// launch, the round graph up to draft 0, each later step graph up to its draft, and the last sync - with the graphs'
+// node counts; printed every 64 rounds and at the end.
+namespace {
+struct DraftTiming {
+    double prep = 0, round = 0, step = 0, sync = 0;
+    int64_t rounds = 0, steps = 0, round_T = 0;
+    size_t round_nodes = 0, step_nodes = 0;
+    void say() const {
+        if (rounds == 0) return;
+        std::fprintf(stderr, "strata mtp timing: %lld rounds (avg T %.2f): staging %.3f ms, round graph %.3f ms (%zu nodes), "
+                             "%.2f steps a round at %.3f ms each (%zu nodes), last sync %.3f ms; %.3f ms a round\n",
+                     (long long) rounds, (double) round_T / (double) rounds, prep / (double) rounds, round / (double) rounds,
+                     round_nodes, (double) steps / (double) rounds, steps ? step / (double) steps : 0.0, step_nodes,
+                     sync / (double) rounds, (prep + round + step + sync) / (double) rounds);
+    }
+    ~DraftTiming() { say(); }
+};
+bool draft_timing_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TIMING"); return v && v[0] == '1'; }();
+    return on;
+}
+DraftTiming g_draft_timing;
+}  // namespace
+
+bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                       float* probs, const More& more, int* n_drafts) {
+    const OnDevice on_device(device_);
+    if (T > max_t_ && a >= 0 && a < T && T <= strata::kernels::kVerifyMaxT && !chain_live_) {
+        // A window wider than the draft layer's rows (a lookup's or DFlash2's window past 8, window_rows.hpp): the
+        // cells before the accepted row are caught up as a prompt's are (in batches of max_t rows), and the round
+        // drafts from the accepted row alone.  The rejected rows' cells are not caught up (the next round writes them
+        // first), as a round does without STRATA_MTP_CATCHUP_ALL.
+        const float* src = src_R_ != nullptr ? src_R_ : window_R_;
+        if (a == 0) return draft(1, tokens, p, 0, drafts, err, probs, more, n_drafts);
+        if (!prefill(src, tokens, a, p, err)) return false;
+        return draft_first(1, src + (size_t) a * (size_t) (g_->hc * g_->n_embd), tokens[a], p + a, drafts, err, probs,
+                           more, n_drafts);
+    }
+    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
+    // the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected rows is not caught
+    // up - no later read reaches a cell past the one being drafted and the next round writes it first
+    if (!mtp_catchup_all()) T = a + 1;
+    const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
+    if (!capture_round(T, cp, err)) return false;
+    // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
+    // near the context's end the round drafts only the cells that exist
+    const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    for (int j = 1; j < max_steps; ++j)
+        if (!capture_step(j, cp, err)) return false;
+    const Clock::time_point t0 = Clock::now();
+    const int64_t NH = g_->n_head;
+    auto put = [&](int row, int64_t cell) {
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+    };
+    for (int t = 0; t < T; ++t) {
+        h_tok_[t] = tokens[t];
+        put(t, p + t);
+    }
+    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
+    for (int j = 1; j < max_steps; ++j) put(max_t_ + j - 1, coupled_draft_cell(p, a, j));   // p + a + j
+    for (int j = 0; j < max_t_ - 1; ++j) ((volatile int32_t*) h_out_)[j] = -1;   // mtp_select writes each token last
+    h_row_[0] = a;
+    h_row_[1] = 0;
+    if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!stage_source_R(T, err)) return false;
+    // The next verify window's PLE rows are read while the GPU drafts (upstream a36be1db): its first token is tokens[a],
+    // the drafts follow; the window's gather_batch takes them when they are its rows.
+    const bool do_ple = ss_ != nullptr && ss_->ple.ready() && ss_->ple.table != nullptr;
+    int32_t ple_prev[2] = {do_ple ? ss_->ple_prev[0] : 0, do_ple ? ss_->ple_prev[1] : 0};
+    auto prefetch_ple = [&](int32_t tok) {
+        if (!do_ple || tok < 0) return;
+        uint32_t rows16[strata::kernels::PLE_N_HEADS];
+        strata::kernels::ngram_rows(&tok, ple_prev, 1, ss_->ple.consts, rows16);
+        ple_prev[0] = ple_prev[1];
+        ple_prev[1] = tok;
+        ss_->ple.table->prefetch_rows(rows16);
+    };
+    // each draft is read once its token reaches the mapped row (written after its probability), not after a stream
+    // sync: the next step starts sooner
+    auto wait_step = [&](int j) {
+        uint32_t spins = 0;
+        while (((volatile int32_t*) h_out_)[j] < 0) {
+            _mm_pause();
+            if ((++spins & 1023u) != 0) continue;
+            const strata::gpu::Status st = strata::gpu::stream_status(cs_);
+            if (st == strata::gpu::Status::Failed) {
+                err = std::string("mtp draft: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (st == strata::gpu::Status::Done) break;
+        }
+        return true;
+    };
+    const bool tm = draft_timing_on();
+    Clock::time_point tm0 = Clock::now();
+    if (tm) g_draft_timing.prep += ms_since(t0);
+    if (!strata::gpu::graph_launch(cp ? round_exec_c_[T] : round_exec_[T], cs_)) {
+        err = std::string("mtp draft: ") + strata::gpu::last_error();
+        return false;
+    }
+    (void) strata::gpu::stream_idle(cs_);
+    prefetch_ple(tokens[a]);
+    progress_at("mtp draft: waiting for the GPU");   // upstream #2065: a stall here read as the verify window before it
+    if (!wait_step(0)) return false;
+    if (tm) {
+        g_draft_timing.round += ms_since(tm0);
+        g_draft_timing.round_T += T;
+        g_draft_timing.round_nodes = strata::gpu::graph_nodes(cp ? round_exec_c_[T] : round_exec_[T]);
+        tm0 = Clock::now();
+    }
+    drafts[0] = ((volatile int32_t*) h_out_)[0];
+    if (top2_env()) { strata::gpu::stream_sync(cs_); record_top2(0); }
+    float pl[strata::kernels::kVerifyNarrowT];   // the drafts' probabilities for `more`, where the caller keeps none
+    float* pr = probs != nullptr ? probs : pl;
+    pr[0] = ((volatile float*) h_prob_)[0];
+    int n = 1;
+    // the chain continues while the window's rule wants another draft after the ones made
+    for (int j = 1; j < max_steps && (!more || more(j, pr)); ++j) {
+        if (step_profile_on() && !cp) {   // the step outside its graph, part by part (capture_step's body)
+            using namespace strata::kernels;
+            const int row = max_t_ + j - 1;
+            const int64_t sr = (int64_t) row * 4, prw = (int64_t) row * g_->n_head, HCN = g_->hc * g_->n_embd;
+            const MappedCopy in[2] = {{step_ + sr, m_step_ + sr, 4}, {pos_ + prw, m_pos_ + prw, g_->n_head}};
+            (void) strata::gpu::stream_sync(cs_);
+            g_step_profile.eager = true;
+            g_step_profile.t = Clock::now();
+            copy_from_mapped_multi(in, 2, cs_);
+            (void) strata::gpu::stream_sync(cs_);
+            g_step_profile.add("copy the step's inputs");
+            const bool ok = record_forward(1, row, cs_, err);
+            if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+            (void) strata::gpu::stream_sync(cs_);
+            g_step_profile.add("select");
+            g_step_profile.eager = false;
+            ++g_step_profile.steps;
+            if (!ok) return false;
+        } else if (!strata::gpu::graph_launch(cp ? step_exec_c_[j] : step_exec_[j], cs_)) {
+            err = std::string("mtp draft step: ") + strata::gpu::last_error();
+            return false;
+        }
+        (void) strata::gpu::stream_idle(cs_);
+        prefetch_ple(drafts[j - 1]);
+        if (!wait_step(j)) return false;
+        if (tm) {
+            g_draft_timing.step += ms_since(tm0);
+            ++g_draft_timing.steps;
+            g_draft_timing.step_nodes = strata::gpu::graph_nodes(cp ? step_exec_c_[j] : step_exec_[j]);
+            tm0 = Clock::now();
+        }
+        drafts[j] = ((volatile int32_t*) h_out_)[j];
+        if (top2_env()) { strata::gpu::stream_sync(cs_); record_top2(j); }
+        pr[j] = ((volatile float*) h_prob_)[j];
+        ++n;
+    }
+    prefetch_ple(drafts[n - 1]);
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("mtp draft: ") + strata::gpu::last_error();
+        return false;
+    }
+    if (tm) {
+        g_draft_timing.sync += ms_since(tm0);
+        if ((++g_draft_timing.rounds & 63) == 0) g_draft_timing.say();
+    }
+    for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+    if (n_drafts) *n_drafts = n;
+    ms_draft += ms_since(t0);
+    ++rounds;
+    return true;
+}
+
+bool MtpDrafter::stage_source_R(int T, std::string& err) {
+    if (src_R_ == nullptr || src_R_ == window_R_) return true;
+    if (!strata::gpu::copy_async((void*) window_R_, src_R_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+                                 cs_)) {
+        err = "mtp: staging the window's residual rows failed";
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::prepare_chain(std::string& err) {
+    const OnDevice on_device(device_);
+    if (!force_on_ || h_force_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
+    for (int T = 1; T <= max_t_; ++T)
+        if (!capture_round(T, false, err)) return false;
+    for (int j = 1; j <= max_t_ - 2; ++j)
+        if (!capture_step(j, false, err)) return false;
+    if (ev_chain_ == nullptr && !strata::gpu::event_create(&ev_chain_)) {
+        err = "mtp: event creation failed";
+        return false;
+    }
+    for (strata::gpu::Event*& e : ev_step_)
+        if (e == nullptr && !strata::gpu::event_create(&e)) {
+            err = "mtp: event creation failed";
+            return false;
+        }
+    return true;
+}
+
+bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
+                              int n_out, int n_early, std::string& err) {
+    const OnDevice on_device(device_);
+    if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
+    if (!force_on_ || ev_chain_ == nullptr) { err = "mtp: chains need prepare_chain"; return false; }
+    if (T < 1 || T > max_t_ || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 || n_force < 0 || n_force > n_out ||
+        n_force > 16) {
+        err = "mtp: chain arguments out of range";
+        return false;
+    }
+    if (!mtp_catchup_all()) T = a + 1;   // as draft(): the catch-up up to the accepted row
+    if (round_exec_[T] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    for (int j = 1; j < n_out; ++j)
+        if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    const Clock::time_point t0 = Clock::now();
+    const int64_t NH = g_->n_head;
+    auto put = [&](int row, int64_t cell) {
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+    };
+    for (int t = 0; t < T; ++t) {
+        h_tok_[t] = tokens[t];
+        put(t, p + t);
+    }
+    put(2 * max_t_ - 1, p + a);                                      // output 0's cell
+    // every step's cell, staged at once: the ones launched now and the ones chain_extend may add
+    for (int j = 1; j < max_t_ - 1; ++j) put(max_t_ + j - 1, p + a + j);
+    for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
+    h_row_[0] = a;
+    h_row_[1] = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!stage_source_R(T, err)) return false;
+    chain_early_ = std::max(0, std::min(n_early, n_out));
+    bool ok = strata::gpu::graph_launch(round_exec_[T], cs_);
+    if (ok && chain_early_ >= 1) ok = strata::gpu::event_record(ev_step_[0], cs_);
+    for (int j = 1; ok && j < n_out; ++j) {
+        ok = strata::gpu::graph_launch(step_exec_[j], cs_);
+        if (ok && j < chain_early_) ok = strata::gpu::event_record(ev_step_[j], cs_);
+    }
+    if (!ok || !strata::gpu::event_record(ev_chain_, cs_)) {
+        err = std::string("mtp chain: ") + strata::gpu::last_error();
+        return false;
+    }
+    steps_seen_ = 0;
+    chain_live_ = true;
+    chain_n_ = n_out;
+    ms_draft += ms_since(t0);
+    ++rounds;
+    return true;
+}
+
+bool MtpDrafter::chain_extend(int n_out, std::string& err) {
+    const OnDevice on_device(device_);
+    if (chain_n_ < 1 || n_out <= chain_n_) return true;
+    if (n_out > max_t_ - 1 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
+    for (int j = chain_n_; j < n_out; ++j)
+        if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
+    const Clock::time_point t0 = Clock::now();
+    if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
+    bool ok = true;
+    for (int j = chain_n_; ok && j < n_out; ++j)
+        ok = strata::gpu::graph_launch(step_exec_[j], cs_) && strata::gpu::event_record(ev_step_[j], cs_);
+    if (!ok || !strata::gpu::event_record(ev_chain_, cs_)) {
+        err = std::string("mtp chain: ") + strata::gpu::last_error();
+        return false;
+    }
+    chain_early_ = n_out;
+    chain_live_ = true;
+    chain_n_ = n_out;
+    ms_draft += ms_since(t0);
+    return true;
+}
+
+int MtpDrafter::chain_outputs_ready(std::string& err) {
+    if (!chain_live_) return chain_n_;
+    const OnDevice on_device(device_);
+    while (steps_seen_ < chain_early_) {
+        const strata::gpu::Status st = strata::gpu::event_status(ev_step_[steps_seen_]);
+        if (st == strata::gpu::Status::Failed) {
+            err = std::string("mtp chain: ") + strata::gpu::last_error();
+            return -1;
+        }
+        if (st == strata::gpu::Status::Pending) break;
+        chain_tok_[steps_seen_] = ((volatile int32_t*) h_out_)[steps_seen_];
+        chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
+        ++steps_seen_;
+    }
+    return steps_seen_;
+}
+
+int MtpDrafter::chain_poll(std::string& err) {
+    if (!chain_live_) return 1;
+    const OnDevice on_device(device_);
+    const strata::gpu::Status st = strata::gpu::event_status(ev_chain_);
+    if (st == strata::gpu::Status::Failed) {
+        err = std::string("mtp chain: ") + strata::gpu::last_error();
+        return -1;
+    }
+    if (st == strata::gpu::Status::Pending) return 0;
+    chain_live_ = false;
+    for (int j = 0; j < chain_n_; ++j) {
+        chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
+        chain_prob_[j] = ((volatile float*) h_prob_)[j];
+    }
+    for (int j = chain_n_; j < 8; ++j) { chain_tok_[j] = 0; chain_prob_[j] = 0.0f; }
+    return 1;
+}
+
+bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
+                             float* probs, const More& more, int* n_drafts) {
+    const OnDevice on_device(device_);
+    // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
+    const int64_t HCN = g_->hc * g_->n_embd;
+    for (int t = 0; t < T; ++t)
+        if (!strata::gpu::copy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float))) {
+            err = "mtp: staging the first residual failed";
+            return false;
+        }
+    std::vector<int32_t> toks((size_t) T, token);
+    return draft(T, toks.data(), cell, 0, drafts, err, probs, more, n_drafts);
+}
+
+}  // namespace strata::core

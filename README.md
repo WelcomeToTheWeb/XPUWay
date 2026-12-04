@@ -1,0 +1,263 @@
+# XPUWay
+
+**Run large open-weight AI models on your own Intel Arc GPUs.** XPUWay builds a fast inference engine for Intel
+Arc, downloads and prepares models from Hugging Face, and runs them as a local server that speaks the OpenAI and
+Anthropic APIs. You manage everything from one terminal app.
+
+```text
+$ xpuway start xpuway-qwen4-35b-a3b-ud-iq3-xxs
+$ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
+```
+
+Version **1.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+
+---
+
+## What you get
+
+- **Big models on desktop GPUs.** Mixture-of-experts models from 6 GB up to 94 GB: the experts that don't fit in VRAM
+  sit in RAM, and the most used ones are cached on the card. Example: Qwen3.8 Flash-Next (an 84 GB model) decodes at
+  about 75 tok/s on a single 32 GB Arc Pro B70.
+- **Fast decoding.** Speculative decoding with each model's MTP draft layer: about 125 tok/s on Qwen4-35B-A3B on one
+  card.
+- **Drop-in APIs.** OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), Anthropic (`/v1/messages`),
+  tool calls, JSON schema output, pictures and video input, and image generation (`/v1/images/generations`).
+- **One or more cards.** Split one model across cards, run a copy per card, or run a different model on each card,
+  each on its own port.
+- **A terminal UI.** Pick a model, a size, a context length and a number of parallel chats. XPUWay checks what fits,
+  then downloads, verifies, prepares and starts it. Live GPU load, VRAM, temperatures and power are shown too.
+- **A web page.** Each server has a chat page and a monitoring dashboard at its own address.
+
+## Requirements
+
+| | |
+| --- | --- |
+| **GPU** | An Intel Arc GPU: Arc Pro B70 / B60, Arc B580 / B570, Arc A770 / A750 and others. 32 GB cards run everything in [MODELS.md](MODELS.md); smaller cards run the smaller models. |
+| **CPU** | x86-64 with AVX2 |
+| **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B, Qwen3.6-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB to run two models at once |
+| **Disk** | About 10 GB for XPUWay and its compiler, plus the models (6–94 GB each; NVMe recommended) |
+| **System** | Linux with glibc 2.38+ (Ubuntu 24.04+, Fedora 40+), the `xe` or `i915` driver, Intel's compute runtime (Level Zero), Python 3.10+ |
+| **Optional** | `ffmpeg` (video input), Intel XPU Manager's exporter (richer GPU stats) |
+
+See [MODELS.md](MODELS.md) for exactly what each model needs.
+
+## Install
+
+```bash
+git clone https://github.com/WelcomeToTheWeb/XPUWay.git
+cd XPUWay
+./install.sh --check      # checks drivers, groups and tools; changes nothing
+./install.sh              # builds everything and puts `xpuway` on your PATH
+```
+
+`install.sh --check` tells you what is missing and the command to install it. `./install.sh --deps` installs the
+missing system packages for you (apt or dnf, asks for sudo). On Ubuntu that is typically:
+
+```bash
+sudo apt install libze1 libze-intel-gpu1 intel-opencl-icd build-essential git curl rsync lld libzstd-dev python3-venv
+sudo usermod -aG render $USER     # then log out and back in
+```
+
+The full install takes a while, but only once:
+
+1. **DPC++ compiler** (intel/llvm 7.2.1), built from source into `engine/.tools/`: 15–40 minutes and 3.5 GB.
+   If you already have one, pass `--intel-llvm /path/to/install`.
+2. **The engine**, built twice: `release/xpuway-1.0` (most models) and `release/xpuway-1.0-qwen4`
+   (Qwen4-35B-A3B). 20–40 minutes each. Use `--only flash_next` or `--only qwen4_35b_a3b` to build just one.
+3. **A link** from `~/.local/bin/xpuway` to this folder's `xpuway`.
+
+Everything stays inside the XPUWay folder, except that link and your models (`~/.local/share/xestrata/`). To
+uninstall, run `./install.sh --uninstall` and delete the folder.
+
+## Your first model
+
+Open the terminal UI:
+
+```bash
+xpuway
+```
+
+Choose **Home → New setup**, then a family, a variation, a size (sizes that fit your machine are marked), a context
+length and the number of parallel chats. Choose **save preset and start**. XPUWay downloads the files (resumable,
+checked against Hugging Face's SHA-256), prepares them for the engine, writes a config and starts the server. The
+first download takes a while; later starts take seconds to a few minutes.
+
+Or do the same from the command line:
+
+```bash
+xpuway families                              # what XPUWay can run
+xpuway sizes qwen4                           # sizes on Hugging Face, and which fit here
+xpuway get qwen4-35b-unsloth UD-IQ3_XXS      # download + prepare + write the config
+xpuway list                                  # your configured models
+xpuway start xpuway-qwen4-35b-a3b-ud-iq3-xxs # start it; waits until it is ready
+```
+
+A good first pick with one 32 GB card is **Qwen4-35B-A3B UD-IQ3_XXS** (16 GB, everything on the card, about
+125 tok/s). With two cards and 64 GB of RAM, try **Qwen3.8 Flash-Next UD-IQ3_XXS** (Unsloth).
+
+## Using it
+
+Each server prints its address when it is ready (`xpuway status` shows it too). New servers listen on this machine
+only (`127.0.0.1`); see [Settings](#settings) to open one to your network.
+
+**curl**
+
+```bash
+curl http://127.0.0.1:32124/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "xpuway-qwen4-35b-a3b-ud-iq3-xxs",
+       "messages": [{"role": "user", "content": "Explain mixture-of-experts in two sentences."}]}'
+```
+
+**Python (OpenAI SDK)**
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:32124/v1", api_key="none")
+reply = client.chat.completions.create(
+    model="xpuway-qwen4-35b-a3b-ud-iq3-xxs",
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(reply.choices[0].message.content)
+```
+
+Any OpenAI- or Anthropic-compatible app works the same way: point its base URL at the server. Open
+`http://127.0.0.1:<port>/` in a browser for the chat page, or `/dashboard` for live monitoring.
+
+## Everyday commands
+
+| Command | What it does |
+| --- | --- |
+| `xpuway` | the terminal UI (Home, Models, Presets, XPUs, Log; press `?` for the keys) |
+| `xpuway status` | what is running, each server's state and every GPU |
+| `xpuway start ID` / `xpuway stop [ID]` | start a model / stop one (or every server, without ID) |
+| `xpuway log [ID] [N]` | the last N lines of a server's log |
+| `xpuway xpu` | each Intel GPU: load, VRAM, temperature, power, clock, who uses it |
+| `xpuway recommend [ID]` | the context and parallel chats your VRAM and RAM allow |
+| `xpuway families` / `xpuway sizes FAMILY` | the model families / the sizes you can download |
+| `xpuway get FAMILY SIZE` | download, prepare and configure a model |
+| `xpuway presets` / `xpuway preset start NAME` | saved setups (a model plus how it runs) |
+| `xpuway rm ID [--files]` | remove a model's config (and, with `--files`, its downloaded files) |
+| `xpuway version` | the XPUWay version |
+
+## Settings
+
+Change how a model runs with `xpuway set` (or **e** on a model in the UI). Restart the model for changes to apply.
+
+```bash
+xpuway set ID context 128k          # tokens of context per chat
+xpuway set ID concurrency 4         # chats served at the same time
+xpuway set ID gpus 2                # run on one card or split across two
+xpuway set ID card xpu1             # which card a one-card model uses
+xpuway set ID port 32125            # each running server needs its own port
+xpuway set ID access network        # listen on every interface (default: local)
+xpuway set ID alias my-model        # extra names the server answers to
+xpuway set ID vision images         # off | images | video
+```
+
+Before opening a server to your network, set an API key: add `"api_key": "your-secret"` to `configs/ID.json`.
+Clients then send it as `Authorization: Bearer your-secret` (or `x-api-key`).
+
+A model's full config is `configs/ID.json`: the engine flags (`args`), the server settings, and an `xpuway` block
+(description, port, network, environment knobs). The UI's settings editor changes the common ones safely.
+
+## How XPUWay works
+
+```text
+  ┌──────────────┐   start / stop / settings   ┌────────────────────────────────────────────┐
+  │    xpuway    │ ──────────────────────────▶ │ server  (serve/server.py, one per model)   │
+  │ terminal UI  │                             │  OpenAI + Anthropic APIs, web page,         │
+  │  and CLI     │ ◀── status, logs, GPU stats │  scheduling of parallel chats               │
+  └──────┬───────┘                             └───────┬──────────────┬──────────────┬──────┘
+         │ download + prepare                          │              │              │
+         ▼                                             ▼              ▼              ▼
+  Hugging Face GGUF ──▶ pack + tokenizer      xestrata-engine   xestrata-vision  xestrata-image
+  (sha256-checked)      + config JSON         (text, on the     (pictures and    (image
+                                              Arc GPU)          video frames)    generation)
+```
+
+**xpuway** (this folder's `xpuway`, one Python file) is the control program. It knows the model families and their
+Hugging Face repositories, works out what fits your VRAM and RAM, downloads and prepares models, writes their
+configs, and starts and stops servers. It also reads GPU statistics from sysfs, `xpu-smi`, or XPU Manager's
+exporter.
+
+**The server** (`serve/server.py` in each release) runs one model. It serves the APIs and the web page, keeps a
+conversation cache so a follow-up message doesn't re-read the whole chat, and decides which chat goes next when
+several are active, so a short question doesn't wait behind a long prompt.
+
+**The engine** (`xestrata-engine`) does the computing on the GPU. It is a fork of
+[XeStrata](https://github.com/MistVVK/XeStrata) (a SYCL port of Strata for Intel GPUs) with
+[XeMaya](https://github.com/Jumbomuffin777/XeMaya) merged in and XPUWay's own changes on top. The source is in
+`engine/`, and `install.sh` compiles it with intel/llvm's DPC++. Some of its key ideas:
+
+- **Expert tiering.** In a mixture-of-experts model only a few experts run for each token. The engine keeps the
+  most used experts in VRAM, the rest in RAM (or read from the file), and runs the RAM experts on the CPU while the
+  GPU works. Usage is learned from your traffic and saved, so the cache warms up across restarts.
+- **Speculative decoding.** A small draft layer (the model's MTP layer) proposes several tokens; the full model
+  checks them in one pass. On the reference machine that accepts about 70% of drafts and doubles decode speed.
+- **Several cards.** A *layer split* puts the first layers on one card and the rest on the next. *Replicas* run a
+  full copy per card behind one server. *One server per card* runs different models side by side.
+- **Model shapes.** Each Qwen4 size is compiled as its own engine build (its "geometry"). That is why there are two
+  releases: `xpuway-1.0` (Qwen3.8 Flash-Next shape, which also runs the plain-path models) and
+  `xpuway-1.0-qwen4`.
+
+**Releases** (`release/<name>/`) are frozen builds: the engine programs with their libraries, the server, the tools
+and a Python venv. A config names the release it runs in its `exe` path, so rebuilding never changes a running
+model.
+
+## Folder layout
+
+```text
+XPUWay/
+├── xpuway            the control program (terminal UI + CLI)
+├── install.sh        checks the machine, builds the compiler and engine, links xpuway
+├── VERSION           1.0
+├── LICENSE           MIT (XPUWay's own files)
+├── MODELS.md         model families, requirements, benchmarks
+├── engine/           engine source (XeStrata + XeMaya + XPUWay changes; LGPL-3.0-or-later)
+├── templates/        built-in launch settings for new models
+├── tools/            make_release.sh (used by install.sh)
+├── configs/          your models' configs (written by xpuway; not in git)
+├── presets/          your saved presets (not in git)
+├── build/            build folders (made by install.sh; not in git)
+└── release/          built engines (made by install.sh; not in git)
+```
+
+Models and packs go to `~/.local/share/xestrata/` (models/, packs/, mtp/). Logs and learned expert profiles go to
+`~/.local/state/xpuway/`.
+
+## Monitoring (optional)
+
+`xpuway xpu` and the UI's XPUs view work out of the box from sysfs and `xpu-smi`. For per-card power, temperatures
+and a Grafana dashboard, run Intel's XPU Manager exporter (for example the
+[full-system-monitoring](https://github.com/intel/full-system-monitoring) stack). XPUWay reads it from
+`http://127.0.0.1:9471/metrics` (`XPUWAY_XPUMD`), and the UI's `g` key opens Grafana (`XPUWAY_GRAFANA`, default
+`http://localhost:3000`).
+
+## Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| No GPU found, or `Permission denied` on `/dev/dri` | Add yourself to the `render` group (`sudo usermod -aG render $USER`), then log out and in. |
+| `install.sh` stops at the compiler build | It needs `lld`, `libzstd-dev` and about 3.5 GB free; run it again and it continues where it stopped. |
+| `xpuway start` refuses: not enough RAM | Lower the context or the number of chats (`xpuway recommend ID`), or stop the other server. |
+| A model is slow on its first answers | The expert cache is still learning; it is saved, so later starts are fast. |
+| An answer is empty but `reasoning_content` is full | Thinking models (Inkling, Qwen) need a larger `max_tokens`, or `reasoning_effort: "low"`. |
+| Something else | `xpuway log ID 200` shows the server's log; the engine's log is in `~/.local/state/xpuway/ID.engine.log`. |
+
+**Kernel note:** Ubuntu's 7.0.0-40 and later kernels have a known bug in the `xe` driver's shared virtual memory.
+The engine warns about it at startup. Ubuntu's 7.0.0-38, or Fedora 44 and later, are not affected.
+
+## Credits and licenses
+
+- XPUWay's own files (`xpuway`, `install.sh`, `tools/`, `templates/`, the documents) are under the
+  **MIT License** (`LICENSE`).
+- The engine in `engine/` is based on [XeStrata](https://github.com/MistVVK/XeStrata) by MistVVK and contributors,
+  Strata by Niko1221 and contributors, and
+  [XeMaya](https://github.com/Jumbomuffin777/XeMaya) by Jumbomuffin777 and contributors, with code from
+  [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp). It is distributed under the
+  **LGPL-3.0-or-later** (`engine/COPYING.LESSER`, `engine/COPYING`, `engine/NOTICE`). Third-party code keeps its own
+  license (`engine/third_party/`, `engine/LICENSES/`).
+- The models are their authors' work under their own licenses: check each model's Hugging Face page.
+  `xpuway families` shows the license where it is known.

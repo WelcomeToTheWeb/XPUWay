@@ -1,0 +1,47 @@
+# XPUWay - what is NOT in the repository: everything the installer builds or downloads, and your own models'
+# configs.  The repository holds the control program (xpuway), the installer, the engine source (engine/),
+# the built-in config templates and the documents.
+
+# ---- built by install.sh ----
+/build/
+/release/
+/engine/.tools/
+/engine/third_party/main/llama.cpp/
+/engine/third_party/main/*.zip*
+
+# ---- your own models and presets (xpuway writes them) ----
+/configs/*
+!/configs/.gitkeep
+/presets/*
+!/presets/.gitkeep
+
+# ---- local working folders ----
+/archive/
+/engines/
+/toolchain/
+/reference/
+/.out/
+/out/
+
+# ---- backups, editor / OS / python noise ----
+*.bak
+*.bak-*
+__pycache__/
+*.py[cod]
+.obsidian/
+.cache/
+.pytest_cache/
+.DS_Store
+/*.log
+/*.tmp
+.local/
+
+# ---- secrets ----
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.token
+credentials*
+.netrc

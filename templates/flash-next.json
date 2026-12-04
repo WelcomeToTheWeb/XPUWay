@@ -1,0 +1,111 @@
+{
+  "exe": "@RELEASE@/engine/strata",
+  "args": [
+    "--pack",
+    "@PACKS@/MODEL",
+    "--native",
+    "@MODELS@/MODEL.gguf",
+    "--ple-gguf",
+    "@MODELS@/MODEL.gguf",
+    "--expert-profile",
+    "@RELEASE@/data/expert-profile.bin",
+    "--expert-profile-save",
+    "@STATE@/expert-profile-template-flash-next.bin",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "4096",
+    "--spec",
+    "4",
+    "--spec-min-p",
+    "0.5",
+    "--mtp",
+    "@HOME@/.local/share/xestrata/mtp/rt",
+    "--max-context",
+    "131072",
+    "--kv",
+    "int8",
+    "--kv-resident",
+    "0",
+    "--mmap-experts",
+    "--resident-budget-gib",
+    "14",
+    "--vram-reserve-mib",
+    "512",
+    "--pool-workers",
+    "13",
+    "--conversation-cache-mib",
+    "12288",
+    "--conversation-cache-slots",
+    "4",
+    "--conversation-cache-min-tokens",
+    "4096",
+    "--vision",
+    "--coupled-draft",
+    "--conversation-save",
+    "@STATE@/conv-save-template-flash-next",
+    "--conversation-save-mib",
+    "32768",
+    "--layer-split",
+    "24",
+    "--split-device",
+    "@CARD1@",
+    "--vram-reserve-later-mib",
+    "861"
+  ],
+  "parallel": 2,
+  "cwd": "@XPUWAY@/configs/template-flash-next",
+  "tokenizer": "@XPUWAY@/configs/template-flash-next/tokenizer",
+  "model_name": "template-flash-next",
+  "log": "@STATE@/template-flash-next.engine.log",
+  "env": {
+    "STRATA_PIPED_MTP": "0",
+    "STRATA_PREFILL_MMQ": "0",
+    "STRATA_YIELDS_MAX": "2",
+    "STRATA_YIELD_AFTER_S": "0",
+    "ONEAPI_DEVICE_SELECTOR": "level_zero:0,1"
+  },
+  "sampling": {
+    "temperature": 1
+  },
+  "reasoning_close_retry": true,
+  "xpuway": {
+    "description": "built-in template: Qwen3.8 Flash-Next, two 32 GB cards (layer split 24), 128K x 2, MTP drafts",
+    "server_env": {
+      "STRATA_ADMIT_SHORT_FIRST": "0",
+      "STRATA_YIELD_SHORT_FIRST": "1",
+      "STRATA_YIELDS_MAX": "2",
+      "STRATA_YIELD_AFTER_S": "0",
+      "STRATA_ADMIT_FRESH": "1",
+      "XESTRATA_YIELD_DRAIN": "1"
+    },
+    "port": 32123,
+    "network": false
+  },
+  "vram_elastic": false,
+  "layer_split": "24",
+  "template": {
+    "families": [
+      "swift",
+      "davidau-turbo",
+      "qwen-gsq",
+      "unsloth",
+      "huihui-unsloth",
+      "huihui-swift"
+    ],
+    "arch": "qwen",
+    "one_card": {
+      "drop": [
+        "--layer-split",
+        "--split-device",
+        "--vram-reserve-later-mib"
+      ],
+      "args": {
+        "--resident-budget-gib": "31",
+        "--conversation-cache-mib": "4096",
+        "--conversation-cache-slots": "2",
+        "--conversation-save-mib": "4096"
+      }
+    }
+  }
+}

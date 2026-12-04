@@ -1,0 +1,77 @@
+/* SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+/* XPUWay's theme over the shared tokens (tokens.css): the TUI's blue synthwave - deep navy, icy text, periwinkle muted,
+   neon cyan accent, hot pink focus - and a daylight version of it.  Loaded after tokens.css on every page. */
+:root{
+  --xw-cyan:#0e7490; --xw-pink:#c026d3; --xw-violet:#5b5bd6;
+  --xw-grad:linear-gradient(90deg,#0891b2 0%,#5b5bd6 55%,#c026d3 100%);
+
+  --st-bg:#f3f5ff;
+  --st-surface:#ffffff;
+  --st-surface-2:#eceffd;
+  --st-line:#d3d9f3;
+  --st-line-soft:#e5e9fa;
+  --st-ink:#0d1035;
+  --st-ink-soft:#262a55;
+  --st-ink-muted:#545a8a;
+  --st-icon:#262a55;
+
+  --st-accent:#0e7490;
+  --st-accent-hover:#155e75;
+  --st-accent-ink:#ffffff;
+  --st-accent-tint:#e0f6fa;
+  --st-accent-text:#0e7490;
+  --st-focus:#c026d3;
+
+  --st-info:#5b5bd6;     --st-info-tint:#ecebff;   --st-info-text:#4338ca;
+  --st-warn:#e08a00;     --st-warn-tint:#fff3e0;   --st-warn-text:#8a4b00;
+  --st-danger:#d6336c;   --st-danger-tint:#fde8ef; --st-danger-text:#a3164a;
+
+  --st-code-bg:#0b0f2e;  --st-code-ink:#dff7ff;
+
+  --st-r-sm:6px; --st-r-md:10px; --st-r-lg:14px; --st-r-xl:18px;
+  --st-sh-card:0 1px 2px rgba(13,16,53,.06),0 6px 18px rgba(13,16,53,.05);
+  --st-sh-pop:0 14px 40px rgba(13,16,53,.14),0 1px 3px rgba(13,16,53,.08);
+}
+[data-theme="dark"]{
+  --xw-cyan:#22e5f0; --xw-pink:#ff6ee7; --xw-violet:#8b93ff;
+  --xw-grad:linear-gradient(90deg,#22e5f0 0%,#8b93ff 55%,#ff6ee7 100%);
+
+  --st-bg:#070a24;
+  --st-surface:#0d1236;
+  --st-surface-2:#161c4c;
+  --st-line:#283070;
+  --st-line-soft:#1b2156;
+  --st-ink:#e6fbff;
+  --st-ink-soft:#c4d6ff;
+  --st-ink-muted:#8fa3f0;
+  --st-icon:#c4d6ff;
+
+  --st-accent:#22e5f0;
+  --st-accent-hover:#7af2f8;
+  --st-accent-ink:#03132a;
+  --st-accent-tint:rgba(34,229,240,.13);
+  --st-accent-text:#5ff0f7;
+  --st-focus:#ff6ee7;
+
+  --st-info:#8b93ff;     --st-info-tint:rgba(139,147,255,.15); --st-info-text:#b3b9ff;
+  --st-warn:#ffad5c;     --st-warn-tint:rgba(255,173,92,.14);  --st-warn-text:#ffc68f;
+  --st-danger:#ff5c8a;   --st-danger-tint:rgba(255,92,138,.14);--st-danger-text:#ff94b2;
+
+  --st-code-bg:#050720;  --st-code-ink:#dff7ff;
+
+  --st-sh-card:0 0 0 1px rgba(34,229,240,.03),0 10px 30px rgba(0,0,16,.45);
+  --st-sh-bar:0 12px 32px rgba(0,0,16,.55),0 2px 6px rgba(0,0,16,.4);
+  --st-sh-pop:0 16px 48px rgba(0,0,16,.6),0 0 0 1px rgba(139,147,255,.18);
+}
+[data-theme="dark"] body{background:radial-gradient(1200px 500px at 85% -10%,rgba(255,110,231,.07),transparent 60%),
+  radial-gradient(900px 500px at -10% 10%,rgba(34,229,240,.06),transparent 60%),var(--st-bg);background-attachment:fixed}
+
+/* the wordmark and the header's neon rule, on every page */
+.st-header__brand,.brand,.xw-brand{background:var(--xw-grad);-webkit-background-clip:text;background-clip:text;color:transparent;
+  font-weight:800;letter-spacing:-.4px}
+.st-header,header{border-bottom:1px solid transparent!important;
+  border-image:var(--xw-grad) 1!important}
+.xw-ver{font:500 11px var(--st-font-mono);color:var(--st-ink-muted);margin-left:8px;padding:2px 7px;border:1px solid var(--st-line);
+  border-radius:999px;-webkit-text-fill-color:currentColor;letter-spacing:0;vertical-align:middle;white-space:nowrap}
+@media (forced-colors:active){.st-header__brand,.brand,.xw-brand{color:CanvasText;background:none}}
