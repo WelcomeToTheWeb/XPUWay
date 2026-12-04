@@ -37,7 +37,7 @@ Version **1.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list 
 | **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B, Qwen3.6-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB to run two models at once |
 | **Disk** | About 10 GB for XPUWay and its compiler, plus the models (6–94 GB each; NVMe recommended) |
 | **System** | Linux with glibc 2.38+ (Ubuntu 24.04+, Fedora 40+), the `xe` or `i915` driver, Intel's compute runtime (Level Zero), Python 3.10+ |
-| **Optional** | `ffmpeg` (video input), Intel XPU Manager's exporter (richer GPU stats) |
+| **Optional** | `ffmpeg` (video input); Docker for the [monitoring stack](#monitoring) |
 
 See [MODELS.md](MODELS.md) for exactly what each model needs.
 
@@ -221,19 +221,36 @@ XPUWay/
 ├── configs/          your models' configs (written by xpuway; not in git)
 ├── presets/          your saved presets (not in git)
 ├── build/            build folders (made by install.sh; not in git)
-└── release/          built engines (made by install.sh; not in git)
+├── release/          built engines (made by install.sh; not in git)
+└── monitoring/       Intel's monitoring stack (install.sh --monitoring; not in git)
 ```
 
 Models and packs go to `~/.local/share/xestrata/` (models/, packs/, mtp/). Logs and learned expert profiles go to
 `~/.local/state/xpuway/`.
 
-## Monitoring (optional)
+## Monitoring
 
-`xpuway xpu` and the UI's XPUs view work out of the box from sysfs and `xpu-smi`. For per-card power, temperatures
-and a Grafana dashboard, run Intel's XPU Manager exporter (for example the
-[full-system-monitoring](https://github.com/intel/full-system-monitoring) stack). XPUWay reads it from
-`http://127.0.0.1:9471/metrics` (`XPUWAY_XPUMD`), and the UI's `g` key opens Grafana (`XPUWAY_GRAFANA`, default
-`http://localhost:3000`).
+Every server has a **Monitor** tab in its web page (`http://127.0.0.1:<port>/#monitor`, or `/dashboard`):
+- **Overview:** the server's state, live streams and throughput, and the conversation cache.
+- **XPUs:** each card's load, VRAM, power and temperature, with what it holds (layers, replica, images) and a timeline.
+- **Requests:** recent requests, with each one's prompt and answer.
+
+`xpuway xpu` and the terminal UI's XPUs view show the same per-card figures. All of this works without anything
+extra: the cards are read from sysfs and `xpu-smi`.
+
+For more accurate per-card power, temperatures and engine load, plus Grafana dashboards, add Intel's monitoring
+stack ([full-system-monitoring](https://github.com/intel/full-system-monitoring): XPU Manager's exporter,
+Prometheus and Grafana, in Docker):
+
+```bash
+./install.sh --monitoring
+```
+
+It clones the stack into `monitoring/` and starts it with `docker compose up -d`. Everything listens on this machine
+only. xpuway and the Monitor tab pick up the exporter automatically (`http://127.0.0.1:9471/metrics`, or set
+`XPUWAY_XPUMD`). Grafana is at `http://localhost:3000` (`XPUWAY_GRAFANA`), and the UI's `g` key opens it. Stop
+the stack with `cd monitoring && docker compose down`. It needs Docker with the Compose plugin, and your user in the
+`docker` group.
 
 ## Troubleshooting
 

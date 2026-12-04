@@ -8,6 +8,7 @@
 /engine/.tools/
 /engine/third_party/main/llama.cpp/
 /engine/third_party/main/*.zip*
+/monitoring/
 
 # ---- your own models and presets (xpuway writes them) ----
 /configs/*

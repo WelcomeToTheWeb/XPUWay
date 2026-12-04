@@ -6,6 +6,7 @@
 #   ./install.sh --deps           also install missing system packages (apt or dnf, asks for sudo)
 #   ./install.sh --link           only link ~/.local/bin/xpuway (the engine is already built)
 #   ./install.sh --uninstall      remove the link (built releases and models stay)
+#   ./install.sh --monitoring     optional: start Intel's XPU Manager + Prometheus + Grafana stack (Docker)
 #
 # Options:
 #   --intel-llvm DIR   use a DPC++ 7.2.1 (or later) you already built (DIR holds bin/clang++, lib/libsycl.so)
@@ -26,7 +27,10 @@ BUILD="$HERE/build"
 BVENV="$BUILD/venv"
 BIN="$HOME/.local/bin"
 SUDO_LINK=""
-DO_CHECK=1 DO_BUILD=1 DO_LINK=1 DEPS=0 UNINSTALL=0 REBUILD=0
+DO_CHECK=1 DO_BUILD=1 DO_LINK=1 DO_MON=0 DEPS=0 UNINSTALL=0 REBUILD=0
+MON_DIR="$HERE/monitoring"
+MON_REPO="https://github.com/intel/full-system-monitoring.git"
+MON_COMMIT="2ec1a2a"          # the version XPUWay was tested with
 INTEL_LLVM="${XPUWAY_INTEL_LLVM:-}"
 GEOMETRIES="flash_next qwen4_35b_a3b"
 JOBS=""
@@ -48,7 +52,8 @@ while [ $# -gt 0 ]; do
         --jobs)       JOBS="${2:?--jobs needs a number}"; shift ;;
         --rebuild)    REBUILD=1 ;;
         --system)     BIN="/usr/local/bin"; [ "$(id -u)" -eq 0 ] || SUDO_LINK="sudo" ;;
-        -h|--help)    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --monitoring) DO_MON=1; DO_CHECK=0; DO_BUILD=0; DO_LINK=0 ;;
+        -h|--help)    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)            die "unknown option $1 (see --help)" ;;
     esac
     shift
@@ -65,6 +70,42 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 echo "XPUWay $VERSION installer"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Optional: GPU monitoring (Intel XPU Manager exporter on :9471, Prometheus, Grafana on :3000; all on 127.0.0.1)
+# ---------------------------------------------------------------------------------------------------------------------
+setup_monitoring() {
+    say "GPU monitoring (Intel's full-system-monitoring stack)"
+    command -v docker >/dev/null || die "Docker is needed: https://docs.docker.com/engine/install/ (then add yourself to the docker group)"
+    docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is needed (Ubuntu: sudo apt install docker-compose-v2)"
+    docker info >/dev/null 2>&1 || die "cannot talk to Docker: sudo usermod -aG docker $USER (then log out and in), or start the docker service"
+    local running
+    running=$(docker ps --format '{{.Names}}' | grep -E '^(xpumd|intel-xpu-grafana|intel-xpu-prometheus)$' || true)
+    if [ -n "$running" ]; then
+        ok "already running here: $(echo $running | tr '\n' ' ')- left as it is"
+    else
+        if [ ! -d "$MON_DIR/.git" ]; then
+            git clone --quiet "$MON_REPO" "$MON_DIR"
+            git -C "$MON_DIR" -c advice.detachedHead=false checkout --quiet "$MON_COMMIT"
+        fi
+        ok "$MON_DIR ($(git -C "$MON_DIR" rev-parse --short HEAD))"
+        ( cd "$MON_DIR" && docker compose up -d )
+    fi
+    if curl -fsS -m 5 http://127.0.0.1:9471/metrics >/dev/null 2>&1; then ok "XPU Manager exporter answers on http://127.0.0.1:9471/metrics"
+    else warn "the exporter is not answering yet on :9471 (it can take a few seconds; check: docker logs xpumd)"; fi
+    echo
+    echo "Grafana: http://localhost:3000 (this machine only; for another computer use an SSH tunnel:"
+    echo "    ssh -L 3000:localhost:3000 $(hostname)"
+    echo "xpuway and the servers' Monitor tab use the exporter automatically."
+    if [ -z "$running" ]; then
+        echo "Stop it with:  cd $MON_DIR && docker compose down"
+    fi
+}
+
+if [ "$DO_MON" -eq 1 ]; then
+    setup_monitoring
+    exit 0
+fi
 
 # ---------------------------------------------------------------------------------------------------------------------
 # 1. Checks
