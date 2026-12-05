@@ -24,7 +24,7 @@ machine). From the command line: `xpuway families`, `xpuway sizes FAMILY` and `x
 - **Decode** is how fast the answer is written, in tokens per second (tok/s), for one chat unless the row says
   otherwise. **Prefill** is how fast the prompt is read.
 - **Reference machine:** 2× Intel Arc Pro B70 (32 GB each), Intel Core i7-14700K, Ubuntu 26.04 (kernel 7.0).
-  Most runs had 48 GB of DDR5 RAM; the Qwen4 runs and the quant tables' fit had 96 GB.
+  Most runs had 48 GB of DDR5 RAM; the Qwen4-35B-A3B runs and the quant tables' fit had 96 GB.
 - The runs used made-up prompts (random words, needle-in-a-haystack tests), mostly one run per row. Treat the
   numbers as a guide, not as guarantees. Decode moves by about ±5% between runs.
 - **Quality** is the score on a private set of 24 hard reasoning questions (12 × 2 variants), with the same probe
@@ -65,30 +65,30 @@ needs the second engine build (`release/xpuway-1.0-qwen4`), which `./install.sh`
 
 ✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
 
-| Quant | Download | In memory | 1 card | Notes |
-| --- | ---: | ---: | --- | --- |
-| UD-IQ1_S | 21.3 GB | 9.1 GiB | ✓ 256K × 1 | untested size |
-| UD-IQ1_M | 22.3 GB | 10.1 GiB | ✓ 256K × 1 | untested size |
-| UD-IQ2_XXS | 23.4 GB | 11.1 GiB | ✓ 256K × 1 | untested size |
-| UD-IQ2_XS | 24.5 GB | 12.1 GiB | ✓ 256K × 1 | untested size |
-| UD-IQ2_S | 25.5 GB | 13.1 GiB | ✓ 256K × 1 | untested size |
-| UD-IQ2_M | 26.6 GB | 14.1 GiB | ✓ 256K × 1 | untested size |
-| UD-Q2_K_XL | 27.7 GB | 15.1 GiB | ✓ 256K × 1 | untested size |
-| UD-IQ3_XXS | 28.7 GB | 16.0 GiB | ✓ 256K × 1 | 3-bit i-quant, the bring-up size: 16.0 + 10.7 GiB (n-gram table) |
-| UD-IQ3_S | 29.8 GB | 17.0 GiB | ✓ 256K × 1 | untested size |
-| UD-Q3_K_XL | 30.9 GB | 18.0 GiB | ✓ 256K × 1 | untested size |
-| UD-IQ4_XS | 32.0 GB | 19.1 GiB | ✓ 256K × 1 | ~4-bit i-quant: 19.1 + 10.7 GiB |
-| UD-IQ4_NL | 33.1 GB | 20.1 GiB | ✓ 256K × 1 | untested size |
-| UD-Q4_K_S | 34.2 GB | 21.1 GiB | ✓ 256K × 1 | untested size |
-| UD-Q4_K_M | 35.2 GB | 22.0 GiB | ✓ 256K × 1 | untested size |
-| UD-Q4_K_XL | 36.2 GB | 23.0 GiB | ✓ 256K × 1 | 4-bit: 23.0 + 10.7 GiB |
-| UD-Q5_K_S | 41.3 GB | 24.1 GiB | ✓ 256K × 1 | untested size |
-| UD-Q5_K_M | 42.4 GB | 25.2 GiB | ✓ 256K × 1 | untested size |
-| UD-Q5_K_XL | 43.2 GB | 25.9 GiB | ✓ 256K × 1 | 5-bit: 25.9 + 14.3 GiB |
-| UD-Q6_K | 50.9 GB | 27.2 GiB | ✓ 256K × 1 | untested size |
-| UD-Q6_K_XL | 52.2 GB | 28.4 GiB | ✓ 256K × 1 | 6-bit: 28.4 + 20.3 GiB |
-| Q8_0 | 60.0 GB | 35.6 GiB | ~ 256K × 1 | 8-bit: 35.6 + 20.3 GiB, two cards |
-| UD-Q8_K_XL | 62.3 GB | 37.7 GiB | ~ 256K × 1 | untested size |
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| UD-IQ1_S | 21.3 GB | 9.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-IQ1_M | 22.3 GB | 10.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-IQ2_XXS | 23.4 GB | 11.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-IQ2_XS | 24.5 GB | 12.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-IQ2_S | 25.5 GB | 13.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-IQ2_M | 26.6 GB | 14.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-Q2_K_XL | 27.7 GB | 15.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-IQ3_XXS | 28.7 GB | 16.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit i-quant, the bring-up size: 16.0 + 10.7 GiB (n-gram table) |
+| UD-IQ3_S | 29.8 GB | 17.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-Q3_K_XL | 30.9 GB | 18.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-IQ4_XS | 32.0 GB | 19.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | ~4-bit i-quant: 19.1 + 10.7 GiB |
+| UD-IQ4_NL | 33.1 GB | 20.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-Q4_K_S | 34.2 GB | 21.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-Q4_K_M | 35.2 GB | 22.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-Q4_K_XL | 36.2 GB | 23.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 4-bit: 23.0 + 10.7 GiB |
+| UD-Q5_K_S | 41.3 GB | 24.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-Q5_K_M | 42.4 GB | 25.2 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-Q5_K_XL | 43.2 GB | 25.9 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 5-bit: 25.9 + 14.3 GiB |
+| UD-Q6_K | 50.9 GB | 27.2 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| UD-Q6_K_XL | 52.2 GB | 28.4 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 6-bit: 28.4 + 20.3 GiB |
+| Q8_0 | 60.0 GB | 35.6 GiB | ~ 256K × 1 | ✓ 128K × 6 | 8-bit: 35.6 + 20.3 GiB, two cards |
+| UD-Q8_K_XL | 62.3 GB | 37.7 GiB | ~ 256K × 1 | ✓ 128K × 6 | untested size |
 
 ### Qwen4-35B-A3B Uncensored (AtomicChat)
 
@@ -98,18 +98,19 @@ Qwen4-35B-A3B with the refusal direction removed (AtomicChat 'AD' builds: 3/20 r
 
 ✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
 
-| Quant | Download | In memory | 1 card | Notes |
-| --- | ---: | ---: | --- | --- |
-| AD-IQ2_XXS | 23.1 GB | 10.9 GiB | ✓ 256K × 1 | untested size |
-| AD-IQ2_XS | 24.2 GB | 11.9 GiB | ✓ 256K × 1 | untested size |
-| AD-IQ3_S | 31.1 GB | 18.3 GiB | ✓ 256K × 1 | 3-bit i-quant: 29.0 GiB with the token table |
-| AD-IQ4_XS | 35.4 GB | 22.3 GiB | ✓ 256K × 1 | ~4-bit: 33.0 GiB |
-| AD-Q4_K_M | 38.6 GB | 25.2 GiB | ✓ 256K × 1 | 4-bit: 35.9 GiB |
-| AD-Q5_K_M | 43.7 GB | 30.0 GiB | ~ 256K × 1 | 5-bit: 40.7 GiB |
-| AD-Q6_K | 54.1 GB | 39.7 GiB | ~ 256K × 1 | 6-bit: 50.4 GiB |
-| Q8_0 | 60.0 GB | 45.2 GiB | ~ 256K × 1 | 8-bit: 55.9 GiB |
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| AD-IQ2_XXS | 23.1 GB | 10.8 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| AD-IQ2_XS | 24.2 GB | 11.8 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| AD-IQ3_S | 31.1 GB | 18.2 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit i-quant: 29.0 GiB with the token table |
+| AD-IQ4_XS | 35.4 GB | 21.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | ~4-bit: 33.0 GiB |
+| AD-Q4_K_M | 38.6 GB | 22.8 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 4-bit: 35.9 GiB |
+| AD-Q5_K_M | 43.7 GB | 26.3 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 5-bit: 40.7 GiB |
+| AD-Q6_K | 54.1 GB | 30.2 GiB | ~ 256K × 1 | ✓ 128K × 6 | 6-bit: 50.4 GiB |
+| Q8_0 | 60.0 GB | 35.6 GiB | ~ 256K × 1 | ✓ 128K × 6 | 8-bit: 55.9 GiB |
 
 **Needs:** one 32 GB card and 32 GB of RAM (48 GB or more if you also generate images or use long contexts).
+With two cards, the 8-bit sizes fit in VRAM as a layer split, or each card runs a copy (more chats at once).
 
 **Measured:**
 
@@ -138,17 +139,17 @@ layer for drafts. Most variations are uncensored ("heretic").
 
 ✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
 
-| Quant | Download | In memory | 1 card | Notes |
-| --- | ---: | ---: | --- | --- |
-| Q3_K_M | 17.3 GB | 16.1 GiB | ✓ 200K × 1 | untested size |
-| Q3_K_L | 18.7 GB | 17.4 GiB | ✓ 200K × 1 | untested size |
-| Q4_K_S | 20.4 GB | 19.0 GiB | ✓ 200K × 1 | untested size |
-| Q4_K_M | 21.8 GB | 20.3 GiB | ✓ 200K × 1 | 4-bit: 20.3 GiB, room for longer contexts |
-| Q5_K_S | 24.6 GB | 22.9 GiB | ✓ 200K × 1 | untested size |
-| Q5_K_M | 25.4 GB | 23.6 GiB | ✓ 200K × 1 | 5-bit: 23.6 GiB |
-| Q6_K | 29.3 GB | 27.3 GiB | ✓ 32K × 1 | 6-bit: 27.3 GiB, little room left on one 32 GB card |
-| Q8_0 | 37.8 GB | 35.2 GiB | ✗ 7.1 GiB too big for one card | untested size |
-| BF16 | 71.1 GB | 66.2 GiB | ✗ 38.0 GiB too big for one card | untested size |
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| Q3_K_M | 17.3 GB | 16.1 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
+| Q3_K_L | 18.7 GB | 17.4 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
+| Q4_K_S | 20.4 GB | 19.0 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
+| Q4_K_M | 21.8 GB | 20.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 4-bit: 20.3 GiB, room for longer contexts |
+| Q5_K_S | 24.6 GB | 22.9 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
+| Q5_K_M | 25.4 GB | 23.6 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 5-bit: 23.6 GiB |
+| Q6_K | 29.3 GB | 27.3 GiB | ~ 200K × 1 | ✓ 128K × 3 | 6-bit: 27.3 GiB, little room left on one 32 GB card |
+| Q8_0 | 37.8 GB | 35.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | untested size |
+| BF16 | 71.1 GB | 66.2 GiB | ~ 200K × 1 | ~ 128K × 3 | untested size |
 
 ### Qwen3.6-35B-A3B (Unsloth)
 
@@ -158,11 +159,11 @@ layer for drafts. Most variations are uncensored ("heretic").
 
 ✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
 
-| Quant | Download | In memory | 1 card | Notes |
-| --- | ---: | ---: | --- | --- |
-| UD-Q4_K_XL | 22.9 GB | 21.3 GiB | ✓ 200K × 1 | 4-bit (Unsloth Dynamic), the engine's tested size: 21.3 GiB |
-| UD-Q6_K_XL | 32.6 GB | 30.4 GiB | ✗ 2.2 GiB too big for one card | 6-bit: 30.4 GiB |
-| Q8_0 | 37.8 GB | 35.2 GiB | ✗ 7.1 GiB too big for one card | 8-bit: 35.2 GiB |
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| UD-Q4_K_XL | 22.9 GB | 21.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 4-bit (Unsloth Dynamic), the engine's tested size: 21.3 GiB |
+| UD-Q6_K_XL | 32.6 GB | 30.4 GiB | ~ 200K × 1 | ✓ 128K × 3 | 6-bit: 30.4 GiB |
+| Q8_0 | 37.8 GB | 35.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | 8-bit: 35.2 GiB |
 
 ### Qwen3.6-35B-A3B heretic (APEX by SC117)
 
@@ -172,15 +173,16 @@ Llmfan46's heretic model in APEX mixed precision; check what it writes; MTP draf
 
 ✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
 
-| Quant | Download | In memory | 1 card | Notes |
-| --- | ---: | ---: | --- | --- |
-| MINI | 14.3 GB | 13.3 GiB | ✓ 200K × 1 | 2 and 3 bits: 13.3 GiB |
-| Compact | 17.0 GB | 15.8 GiB | ✓ 200K × 1 | 3 and 4 bits: 15.9 GiB |
-| Quality | 23.5 GB | 21.9 GiB | ✓ 200K × 1 | mixed 4 to 6 bits, the best by its authors' numbers: 21.9 GiB |
-| Balanced | 26.0 GB | 24.2 GiB | ✓ 128K × 1 | 5 and 6 bits: 24.2 GiB |
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| MINI | 14.3 GB | 13.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 2 and 3 bits: 13.3 GiB |
+| Compact | 17.0 GB | 15.8 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 3 and 4 bits: 15.9 GiB |
+| Quality | 23.5 GB | 21.9 GiB | ✓ 200K × 1 | ✓ 128K × 3 | mixed 4 to 6 bits, the best by its authors' numbers: 21.9 GiB |
+| Balanced | 26.0 GB | 24.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | 5 and 6 bits: 24.2 GiB |
 
-**Needs:** one 32 GB card. The experts stay in VRAM and are read from the file (`--mmap-experts`), so RAM use is
-small: 16 GB works and 32 GB is comfortable.
+**Needs:** one 32 GB card for the sizes up to about 26 GiB: the experts stay in VRAM and are read from the file
+(`--mmap-experts`), so RAM use is small (16 GB works, 32 GB is comfortable). A bigger size keeps the experts one card
+cannot hold in RAM (`--resident-experts`), or splits its layers over two cards (the *layer split* layout).
 
 **Measured** (heretic):
 
@@ -388,12 +390,12 @@ pictures.
 
 ✓ Vision · – Video · – Image gen · – MTP drafts · ✓ Batching
 
-| Quant | Download | In memory | 1 card | Notes |
-| --- | ---: | ---: | --- | --- |
-| Q4_K_M | 6.0 GB | 5.6 GiB | ✓ 32K × 2 | 4-bit, with QSA indexers: 6.0 GB |
-| Q5_K_M | 6.8 GB | 6.3 GiB | ✓ 32K × 2 | 5-bit: 6.8 GB |
-| Q8_0 | 9.9 GB | 9.3 GiB | ✓ 32K × 2 | 8-bit: 9.9 GB |
-| BF16 | 18.6 GB | 17.3 GiB | ✓ 32K × 2 | the unquantized weights: 18.6 GB |
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| Q4_K_M | 6.0 GB | 5.6 GiB | ✓ 32K × 2 | ✓ 128K × 1 | 4-bit, with QSA indexers: 6.0 GB |
+| Q5_K_M | 6.8 GB | 6.3 GiB | ✓ 32K × 2 | ✓ 128K × 1 | 5-bit: 6.8 GB |
+| Q8_0 | 9.9 GB | 9.3 GiB | ✓ 32K × 2 | ✓ 128K × 1 | 8-bit: 9.9 GB |
+| BF16 | 18.6 GB | 17.3 GiB | ✓ 32K × 2 | ✓ 128K × 1 | the unquantized weights: 18.6 GB |
 
 **Needs:** one card with 16 GB or more. Not benchmarked on the reference machine.
 
@@ -408,7 +410,7 @@ since about 38 GiB of experts are read through the file cache.
 
 ## Image generation
 
-Any Flash-Next or Qwen4 server can also generate images with **Qwen-Image-2.1-Turbo** (uncensored text encoder, Q8_0)
+Any Flash-Next or Qwen4-35B-A3B server can also generate images with **Qwen-Image-2.1-Turbo** (uncensored text encoder, Q8_0)
 on XeStrata's image engine, through `POST /v1/images/generations` on the same port.
 
 | Size | Time |

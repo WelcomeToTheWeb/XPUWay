@@ -5,7 +5,7 @@
 // it reads app.js' lastMetrics and headers() and works only while the Monitor tab is open.  Everything is inside one
 // function: app.js has names of its own ($, esc, fmt, spark, ...) in the page's global scope.
 "use strict";
-/* global lastMetrics, headers */
+/* global lastMetrics, headers, health */
 (() => {
 const $ = (id) => document.getElementById(`d-${id}`);
 const HIST = 120;
@@ -175,6 +175,7 @@ function loop() { tick().catch(() => {}).finally(() => setTimeout(loop, 1000)); 
 function redraw() {
   if (!open()) return;
   if (met && partOpen("overview")) { renderKpis(); renderLanes(); renderThroughput(); }
+  if (partOpen("overview")) { renderModel(); renderXpuRows(); }
   if (met && partOpen("xpus")) renderSystem();
   if (xpu && partOpen("xpus")) { renderCards(); renderTimeline(); }
   if (partOpen("overview")) renderPowerVram();
@@ -221,6 +222,54 @@ function renderPowerVram() {
     html("k-power", `${fmt(hw.gpu_power)}<small>W</small>`); text("k-power-s", "the server's card only");
     html("k-vram", `${gib(hw.gpu_mem_used)}<small>/ ${gib(hw.gpu_mem_total, 0)} GiB</small>`); text("k-vram-s", "the server's card only");
   }
+}
+
+// ------------------------------------------------------------------ Overview's XPU rows (the terminal UI's Running view)
+// the model's name over the state (XPUWay's label: alias · model quant), when the server was started by xpuway
+function renderModel() {
+  const el = document.getElementById("d-model");
+  const name = typeof health === "object" && health ? health.model_label || "" : "";
+  if (el.textContent !== name) el.textContent = name;
+  el.hidden = !name;
+}
+// one meter: the label, a bar, the value, the last two minutes; amber and red only when the value calls for it
+function meter(label, p, value, hist, max, cls = "") {
+  return `<div class="xm"><span class="xm__l">${esc(label)}</span><span class="xm__track"><i class="${cls}" style="width:${p.toFixed(1)}%"></i></span>
+    <span class="xm__v">${value}</span><span class="xm__spark">${spark(hist || [], max, "var(--st-accent)")}</span></div>`;
+}
+function renderXpuRows() {
+  const cards = (xpu && xpu.cards) || [];
+  text("xrows-src", cards.length ? (xpu.source === "xpumd" ? "from xpumd" : `from ${xpu.source}`) : "");
+  if (!xpu) return;
+  if (!cards.length) { html("xrows", `<div class="muted">No Intel GPU found.</div>`); }
+  else {
+    html("xrows", cards.map((c) => {
+      const h = (xpu.history || {})[c.pci] || {};
+      const g = gpuOf(c);
+      const roles = ((g && g.roles) || []).map((r) => ROLE[r] || r);
+      if (!roles.length && c.role) roles.push(c.layers && c.layers !== "all" ? `layers ${c.layers}` : "text model");
+      const use = roles.length ? `this server: ${roles.join(", ")}` : "another server, or free";
+      const below = c.link_max_gen && (c.link_gen < c.link_max_gen || c.link_width < c.link_max_width);
+      const link = c.link_gen ? `Gen${c.link_gen} x${c.link_width}${below ? ` of Gen${c.link_max_gen} x${c.link_max_width}` : ""}` : "";
+      const load = num(c.compute) ? c.compute : c.busy;
+      const vram = pct(c.mem_used, c.mem_total);
+      const temp = `${fmt(c.temp)}°C${num(c.mem_temp) ? ` <span class="muted">(memory ${fmt(c.mem_temp)}°C)</span>` : ""}`;
+      return `<div class="xrow">
+        <div class="xrow__head"><b>xpu${c.index}</b><span>${esc(c.name || "Intel GPU")}</span><span class="muted mono">${esc(c.pci)}</span>
+          ${link ? `<span class="muted${below ? " warn" : ""}">${esc(link)}</span>` : ""}<span class="xrow__use${roles.length ? " on" : ""}">${esc(use)}</span></div>
+        ${meter("Load", pct(load, 100), `${fmt(load, 1)}%`, (h.compute || []).some(num) ? h.compute : h.busy, 100)}
+        ${meter("VRAM", vram, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`, (h.mem_used || []).map((b) => (num(b) ? b / 1073741824 : b)),
+                (c.mem_total || 0) / 1073741824, tone(vram, 92, 98))}
+        ${meter("Power", pct(c.power, powerLimit(c)), `${fmt(c.power)} W`, h.power, powerLimit(c))}
+        <div class="xrow__foot"><span>${temp}</span><span>${fmt(c.freq)} / ${fmt(c.freq_max)} MHz</span>
+          <span>compute ${fmt(c.compute)}% · copy ${fmt(c.copy)}%</span></div>
+      </div>`;
+    }).join(""));
+  }
+  const hw = (met && met.hardware) || {};
+  const ram = pct(hw.ram_used, hw.ram_total);
+  html("xrows-ram", num(hw.ram_total) ? `<div class="xm"><span class="xm__l">RAM</span><span class="xm__track"><i class="${tone(ram, 85, 93)}" style="width:${ram.toFixed(1)}%"></i></span>
+    <span class="xm__v">${gib(hw.ram_used, 0)} / ${gib(hw.ram_total, 0)} GiB</span><span class="xm__spark"></span></div>` : "");
 }
 
 // ------------------------------------------------------------------ XPU cards

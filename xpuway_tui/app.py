@@ -133,7 +133,10 @@ class App:
     def crumb(self) -> str:
         g = self.g
         if self.wizard is not None:
-            return f"Setup {g.right} " + (f"preset {self.wizard.preset_name}" if self.wizard.preset_name else "new model")
+            wz = self.wizard
+            what = f"preset {wz.preset_name}" if wz.preset_name else \
+                "settings" if wz.m is not None and wz.t is None else "new model"
+            return f"Setup {g.right} {what}"
         title = dict(V.SECTIONS)[self.section]
         if self.section == "models":
             gr = self.cat.groups()
@@ -165,7 +168,8 @@ class App:
         s = self.section
         nav = [("↑↓", "move")]
         if s == "running":
-            return nav + [("s", "stop"), ("r", "restart"), ("e", "settings"), ("l", "log"), ("Tab", "sidebar")]
+            return nav + [("s", "stop"), ("r", "restart"), ("e", "settings"), ("l", "log"), ("o", "one address"),
+                          ("Tab", "sidebar")]
         if s == "presets":
             return nav + [("Enter", "start"), ("e", "edit"), ("x", "delete"), ("n", "new")]
         if s == "models":
@@ -234,20 +238,23 @@ class App:
 
     def key_running(self, k, ch) -> None:
         snaps = self.live_view["snaps"]
+        if ch == "o":
+            return self.ask_router()
         if self.move("running_i", k, len(snaps)) or self.back_to_side(k) or not snaps:
             return
         sv = snaps[min(self.running_i, len(snaps) - 1)]["running"]
         m = self.model_by_id(sv["id"])
         if ch == "s":
-            self.confirm(f"Stop {sv['id']}?", [f"Clients on port {sv['port']} lose it until it starts again.",
-                                                "Other servers keep running."],
+            self.confirm(f"Stop {self.name_of(sv['id'])}?",
+                         [f"Clients on port {sv['port']} lose it until it starts again.",
+                          "Other servers keep running."],
                          [("stop", "Stop it", "bad")], lambda: self.do_stop(sv))
         elif ch == "r":
             if m is None:
-                self.jobs.say(f"! {sv['id']} is not an XPUWay config: restart it where it was started")
+                self.jobs.say(f"! {self.name_of(sv['id'])} is not an XPUWay config: restart it where it was started")
                 return
-            self.confirm(f"Restart {sv['id']}?", ["It stops, then loads again with the settings in its config "
-                                                   "(this takes a few minutes)."],
+            self.confirm(f"Restart {self.name_of(sv['id'])}?",
+                         ["It stops, then loads again with the settings in its config (this takes a few minutes)."],
                          [("go", "Restart", "warn")], lambda: self.do_start(m, [sv["pid"]]))
         elif ch == "e" and m is not None:
             self.open_wizard(model=m)
@@ -255,6 +262,28 @@ class App:
             srcs = self.log_sources()
             self.log_i = next((i for i, (n, _p) in enumerate(srcs) if n == sv["id"]), 0)
             self.log_scroll, self.section = 0, "log"
+
+    def ask_router(self) -> None:
+        """o on Running: one address for every model (xpuway router), on or off."""
+        X, rs = self.X, self.X.router_settings()
+        port = rs["port"]
+        if rs["on"]:
+            self.confirm(f"Turn the router on port {port} off?",
+                         [f"Clients of port {port} lose every model behind it. A server moved behind it keeps its own "
+                          "port until it starts again."],
+                         [("off", "Turn it off", "warn")],
+                         lambda: self.do_quick(lambda: (X.save_router(on=False), X.stop_router(say=lambda m: None)),
+                                               "router off"))
+            return
+        held = next((sn["running"] for sn in self.live_view["snaps"] if sn["running"]["port"] == port), None)
+        lines = [f"Every running model answers on port {port}; a request goes to the model its \"model\" names, and "
+                 "the web page gets a model picker. Servers on other ports keep answering there too."]
+        if held:
+            lines.append(f"{self.name_of(held['id'])} listens on port {port} now: the router starts once it restarts "
+                         f"behind it (r on it), on port {port + X.ROUTER_SHIFT}.")
+        self.confirm(f"Serve every model on port {port}?", lines, [("on", "Turn it on", "ok")],
+                     lambda: self.do_quick(lambda: (X.save_router(on=True), X.ensure_router(say=self.jobs.say)),
+                                           "router on"))
 
     def key_presets(self, k, ch) -> None:
         ps = self.live_view["presets"]
@@ -279,32 +308,34 @@ class App:
             self.start_preset(p, m)
 
     def key_installed(self, k, ch) -> None:
-        ms = self.live_view["models"]
-        if self.move("installed_i", k, len(ms)) or self.back_to_side(k) or not ms:
+        groups = self.installed_groups()
+        if self.move("installed_i", k, len(groups)) or self.back_to_side(k) or not groups:
             return
-        m = ms[min(self.installed_i, len(ms) - 1)]
+        gr = groups[min(self.installed_i, len(groups) - 1)]
+        m = gr["base"]
         if m.get("error"):
             if ch == "x":
                 self.ask_remove(m)
             return
-        sv = next((sn["running"] for sn in self.live_view["snaps"] if sn["running"]["id"] == m["id"]), None)
+        label = self.X.model_label(m)[0]
+        sv = next((sn["running"] for sn in self.live_view["snaps"] if sn["running"]["id"] in gr["ids"]), None)
         if k in (10, 13):
             self.ask_start(m)
         elif ch == "s":
             if sv is None:
-                self.jobs.say(f"{m['id']} is not running")
+                self.jobs.say(f"{label} is not running")
             else:
-                self.confirm(f"Stop {m['id']}?", [f"Clients on port {sv['port']} lose it."],
+                self.confirm(f"Stop {label}?", [f"Clients on port {sv['port']} lose it."],
                              [("stop", "Stop it", "bad")], lambda: self.do_stop(sv))
         elif ch == "e":
             self.open_wizard(model=m)
         elif ch == "p":
-            self.ask_input("Save as a preset", f"A name for {m['id']}'s current settings:",
+            self.ask_input("Save as a preset", f"A name for {label}'s current settings:",
                            m["id"].replace("xpuway-", "")[:48],
                            lambda name: self.X.save_preset(name, self.X.preset_of(m)) and None,
                            "preset {} saved")
         elif ch == "x":
-            self.ask_remove(m)
+            self.ask_remove(m, gr["layouts"])
 
     def key_models(self, k, ch) -> None:
         groups = self.cat.groups()
@@ -482,7 +513,8 @@ class App:
             if not opt["gpus"]:
                 wz.err = opt["note"] or "no card can run it"
                 return
-            wz.f["gpus"], wz.f["card"] = opt["gpus"], opt["card"]
+            wz.f["gpus"], wz.f["card"] = opt["gpus"], opt["card"] or wz.f["card"]
+            wz.f["layout"] = opt.get("layout") or ("split" if opt["gpus"] > 1 else "one")
             rc, rp = wz.recommend_now()
             ft = wz.fit_now()
             if ft is None or not ft["ok"]:
@@ -497,6 +529,13 @@ class App:
             wz.cycle("par", wz.concurrencies(), d)
         elif key == "kv":
             wz.cycle("kv", wz.kv_choices(), d)
+        elif key == "split_at":
+            n = wz.layers() or 64
+            cur = f["split_at"] or n // 2
+            f["split_at"] = min(n - 1, max(1, cur + d))
+        elif key == "helper_mib":
+            wz.cycle("helper_mib", list(range(2000, 16001, 2000)) + [4000] if f["helper_mib"] not in
+                     range(2000, 16001, 2000) else list(range(2000, 16001, 2000)), d)
         elif key == "vision":
             wz.cycle("vision", wz.vision_choices(), d)
         elif key in ("fps", "frames", "ftok"):
@@ -556,9 +595,9 @@ class App:
                 wz.err = plan["error"]
                 return
             if plan["stop"]:
-                names = ", ".join(sv["id"] for sv in plan["stop"])
+                names = ", ".join(self.name_of(sv["id"]) for sv in plan["stop"])
                 return self.confirm("Stop servers to start it?", [
-                    f"Starting {wz.m['id']} stops {names} first (they use its cards or its port).",
+                    f"Starting {self.name_of(wz.m['id'])} stops {names} first (they use its cards or its port).",
                     X.plan_words(plan)], [("go", "Stop them and go", "warn")],
                     lambda: self.run_finish(wz, [sv["pid"] for sv in plan["stop"]]))
             allow = []
@@ -603,7 +642,7 @@ class App:
                 return ("err", f"set up, but not started: {plan['error']}")
             if plan["stop"] and (allow is None or any(sv["pid"] not in allow for sv in plan["stop"])):
                 return ("confirm", m, plan)
-            progress(f"starting {m['id']} (loading takes a few minutes)")
+            progress(f"starting {self.name_of(m['id'])} (loading takes a few minutes)")
             ok = X.start(m, [sv["pid"] for sv in plan["stop"]], say=say)
             return ("done", m, ok)
 
@@ -618,15 +657,16 @@ class App:
             elif res[0] == "confirm":
                 _k, m, plan = res
                 self.wizard = None
-                names = ", ".join(sv["id"] for sv in plan["stop"])
-                self.confirm(f"Start {m['id']}?", [f"It is installed. Starting it stops {names} first.",
-                                                    X.plan_words(plan)], [("go", "Stop them and start", "warn")],
+                names = ", ".join(self.name_of(sv["id"]) for sv in plan["stop"])
+                self.confirm(f"Start {self.name_of(m['id'])}?",
+                             [f"It is installed. Starting it stops {names} first.", X.plan_words(plan)],
+                             [("go", "Stop them and start", "warn")],
                              lambda: self.do_start(m, [sv["pid"] for sv in plan["stop"]]))
             else:
                 _k, m, ok = res
                 if self.wizard is wz:
                     self.wizard = None
-                bits = [f"{m['id']} set up"] + ([f"preset {name} saved"] if name else []) + \
+                bits = [f"{self.name_of(m['id'])} set up"] + ([f"preset {name} saved"] if name else []) + \
                     (["started" if ok else "did not start (see the Log)"] if start else [])
                 self.jobs.note(", ".join(bits), "ok" if ok is not False else "warn")
                 self.section, self.focus = ("running" if start and ok else "installed"), "main"
@@ -646,6 +686,17 @@ class App:
         self.wizard = None
 
     # -------------------------------------------------------------------------------------------- actions
+    def name_of(self, mid) -> str:
+        """What a person reads for a config id: its alias and model name (xpuway's model_label)."""
+        return self.X.model_label(self.model_by_id(mid), mid)[0]
+
+    def installed_groups(self):
+        """The Installed list: one entry a model file (xpuway's model_groups), worked out once per poll."""
+        ms = self.live_view["models"]
+        if getattr(self, "_groups_of", None) is not ms:
+            self._groups_of, self._groups = ms, self.X.model_groups(ms)
+        return self._groups
+
     def model_by_id(self, mid):
         return next((m for m in self.live_view["models"] if m["id"] == mid and not m.get("error")), None)
 
@@ -656,14 +707,15 @@ class App:
             self.jobs.say(f"! {ex}")
             return
         if plan.get("error"):
-            self.jobs.say(f"! not starting {m['id']}: {plan['error']}")
+            self.jobs.say(f"! not starting {self.name_of(m['id'])}: {plan['error']}")
             return
         lines = [self.X.plan_words(plan), "Loading takes a few minutes; the status line follows it."]
         if plan["stop"]:
-            self.confirm(f"Start {m['id']}?", lines, [("go", "Stop them and start", "warn")],
+            self.confirm(f"Start {self.name_of(m['id'])}?", lines, [("go", "Stop them and start", "warn")],
                          lambda: self.do_start(m, [sv["pid"] for sv in plan["stop"]]))
         else:
-            self.confirm(f"Start {m['id']}?", lines, [("go", "Start", "ok")], lambda: self.do_start(m, []))
+            self.confirm(f"Start {self.name_of(m['id'])}?", lines, [("go", "Start", "ok")],
+                         lambda: self.do_start(m, []))
 
     def start_preset(self, p, m) -> None:
         X = self.X
@@ -679,7 +731,7 @@ class App:
 
         def job(say, progress):
             X.apply_settings(m, p)
-            progress(f"starting {m['id']} (loading takes a few minutes)")
+            progress(f"starting {self.name_of(m['id'])} (loading takes a few minutes)")
             return X.start(m, allow, say=say)
         self.confirm(f"Start the preset {p['name']}?", [X.preset_line(p), X.plan_words(plan)],
                      [("go", "Stop them and start" if allow else "Start", "warn" if allow else "ok")],
@@ -689,15 +741,15 @@ class App:
         def then(ok):
             self.live.kick.set()
             if ok:
-                self.jobs.note(f"{m['id']} is running", "ok")
+                self.jobs.note(f"{self.name_of(m['id'])} is running", "ok")
                 self.section, self.focus = "running", "main"
             elif ok is not None:
-                self.jobs.say(f"! {m['id']} did not start: see the Log")
+                self.jobs.say(f"! {self.name_of(m['id'])} did not start: see the Log")
         return then
 
     def do_start(self, m, allow) -> None:
         X = self.X
-        if not self.jobs.run(f"starting {m['id']}", lambda say, progress: X.start(m, allow, say=say),
+        if not self.jobs.run(f"starting {self.name_of(m['id'])}", lambda say, progress: X.start(m, allow, say=say),
                              self.after_start(m)):
             self.jobs.say("! another job is running")
 
@@ -706,8 +758,9 @@ class App:
 
         def then(ok):
             self.live.kick.set()
-            self.jobs.note(f"{sv['id']} stopped", "ok") if ok else self.jobs.say(f"! {sv['id']} did not stop")
-        if not self.jobs.run(f"stopping {sv['id']}", lambda say, progress: X.stop(sv, say=say), then):
+            name = self.name_of(sv["id"])
+            self.jobs.note(f"{name} stopped", "ok") if ok else self.jobs.say(f"! {name} did not stop")
+        if not self.jobs.run(f"stopping {self.name_of(sv['id'])}", lambda say, progress: X.stop(sv, say=say), then):
             self.jobs.say("! another job is running")
 
     def do_quick(self, fn, msg) -> None:
@@ -750,38 +803,51 @@ class App:
                      lambda: self.jobs.run(f"installing {t['label']}", job, then) or
                      self.jobs.say("! another job is running"))
 
-    def ask_remove(self, m) -> None:
+    def ask_remove(self, m, layouts=()) -> None:
+        """Remove an installed model: its config and its other layouts' configs (and the presets of each); with the
+        files, the folders no other config uses."""
         X = self.X
-        if any(sn["running"]["id"] == m["id"] for sn in self.live_view["snaps"]):
-            self.jobs.say(f"! {m['id']} is running: stop it first (s)")
+        group = [m, *layouts]
+        ids = {x["id"] for x in group}
+        label = m["id"] if m.get("error") else X.model_label(m)[0]
+        if any(sn["running"]["id"] in ids for sn in self.live_view["snaps"]):
+            self.jobs.say(f"! {label} is running: stop it first (s)")
             return
         try:
-            plan = X.removal_plan(m) if not m.get("error") else {"bytes": 0, "presets": [], "files": [], "kept": []}
+            plan = X.removal_plan(m, ids - {m["id"]}) if not m.get("error") else \
+                {"bytes": 0, "presets": [], "files": [], "kept": []}
+            presets = list(plan["presets"])
+            for x in layouts:
+                presets += X.removal_plan(x)["presets"]
         except Exception as ex:
             self.jobs.say(f"! {ex}")
             return
-        lines = [f"configs/{m['id']}.json is removed (a copy is kept)."]
-        if plan["presets"]:
-            lines.append(f"Presets that use it go too: {', '.join(plan['presets'])}.")
+        n = len(group)
+        lines = [f"Its config{'s' if n > 1 else ''} ({n}) {'are' if n > 1 else 'is'} removed (a copy is kept)."]
+        if presets:
+            lines.append(f"Presets that use it go too: {', '.join(presets)}.")
         if plan["files"]:
             lines.append(f"With the files: {len(plan['files'])} folder(s), {plan['bytes'] / 1e9:.1f} GB, that no other "
                          "config uses.")
         if plan.get("kept"):
             lines.append(f"Kept (used by other configs): {len(plan['kept'])} folder(s).")
-        buttons = [("cfg", "Remove config", "warn")]
+        buttons = [("cfg", "Remove config" + ("s" if n > 1 else ""), "warn")]
         if plan["files"]:
             buttons.append(("all", f"Remove + files ({plan['bytes'] / 1e9:.0f} GB)", "bad"))
 
         def go(which):
             def job(say, progress):
-                return X.remove_model(m, which == "all", say=say)
+                for x in layouts:
+                    if not X.remove_model(x, False, say=say):
+                        return False
+                return X.remove_model(m, which == "all", say=say, besides=frozenset(ids - {m["id"]}))
 
             def then(ok):
                 self.live._slow = 0
                 self.live.kick.set()
-                self.jobs.note(f"{m['id']} removed", "ok") if ok else self.jobs.say(f"! {m['id']} was not removed")
-            self.jobs.run(f"removing {m['id']}", job, then)
-        self.confirm(f"Remove {m['id']}?", lines, buttons, go, pass_key=True)
+                self.jobs.note(f"{label} removed", "ok") if ok else self.jobs.say(f"! {label} was not removed")
+            self.jobs.run(f"removing {label}", job, then)
+        self.confirm(f"Remove {label}?", lines, buttons, go, pass_key=True)
 
     def ask_quit(self) -> None:
         label, _p, _s = self.jobs.state()

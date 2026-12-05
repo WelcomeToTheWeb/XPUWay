@@ -29,12 +29,18 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 </head>
 <body>
 <header class="st-header">
-  <span class="st-header__brand">XPUWay<span class="xw-ver" id="xw-ver" hidden></span></span>
+  <span class="st-header__brand">XPU<span class="xw-brand__way">Way</span><span class="xw-ver" id="xw-ver" hidden></span></span>
   <!-- the model on the GPU, when the host swaps models (config model_switcher); hidden otherwise -->
   <label class="model-switch" id="model-switch" hidden title="Which model is loaded. Only one fits on the GPU at a time: switching unloads this one and loads the other (about 2 minutes)."
          data-i18n-title="switch.title">
     <span class="model-switch__k" data-i18n="switch.model">Model</span>
     <select id="model-select" aria-label="Model on the GPU" data-i18n-label="switch.label"></select>
+  </label>
+  <!-- XPUWay: the model this page talks to, when XPUWay's router serves every model on one address (GET api/router);
+       hidden otherwise -->
+  <label class="model-switch route-switch" id="route-switch" hidden>
+    <span class="model-switch__k" data-i18n="switch.model">Model</span>
+    <select id="route-select" aria-label="Model" data-i18n-label="switch.model"></select>
   </label>
   <nav class="st-tabs" role="tablist" aria-label="Views" data-i18n-label="tab.views">
     <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat" aria-label="Chat" title="Chat" data-i18n-label="tab.chat" data-i18n-title="tab.chat">
@@ -729,6 +735,8 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
       <div class="st-card state-card">
         <div class="state-card__head">
           <span class="card-title" data-i18n="mon.state">Model state</span>
+          <!-- XPUWay: the model's name as xpuway shows it (/health model_label) -->
+          <span class="state-model" id="d-model" hidden></span>
           <span class="badges" id="state-badges">
             <span class="st-badge" data-s="idle" data-i18n="pill.idle">Idle</span>
             <span class="st-badge" data-s="unloaded" data-i18n="pill.unloaded">Unloaded</span>
@@ -756,6 +764,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
           <div class="kpi"><div class="l">Requests served</div><div class="v" id="d-k-req">–</div><div class="s" id="d-k-req-s">&nbsp;</div></div>
           <div class="kpi"><div class="l">Prompt cache reuse</div><div class="v" id="d-k-reuse">–</div><div class="s" id="d-k-reuse-s">&nbsp;</div></div>
           <div class="kpi"><div class="l">Draft acceptance</div><div class="v" id="d-k-draft">–</div><div class="s" id="d-k-draft-s">&nbsp;</div></div>
+        </section>
+        <!-- XPUWay: every card at a glance, as the terminal UI's Running view: load, VRAM and power with their last two
+             minutes, then the host's RAM (dashboard.js renderXpuRows) -->
+        <section class="panel xrows-panel" aria-label="XPUs">
+          <div class="ph"><h2>XPUs</h2><span class="muted" id="d-xrows-src"></span></div>
+          <div class="xrows" id="d-xrows"><div class="muted">Reading the XPUs…</div></div>
+          <div class="xrow-ram" id="d-xrows-ram"></div>
         </section>
         <section class="row2">
           <div class="panel">

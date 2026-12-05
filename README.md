@@ -79,11 +79,12 @@ xpuway
 
 Press **n** for a new setup. It walks you through each choice, one step at a time:
 
-1. **Family**: the architecture (Qwen4, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, Inkling, SenseNova).
+1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, Inkling, SenseNova).
 2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...).
 3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM) or
    **✗ too big** for your machine.
-4. **Cards**: one card, or all of them with the layers split between them.
+4. **Cards**: one card, or two in a *layout*: a layer split (one engine, its layers split at a point you choose),
+   a copy of the model on each card (replicas), or a helper card that holds more of its experts.
 5. **Parameters**: context length, chats at once, KV cache type, custom engine flags, with a live memory gauge.
 6. **Vision**: pictures and video, when the model reads them.
 7. **Image gen**: Qwen-Image-2.1-Turbo beside the chat model, when the model supports it.
@@ -99,9 +100,9 @@ server. The first download takes a while; later starts take seconds to a few min
 | Section | What it shows | Keys |
 | --- | --- | --- |
 | **1 Running** | each server: state, speed, slots, last request, cache reuse; each card: load, VRAM, power, temperature, clock, PCIe link, history | `s` stop, `r` restart, `e` settings, `l` log |
-| **2 Presets** | saved model + settings combinations | `Enter` start, `e` edit, `x` delete |
+| **2 Presets** | the ways to run a model: settings, cards and layout | `Enter` start, `e` edit, `x` delete |
 | **3 Models** | the catalog as columns: Families › Models › Quants, with fit badges and install state | `←→` columns, `Enter` set up, `i` install, `r` refresh |
-| **4 Installed** | your configs, running or not | `Enter` start, `s` stop, `e` settings, `p` save as preset, `x` remove |
+| **4 Installed** | each downloaded model and quant, once | `Enter` start, `s` stop, `e` settings, `p` save as preset, `x` remove |
 | **5 Log** | this session's activity and each server's log | `←→` switch, `↑↓` scroll, `G` end |
 
 Everywhere: `1`-`5` jump to a section, `Tab` moves between the sidebar and the content, `n` starts a setup, `?` lists
@@ -151,6 +152,13 @@ print(reply.choices[0].message.content)
 Any OpenAI- or Anthropic-compatible app works the same way: point its base URL at the server. Open
 `http://127.0.0.1:<port>/` in a browser for the chat page, or `/dashboard` for live monitoring.
 
+**One address for every model.** `xpuway router on` (or `o` on the UI's Running screen) puts a router on port 32123
+(`xpuway router on PORT local|network` picks another). A request goes to the running model its `"model"` field names:
+the model's id, one of its aliases, or the name the UI shows. `GET /v1/models` lists every running model, and the chat
+page gets a model picker. The server set to the router's port moves to a port of its own on this machine (1000 higher)
+at its next start; servers on other ports keep answering there too. The router holds no key: an API key goes to the
+model's server, which checks it as before. `xpuway router off` turns it off.
+
 ## Everyday commands
 
 | Command | What it does |
@@ -159,6 +167,7 @@ Any OpenAI- or Anthropic-compatible app works the same way: point its base URL a
 | `xpuway status` | what is running, each server's state and every GPU |
 | `xpuway start ID` / `xpuway stop [ID]` | start a model / stop one (or every server, without ID) |
 | `xpuway log [ID] [N]` | the last N lines of a server's log |
+| `xpuway router [on \| off]` | one address (port 32123) for every running model, chosen by the request's `model` |
 | `xpuway xpu` | each Intel GPU: load, VRAM, temperature, power, clock, who uses it |
 | `xpuway recommend [ID]` | the context and parallel chats your VRAM and RAM allow |
 | `xpuway families` / `xpuway sizes FAMILY` | the model families / the sizes you can download |
@@ -176,6 +185,7 @@ model for changes to apply.
 xpuway set ID context 128k          # tokens of context per chat
 xpuway set ID concurrency 4         # chats served at the same time
 xpuway set ID gpus 2                # run on one card or split across two
+xpuway set ID layout split:20       # one | replicas | split[:LAYER] | helper[:MiB] (two cards)
 xpuway set ID card xpu1             # which card a one-card model uses
 xpuway set ID port 32125            # each running server needs its own port
 xpuway set ID access network        # listen on every interface (default: local)
@@ -229,8 +239,10 @@ several are active, so a short question doesn't wait behind a long prompt.
 - **Speculative decoding.** A small draft layer (the model's MTP layer) proposes several tokens; the full model
   checks them in one pass. On the reference machine that accepts about 70% of drafts and doubles decode speed.
 - **Several cards.** A *layer split* puts the first layers on one card and the rest on the next. *Replicas* run a
-  full copy per card behind one server. *One server per card* runs different models side by side.
-- **Model shapes.** Each Qwen4 size is compiled as its own engine build (its "geometry"). That is why there are two
+  full copy per card behind one server. A *helper card* keeps more of the experts for a model on the first card.
+  *One server per card* runs different models side by side. Each is a setting (the setup's Cards step, a preset, or
+  `xpuway set ID layout`), never a config of its own.
+- **Model shapes.** Qwen4-35B-A3B is compiled as its own engine build (its "geometry"). That is why there are two
   releases: `xpuway-1.0` (Qwen3.8 Flash-Next shape, which also runs the plain-path models) and
   `xpuway-1.0-qwen4`.
 
@@ -244,7 +256,8 @@ model.
 XPUWay/
 ├── xpuway            the control program (CLI; starts the terminal UI)
 ├── xpuway_tui/       the terminal UI (stdlib curses: theme, canvas, state, views, app)
-├── tests/            the UI's headless tests (python3 -m unittest discover -s tests)
+├── xpuway_router.py  the router: one address for every running model (xpuway router on)
+├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xpuway
 ├── VERSION           1.0.1
 ├── LICENSE           MIT (XPUWay's own files)

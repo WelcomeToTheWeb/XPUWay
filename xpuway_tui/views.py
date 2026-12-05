@@ -80,7 +80,7 @@ def header(app, cv) -> None:
 def sidebar(app, cv, top, bottom, sb) -> None:
     g, lv = app.g, app.live_view
     counts = {"running": len(lv["snaps"]), "presets": len(lv["presets"]),
-              "installed": len([m for m in lv["models"] if not m.get("error")])}
+              "installed": len([gr for gr in app.installed_groups() if not gr["base"].get("error")])}
     y = top + 1
     for i, (key, title) in enumerate(SECTIONS):
         n = counts.get(key)
@@ -212,12 +212,27 @@ def server_rows(app, snaps, mets) -> list:
         cards = ", ".join(app.X.card_name(c) for c in r["cards"]) or "?"
         par = live.get("parallel")
         slots = f"  {live.get('running', 0)}/{par} busy" if par else ""
-        m = app.model_by_id(r["id"])
-        alias = ((m or {}).get("cfg") or {}).get("aliases") or []
-        name = [(alias[0], "text"), (f" {r['id']}", "mute")] if alias else [(r["id"], "text")]
+        name = [(label_of(app, app.model_by_id(r["id"]), r["id"])[0], "text")]     # its cards follow
         rows.append([(f"{mark} ", st), *name, (f"  {word}", st),
                      (f"  :{r['port']} {where}  {cards}  up {fmt_dur(time.time() - r['since'])}{slots}", "mute")])
     return rows
+
+
+def layout_words(X, p) -> str:
+    """A preset's layout in words: "layer split at 20", "a copy per card", "helper card (4000 MiB)"."""
+    lay = p.get("layout") or "one"
+    w = getattr(X, "LAYOUT_WORDS", {}).get(lay, lay)
+    if lay == "split" and p.get("split_at"):
+        w += f" at {p['split_at']}"
+    if lay == "helper" and p.get("helper_mib"):
+        w += f" ({p['helper_mib']} MiB)"
+    return w
+
+
+def label_of(app, m, fallback=""):
+    """xpuway's model_label with this terminal's dot (ASCII terminals get "-")."""
+    label, tag = app.X.model_label(m, fallback)
+    return label.replace(" · ", f" {app.g.dot} "), tag
 
 
 def running(app, cv, top, bottom, x0, cw) -> None:
@@ -230,6 +245,11 @@ def running(app, cv, top, bottom, x0, cw) -> None:
         return
     heading(cv, y, x0, cw, "Servers", f"{len(snaps)}" if snaps else "")
     y += 1
+    rt = lv.get("router") or {}
+    if rt.get("on"):          # one address for every model (xpuway router): its line, ✓ when it answers
+        cv.segs(y, x0, [(f"{g.on if rt.get('running') else g.warn} ", "ok" if rt.get("running") else "warn"),
+                        (rt.get("words", ""), "text"), ("   o", "key"), (" turns it off", "mute")], cw)
+        y += 2
     if not snaps:
         cv.put(y, x0, f"{g.off} Nothing is running.", "text")
         cv.segs(y + 1, x0, [("  n", "key"), (" sets up a model;  ", "mute"), ("2", "key"), (" Presets or ", "mute"),
@@ -258,8 +278,7 @@ def server_detail(app, cv, y, x0, cw, sn, mets, bottom) -> int:
     if y > bottom:
         return y
     m = next((x for x in app.live_view["models"] if x["id"] == r["id"]), None)
-    fam = X.family_of(m) if m and m.get("cfg") else None
-    kv(cv, y, x0, cw, "Model", [(fam["title"] if fam else r["id"], "text"),
+    kv(cv, y, x0, cw, "Model", [(label_of(app, m, r["id"])[0], "text"),
                                  (f"  {X.fmt_ctx(eng['context'])} context" if isinstance(eng.get("context"), int)
                                   else "", "mute"),
                                  (f" x {live.get('parallel')}" if live.get("parallel") else "", "mute"),
@@ -338,7 +357,8 @@ def xpu_panel(app, cv, y, x0, cw, bottom) -> None:
     by = {}
     for sn in lv["snaps"]:
         for c in sn["running"]["cards"]:
-            by.setdefault(c, []).append(sn["running"]["id"])
+            rid = sn["running"]["id"]
+            by.setdefault(c, []).append(label_of(app, app.model_by_id(rid), rid)[0])
     bw = max(8, min(20, cw // 6))
     sw = max(8, min(30, cw - bw - 40))
     if bottom - y + 1 < len(cards) * 5 + 1:          # short screen: two lines a card
@@ -445,8 +465,11 @@ def presets(app, cv, top, bottom, x0, cw) -> None:
         mark, st = (g.on, "ok") if on else (g.off, "mute") if have else (g.warn, "warn")
         rows.append([(f"{mark} ", st), (f"{p['name']:<20}", "text"),
                      (f"  {X.fmt_ctx(int(p.get('context') or 4096))} x {p.get('concurrency') or 1}", "mute"),
+                     (f"  {layout_words(X, p)}" if p.get("layout") not in (None, "one") else "", "mute"),
                      (f"  {'network' if p.get('network') else 'local'} :{p.get('port', X.DEFAULT_PORT)}", "mute"),
-                     (f"  {p.get('model')}", "mute" if have else "warn")])
+                     ("  " + " ".join(x for x in label_of(app, app.model_by_id(p.get("model")), p.get("model", "?"))
+                                      if x),
+                      "mute" if have else "warn")])
     app.presets_i = max(0, min(app.presets_i, len(rows) - 1))
     heading(cv, top, x0, cw, "Presets", f"{len(ps)}")
     split = top + 1 + max(3, min(len(rows), (bottom - top) // 2))
@@ -458,13 +481,14 @@ def presets(app, cv, top, bottom, x0, cw) -> None:
         cv.put(y, x0, f"{g.no} presets/{p['name']}.json cannot be read: {p['error']}", "bad")
         return
     m = next((x for x in lv["models"] if x["id"] == p.get("model")), None)
-    fam = X.family_of(m) if m and not m.get("error") else None
-    kv(cv, y, x0, cw, "Model", [(p.get("model", "?"), "text"), (f"  {fam['title']}" if fam else "", "mute"),
+    kv(cv, y, x0, cw, "Model", [(label_of(app, m, p.get("model", "?"))[0], "text"),
                                  ("" if m else f"  {g.warn} not installed", "warn")])
     kv(cv, y + 1, x0, cw, "Runs", f"{X.fmt_ctx(int(p.get('context') or 4096))} context x {p.get('concurrency') or 1} "
-       f"chat{'s' if (p.get('concurrency') or 1) != 1 else ''} on " +
-       (X.card_name(p["card"]) if p.get("gpus") == 1 and p.get("card") else "1 card" if p.get("gpus") == 1 else
-        f"{p.get('gpus') or 'all'} cards"))
+       f"chat{'s' if (p.get('concurrency') or 1) != 1 else ''}" +
+       (f"{' on each card' if p['layout'] == 'replicas' else ''}, {layout_words(X, p)}"
+        if p.get("layout") not in (None, "one") else
+        " on " + (X.card_name(p["card"]) if p.get("gpus") == 1 and p.get("card") else "1 card" if p.get("gpus") == 1
+                  else f"{p.get('gpus') or 'all'} cards")))
     kv(cv, y + 2, x0, cw, "Access", [(f"{'network (0.0.0.0)' if p.get('network') else 'this machine only'}", "text"),
                                       (f"  port {p.get('port', X.DEFAULT_PORT)}", "text"),
                                       (f"  {g.ok} API key" if p.get("api_key") else f"  {g.dash} no API key",
@@ -588,9 +612,10 @@ def model_detail(app, cv, y, bottom, x0, cw, grp, e, t) -> None:
 
 # ------------------------------------------------------------------------------------------------------ Installed
 def installed(app, cv, top, bottom, x0, cw) -> None:
+    """One row a downloaded model (and quant); its other layouts are run through Presets."""
     g, lv, X = app.g, app.live_view, app.X
-    ms = lv["models"]
-    if not ms:
+    groups = app.installed_groups()
+    if not groups:
         empty_state(cv, top, bottom, x0, cw, "No models installed", [
             "Models are downloaded and set up from the catalog.",
             "", [("3", "key"), ("  Models: pick a family, a model and a quant, then ", "mute"), ("i", "key"),
@@ -599,34 +624,32 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
         return
     running_ids = {sn["running"]["id"] for sn in lv["snaps"]}
     rows = []
-    for m in ms:
+    for gr in groups:
+        m = gr["base"]
         if m.get("error"):
             rows.append([(f"{g.no} ", "bad"), (m["id"], "text"), ("  cannot be read", "bad")])
             continue
-        cfg = m["cfg"]
-        on = m["id"] in running_ids
-        fam = X.family_of(m)
-        cards = X.cards_of(cfg)
-        rows.append([(f"{g.on if on else g.off} ", "ok" if on else "mute"), (m["id"], "text"),
-                     (f"  {X.fmt_ctx(X.ctx_of(cfg))} x {X.par_of(cfg)}", "mute"),
-                     (f"  {', '.join(X.card_name(c) for c in cards) if X.gpus_of(cfg) == 1 else str(X.gpus_of(cfg)) + ' cards'}",
-                      "mute"),
-                     (f"  {fam['title'] if fam else ''}", "mute")])
+        on = bool(gr["ids"] & running_ids)
+        rows.append([(f"{g.on if on else g.off} ", "ok" if on else "mute"), (label_of(app, m)[0], "text")])
     app.installed_i = max(0, min(app.installed_i, len(rows) - 1))
-    heading(cv, top, x0, cw, "Installed", f"{len(ms)} configs in configs/")
+    heading(cv, top, x0, cw, "Installed", f"{len(groups)}")
     split = top + 1 + max(3, min(len(rows), (bottom - top) // 2))
     rows_list(app, cv, top + 1, x0, cw, split - top - 1, rows, app.installed_i, app.focus == "main", "installed")
     cv.hline(split, x0, cw)
-    m = ms[app.installed_i]
+    gr = groups[app.installed_i]
+    m = gr["base"]
     y = split + 1
     if m.get("error"):
         cv.put(y, x0, f"{g.no} configs/{m['id']}.json: {m['error']}", "bad", cw)
         return
     cfg = m["cfg"]
     fam = X.family_of(m)
-    on = m["id"] in running_ids
-    kv(cv, y, x0, cw, "Model", [(fam["title"] if fam else "(not in the catalog)", "text"),
-                                 (f"   {g.on} running" if on else f"   {g.off} stopped", "ok" if on else "mute")])
+    live = sorted(gr["ids"] & running_ids)
+    kv(cv, y, x0, cw, "Model", [(label_of(app, m)[0], "text"),
+                                ("" if fam else "  (not in the catalog)", "mute"),
+                                (f"   {g.on} running" if live else f"   {g.off} stopped", "ok" if live else "mute"),
+                                (f" as {label_of(app, app.model_by_id(live[0]))[1]}" if live and live[0] != m["id"]
+                                 and label_of(app, app.model_by_id(live[0]))[1] else "", "mute")])
     kv(cv, y + 1, x0, cw, "Runs", f"{X.fmt_ctx(X.ctx_of(cfg))} context x {X.par_of(cfg)} "
        f"chat{'s' if X.par_of(cfg) != 1 else ''} on "
        f"{X.cards_words(X.cards_of(cfg))}" + (f"   KV {X.arg_of(cfg, '--kv')}" if X.arg_of(cfg, "--kv") else ""))
@@ -639,10 +662,9 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
                                    "ok" if vm != "off" else "mute"),
                                   (f"   {g.ok if cfg.get('images') else g.dash} image gen",
                                    "ok" if cfg.get("images") else "mute")])
-    extra = (cfg.get("xpuway") or {}).get("extra_args")
-    if extra:
-        kv(cv, y + 4, x0, cw, "Flags", extra)
-    kv(cv, y + 5, x0, cw, "Config", [(f"configs/{m['id']}.json", "mute")])
+    names = [p["name"] for p in lv["presets"] if not p.get("error") and p.get("model") in gr["ids"]]
+    kv(cv, y + 4, x0, cw, "Presets", [(", ".join(names), "text")] if names else
+       [("none yet  ", "mute"), ("p", "key"), (" saves these settings as one", "mute")])
 
 
 # ------------------------------------------------------------------------------------------------------ Log
@@ -699,6 +721,15 @@ def wizard_steps(app, cv, top, bottom, sb) -> None:
         shown += 1
 
 
+def split_words(g, f, n) -> str:
+    """The split point row's value: "‹ 20 ›  of 40: layers 0-19 on the first card"."""
+    at = f["split_at"]
+    out = f"{g.left} {at or 'half'} {g.right}"
+    if n:
+        out += f"  of {n}: layers 0-{(at or n // 2) - 1} on the first card"
+    return out
+
+
 def wiz_rows(app, wz) -> list[dict]:
     """The current step's rows: {"key", "label", "value", "style", "kind", "help"}.  kind: choice (Enter takes it),
     cycle (←→ change), toggle, text (Enter types), action (Enter does it), info (shown, not selectable)."""
@@ -738,18 +769,26 @@ def wiz_rows(app, wz) -> list[dict]:
                          (" It is downloaded at the end of the setup." if not t.get("installed") else "")})
     elif step == "cards":
         for opt in wz.card_options():
-            on = opt["gpus"] == f["gpus"] and (opt["gpus"] != 1 or opt["card"] == f["card"])
+            on = opt["gpus"] == f["gpus"] and (opt["gpus"] != 1 or opt["card"] == f["card"]) and \
+                (opt["gpus"] == 1 or opt.get("layout", "split") == f["layout"])
             rows.append({"key": ("card", opt["card"], opt["gpus"]), "label": f"{g.on if on else g.off} {opt['label']}",
                          "value": opt["note"], "style": opt["style"], "kind": "choice", "opt": opt,
-                         "help": "One card leaves the others free for another model; all cards split the layers "
-                                 "between them for a model too big for one."})
+                         "help": {"replicas": "A full copy of the model on each card behind one server: twice "
+                                              "the chats at once, each copy with its own memory.",
+                                  "split": "One engine whose layers are split between the cards: for a model too big "
+                                           "for one, or more context. The split point is set on Parameters.",
+                                  "helper": "The model on the first card; the second keeps more of its experts (a "
+                                            "helper cache, size on Parameters) and is free for image jobs."}
+                         .get(opt.get("layout"), "One card leaves the others free for another model.")})
     elif step == "params":
         rc, rp = wz.recommend_now()
         rows += [
             {"key": "ctx", "label": "Context", "value": f"{g.left} {X.fmt_ctx(f['ctx'])} {g.right}", "style": "text",
              "kind": "cycle", "help": "The most tokens one chat may hold (prompt + answer). More context, more KV memory."},
-            {"key": "par", "label": "Chats at once", "value": f"{g.left} {f['par']} {g.right}", "style": "text",
-             "kind": "cycle", "help": "How many requests are answered together; each gets its own context."},
+            {"key": "par", "label": "Chats at once", "value": f"{g.left} {f['par']} {g.right}" +
+             (f"  on each card, {f['par'] * f['gpus']} in all" if f["layout"] == "replicas" else ""),
+             "style": "text", "kind": "cycle",
+             "help": "How many requests are answered together; each gets its own context."},
             {"key": "kv", "label": "KV cache", "value": f"{g.left} {f['kv'] or 'as configured'} {g.right}"
              if len(wz.kv_choices()) > 1 else "set by this family", "style": "text" if len(wz.kv_choices()) > 1
              else "mute", "kind": "cycle" if len(wz.kv_choices()) > 1 else "info",
@@ -758,6 +797,14 @@ def wiz_rows(app, wz) -> list[dict]:
             {"key": "extra", "label": "Custom flags", "value": f["extra"] or "(none)", "style": "text" if f["extra"]
              else "mute", "kind": "text", "help": "Extra engine flags, e.g. --prefill 2048. Enter types them; a flag "
                                                  "given here replaces the config's own."},
+            *([{"key": "split_at", "label": "Split at layer", "value": split_words(g, f, wz.layers()),
+                "style": "text", "kind": "cycle",
+                "help": "Where the layers move to the second card. Lower puts more on the second card (more room "
+                        "for context on the first)."}]
+              if f["layout"] == "split" and f["gpus"] > 1 else []),
+            *([{"key": "helper_mib", "label": "Helper cache", "value": f"{g.left} {f['helper_mib']} MiB {g.right}",
+                "style": "text", "kind": "cycle", "help": "How much of the second card holds extra experts."}]
+              if f["layout"] == "helper" else []),
             {"key": "rec", "label": "Use recommended", "value": f"{X.fmt_ctx(rc)} x {rp}", "style": "accent",
              "kind": "action", "help": "The most chats whose KV stays a modest share of VRAM at 128K or more, then "
                                        "the largest context that fits."},
@@ -974,7 +1021,8 @@ HELP = [
                     ("?", "this help"), ("q  Ctrl-C", "quit (servers keep running)")]),
     ("Lists", [("↑↓  j k", "move"), ("PgUp PgDn  g G", "page, top, end"), ("Enter", "the main action"),
                ("Esc", "back")]),
-    ("Running", [("s", "stop the server"), ("r", "restart it"), ("e", "change its settings"), ("l", "its log")]),
+    ("Running", [("s", "stop the server"), ("r", "restart it"), ("e", "change its settings"), ("l", "its log"),
+                 ("o", "one address for every model (router) on / off")]),
     ("Presets", [("Enter", "start"), ("e", "edit in the setup"), ("x", "delete")]),
     ("Models", [("←→", "families › models › quants"), ("Enter", "set it up (the wizard)"),
                 ("i", "install the quant"), ("r", "ask Hugging Face again")]),

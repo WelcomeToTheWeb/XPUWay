@@ -9238,6 +9238,7 @@ def make_handler(svc: Service):
                     # the start failure holds the engine's log path and its last lines: for the key holder only
                     tr_status = {**tr_status, "error": "the translation model did not start"}
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                                 "model_label": getattr(svc, "model_label", None),
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
                                  "web_search": svc.search_backend is not None,
@@ -13141,6 +13142,9 @@ def _main() -> int:
                                                       and cfg.get("fit_max_tokens") is not False))
     svc.vision_error = vision_error
     svc.vision_fallback = vision_fallback
+    # XPUWay: the name a person reads for the model ("WebAI-Max · Qwen3.8-Flash-Next (Unsloth UD) UD-IQ3_XXS"), from
+    # XESTRATA_MODEL_LABEL, which xpuway sets when it starts the server; the web pages show it in place of the id
+    svc.model_label = (envvars.get("MODEL_LABEL") or "").strip() or None
     eargs = [str(x) for x in cfg.get("args", [])]
     if "--device" in eargs[:-1] and eargs[eargs.index("--device") + 1] == "cpu":   # setup's model without a GPU
         svc.text_only = "the model runs on the CPU, which reads text only (a GPU reads images)"

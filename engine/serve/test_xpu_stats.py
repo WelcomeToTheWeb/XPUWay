@@ -119,6 +119,15 @@ class RolesTest(unittest.TestCase):
                          {"0000:03:00.0": {"role": "text", "layers": "all"}})
         self.assertEqual(xpu_stats.layer_roles(None, None, ["0000:03:00.0"]), {})
 
+    def test_config_names_its_card(self):
+        # a one-card config on the second card (gpu_pci): that card is the text model's, not the first one
+        f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump({"args": [], "gpu_pci": "07:00.0"}, f)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        self.assertEqual(xpu_stats.layer_roles(f.name, None, ["0000:03:00.0", "0000:07:00.0"]),
+                         {"0000:07:00.0": {"role": "text", "layers": "all"}})
+
 
 class IntegratedTest(unittest.TestCase):
     """The processor's own graphics (on the PCI root itself) beside cards behind PCIe ports: not the text model's
@@ -185,6 +194,14 @@ class InfoTest(unittest.TestCase):
             info = xpu_stats.xpuway_info(d)
         self.assertEqual(info, {"name": "XPUWay", "release": "xpuway-r5", "version": "r5",
                                 "built": "2026-11-26T10:31:07-05:00", "engine": "xe0.2.20-1"})
+
+    def test_version_from_xpuway(self):
+        # xpuway passes its own version when it starts the server; it wins over the release's name
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"XESTRATA_XPUWAY_VERSION": "1.0.1"}):
+            self.assertEqual(xpu_stats.xpuway_info(d)["version"], "1.0.1")
+            with open(os.path.join(d, "BUILDINFO"), "w") as f:
+                f.write("release:      xpuway-r12-qwen4 (2026-12-04T08:46:26-05:00)\n")
+            self.assertEqual(xpu_stats.xpuway_info(d)["version"], "1.0.1")
 
 
 if __name__ == "__main__":

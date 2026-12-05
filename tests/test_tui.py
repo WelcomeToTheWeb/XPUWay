@@ -21,7 +21,7 @@ def fake_backend(running=True, presets=True):
     X = types.SimpleNamespace()
     X.__version__ = "1.0"
     X.calls = []
-    X.GROUPS = [("qwen4", "Qwen4", "one card, MTP, pictures"), ("hy4", "Hy4-Flash", "a large MoE on two cards")]
+    X.GROUPS = [("qwen4", "Qwen4-35B-A3B", "one card, MTP, pictures"), ("hy4", "Hy4-Flash", "a large MoE on two cards")]
     fams = {
         "qwen4": [{"family": "q4-unsloth", "group": "qwen4", "title": "Qwen4-35B-A3B (Unsloth UD)", "arch": "qwen",
                    "geometry": "qwen4_35b_a3b", "one_card": True, "vision": True, "max_ctx": 1048576,
@@ -84,6 +84,29 @@ def fake_backend(running=True, presets=True):
     X.installed = [installed]
     X.models = lambda: list(X.installed)
     X.family_of = lambda m: fams["qwen4"][0] if m.get("cfg") is cfg else None
+
+    def model_label(m, fallback=""):
+        if not (m and m.get("cfg") is cfg):
+            return (fallback or (m or {}).get("id", ""), "")
+        name = f"{fams['qwen4'][0]['title']} UD-IQ3_XXS"
+        return (f"{cfg['aliases'][0]} · {name}" if cfg.get("aliases") else name, "")
+    X.model_label = model_label
+    X.id_label = lambda i: i
+    X.router = {"on": False, "port": 32123, "network": True}
+    X.ROUTER_SHIFT = 1000
+    X.router_settings = lambda: dict(X.router)
+    X.router_words = lambda: (f"router on :{X.router['port']} (network): 1 model behind it" if X.router["on"]
+                              else "router off")
+    X.router_proc = lambda: {"pid": 1} if X.router["on"] else None
+
+    def save_router(**kw):
+        X.calls.append(("save_router", kw))
+        X.router.update(kw)
+    X.save_router = save_router
+    X.ensure_router = lambda say=print: X.calls.append("ensure_router") or True
+    X.stop_router = lambda say=print: X.calls.append("stop_router") or True
+    X.quant_of = lambda m: "UD-IQ3_XXS" if m.get("cfg") is cfg else ""
+    X.model_groups = lambda ms: [{"base": m, "layouts": [], "ids": {m["id"]}} for m in ms]
     X.images_supported = lambda cfg=None, e=None: "" if (e or {}).get("arch", "qwen") == "qwen" else "not here"
     X.vision_modes = lambda c: (["off", "images", "video"], "")
     X.vision_mode = lambda c: "images"
@@ -101,6 +124,13 @@ def fake_backend(running=True, presets=True):
     X.model_need = lambda m: {"family": fams["qwen4"][0], "resident": 16 * GiB, "download": 28.7e9,
                               "conv_cache": 0, "reserve": 0}
     X.gpu_choices = lambda c, need, host: ([1, 2], "")
+    X.LAYOUTS = ("one", "split", "replicas", "helper")
+    X.LAYOUT_WORDS = {"one": "one card", "split": "layer split", "replicas": "a copy per card", "helper": "helper card"}
+    X.HELPER_MIB = 4000
+    X.layout_choices = lambda m: (list(X.LAYOUTS), "")
+    X.layout_of = lambda c: {"layout": "one", "split_at": None, "helper_mib": None}
+    X.layout_style = lambda c: "any"
+    X.model_layers = lambda c: 40
     X.gpus_error = lambda *a: ""
     X.preset_name_ok = lambda n: bool(n) and len(n) <= 48 and n[0].isalnum() and all(
         ch.isalnum() or ch in "._-" for ch in n)
@@ -153,7 +183,8 @@ def fake_backend(running=True, presets=True):
                             "error": None})
         return t["id"]
     X.fetch = fetch
-    X.removal_plan = lambda m: {"presets": ["Qwen4-Fast"], "files": [("/m", 28e9)], "kept": [], "bytes": 28e9}
+    X.removal_plan = lambda m, besides=frozenset(): {"presets": ["Qwen4-Fast"], "files": [("/m", 28e9)], "kept": [],
+                                                     "bytes": 28e9}
     X.disk_free = lambda p: 500e9
     return X
 
@@ -254,7 +285,7 @@ class Running(Fixture):
     def test_stop_asks_and_cancel_is_default(self):
         self.keys("1", "s")
         self.assertEqual(self.app.overlay["kind"], "confirm")
-        self.assertIn("Stop xpuway-q4-iq3?", self.screen())
+        self.assertIn("Stop WebAI · Qwen4-35B-A3B (Unsloth UD) UD-IQ3_XXS?", self.screen())
         self.keys("ENTER")                                      # Cancel is chosen first
         self.wait_jobs()
         self.assertEqual(self.X.calls, [])
@@ -265,6 +296,22 @@ class Running(Fixture):
     def test_log_key(self):
         self.keys("1", "l")
         self.assertEqual(self.app.section, "log")
+
+    def test_router_on_and_off(self):
+        self.keys("1", "o")
+        self.assertIn("Serve every model on port 32123?", self.screen())
+        self.keys("ENTER")                                      # Cancel first
+        self.assertEqual(self.X.calls, [])
+        self.keys("o", "RIGHT", "ENTER")
+        self.assertEqual(self.X.calls, [("save_router", {"on": True}), "ensure_router"])
+        self.app.live.poll()
+        self.app.live_view = self.app.live.view()
+        self.assertIn("router on :32123 (network): 1 model behind it", self.screen())
+        self.X.calls.clear()
+        self.keys("o")
+        self.assertIn("Turn the router on port 32123 off?", self.screen())
+        self.keys("RIGHT", "ENTER")
+        self.assertEqual(self.X.calls, [("save_router", {"on": False}), "stop_router"])
 
 
 class EmptyStates(Fixture):
@@ -339,7 +386,8 @@ class Installed(Fixture):
     def test_detail(self):
         self.keys("4")
         out = self.screen()
-        self.assertIn("xpuway-q4-iq3", out)
+        self.assertIn("Qwen4-35B-A3B (Unsloth UD) UD-IQ3_XXS", out)
+        self.assertIn("Presets  Qwen4-Fast", out)
         self.assertIn("running", out)
 
     def test_remove_refused_while_running(self):
@@ -398,6 +446,29 @@ class Wizard(Fixture):
         self.wait_jobs()
         self.assertEqual(self.X.calls[:3], ["fetch", "apply_settings", "save_preset"])
         self.assertIn("start", self.X.calls)
+
+    def test_layouts_on_two_cards(self):
+        m = self.app.live_view["models"][0]
+        self.app.open_wizard(model=m)
+        wz = self.app.wizard
+        self.assertEqual(wz.name, "cards")
+        rows = V.wiz_rows(self.app, wz)
+        labels = [r["label"] for r in rows]
+        self.assertTrue(any("a copy on each" in x for x in labels), labels)
+        self.assertTrue(any("layers split" in x for x in labels), labels)
+        self.assertTrue(any("helper card" in x for x in labels), labels)
+        r = next(x for x in rows if "layers split" in x["label"])
+        wz.idx = rows.index(r)
+        self.keys("ENTER")
+        self.assertEqual((wz.name, wz.f["layout"], wz.f["gpus"]), ("params", "split", 2))
+        prow = next(x for x in V.wiz_rows(self.app, wz) if x["key"] == "split_at")
+        wz.idx = V.wiz_rows(self.app, wz).index(prow)
+        self.keys("LEFT")                                       # half (20) minus one
+        self.assertEqual(wz.f["split_at"], 19)
+        st = wz.settings()
+        self.assertEqual((st["layout"], st["split_at"]), ("split", 19))
+        self.assertNotIn("card", st)
+        self.assertIn("layer split", wz.summary("cards"))
 
     def test_skips_steps_a_model_lacks(self):
         self.keys("n")

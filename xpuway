@@ -20,6 +20,9 @@
                            another card keeps running (each needs its own port, and the RAM must be enough for both)
     xpuway stop [ID]       stop that model's server, its engine and its picture reader; without ID, every server
     xpuway log [ID] [N]    each running server's log (or ID's), its last N lines (default 40)
+    xpuway router [on [PORT] [local|network] | off]
+                           one address for every running model (default port 32123): a request goes to the model its
+                           "model" field names; a server set to that port moves behind it at its next start
     xpuway set ID port N | alias NAME[,NAME..] | access local|network | context N | concurrency N | gpus N |
                            card xpuN | vision MODE | apikey on|off | kv TYPE | flags "--flag value" | images on|off
                            a model's port, its aliases (none: "alias -"), who may connect, its context (tokens,
@@ -104,6 +107,49 @@ def port_of(cfg: dict) -> int:
         return PORT_OVERRIDE
     p = (cfg.get("xpuway") or {}).get("port", DEFAULT_PORT)
     return p if isinstance(p, int) and 1 <= p <= 65535 else DEFAULT_PORT
+
+
+# ---- one address for every model (xpuway_router.py): a router on one port sends each request to the model it names
+ROUTER_FILE = STATE / "router.json"
+ROUTER_SHIFT = 1000          # a server configured on the router's port listens this much higher, on this machine only
+
+
+def router_settings() -> dict:
+    """{"on": bool, "port": int, "network": bool}: off unless turned on (xpuway router on, or the UI)."""
+    out = {"on": False, "port": DEFAULT_PORT, "network": True}
+    try:
+        got = json.loads(ROUTER_FILE.read_text())
+        if isinstance(got, dict):
+            out.update({k: got[k] for k in out if k in got})
+    except (OSError, ValueError):
+        pass
+    if not (isinstance(out["port"], int) and 1 <= out["port"] <= 65535):
+        out["port"] = DEFAULT_PORT
+    return out
+
+
+def save_router(**kw) -> dict:
+    r = {**router_settings(), **kw}
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = ROUTER_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(r, indent=2))
+    tmp.replace(ROUTER_FILE)
+    return r
+
+
+def behind_router(cfg: dict) -> bool:
+    """A server configured on the router's port, with the router on: it moves to a port of its own behind it."""
+    r = router_settings()
+    return r["on"] and port_of(cfg) == r["port"]
+
+
+def serve_port(cfg: dict) -> int:
+    """The port the server really listens on (port_of, or ROUTER_SHIFT higher behind the router)."""
+    return port_of(cfg) + ROUTER_SHIFT if behind_router(cfg) else port_of(cfg)
+
+
+def serve_host(cfg: dict) -> str:
+    return "127.0.0.1" if behind_router(cfg) else host_of(cfg)
 
 
 def network_of(cfg: dict) -> bool:
@@ -340,7 +386,8 @@ def cards_of(cfg: dict) -> list[str]:
     have = [p for p, _ in _intel_cards()]
     env = cfg.get("env") or {}
     sel = env.get("ONEAPI_DEVICE_SELECTOR")
-    if any(cfg.get(k) for k in ("split_pci", "gpu", "replicas", "split_serve")):
+    if any(cfg.get(k) for k in ("split_pci", "gpu", "replicas", "split_serve")) or \
+            arg_of(cfg, "--expert-cache-device1"):   # the helper layout's second card is "device 1": every card
         return have
     # image jobs run in the text engine's environment: a config pinned to one card (gpu_pci, launch() sets the
     # selector) keeps them on that card unless its "images" section names a card of its own
@@ -578,7 +625,7 @@ def start_plan(m: dict) -> dict:
     out = {"cards": cards, "stop": [], "keep": [], "error": ""}
     for sv in svs:
         out["stop" if sv["id"] == m["id"] or set(sv["cards"]) & set(cards) else "keep"].append(sv)
-    port, keep = port_of(cfg), out["keep"]
+    port, keep = serve_port(cfg), out["keep"]
     missing = next((card_error(c) for c in cards if card_error(c)), "")
     same_port = next((sv for sv in keep if sv["port"] == port), None)
     if missing or not cards:
@@ -618,10 +665,15 @@ def start_plan(m: dict) -> dict:
     return out
 
 
+def id_label(id_: str) -> str:
+    """The name a person reads for a config id (model_label), the id itself when there is no such config."""
+    return model_label(next((m for m in models() if m["id"] == id_ and not m.get("error")), None), id_)[0]
+
+
 def plan_words(plan: dict) -> str:
     return (f"It runs on {cards_words(plan['cards'])}. " +
-            (f"It stops {', '.join(sv['id'] for sv in plan['stop'])} first. " if plan["stop"] else "") +
-            (f"{', '.join(sv['id'] for sv in plan['keep'])} keeps running. " if plan["keep"] else ""))
+            (f"It stops {', '.join(id_label(sv['id']) for sv in plan['stop'])} first. " if plan["stop"] else "") +
+            (f"{', '.join(id_label(sv['id']) for sv in plan['keep'])} keeps running. " if plan["keep"] else ""))
 
 
 def log_path(id_: str) -> Path:
@@ -642,6 +694,8 @@ def launch(m: dict) -> subprocess.Popen:
     env.update({"ZES_ENABLE_SYSMAN": "1", "SYCL_CACHE_PERSISTENT": "1",
                 "XESTRATA_UPDATE_CHECK": env.get("XESTRATA_UPDATE_CHECK", "0")})
     env.update({k: str(v) for k, v in (cfg.get("xpuway", {}).get("server_env") or {}).items()})
+    env["XESTRATA_MODEL_LABEL"] = model_label(m)[0]   # the web pages' name for it (/health's model_label)
+    env["XESTRATA_XPUWAY_VERSION"] = __version__       # the web pages' version tag (/api/xpuway)
     cards = cards_of(cfg)
     env["XPUWAY_CARDS"] = ",".join(cards)          # servers() reads it: the config can change while this one runs
     env.pop("ONEAPI_DEVICE_SELECTOR", None)        # only this model's own choice counts, not the shell's
@@ -653,11 +707,11 @@ def launch(m: dict) -> subprocess.Popen:
     log = open(log_path(m["id"]), "w")
     log.write(f"[xpuway] {time.strftime('%Y-%m-%d %H:%M:%S')} starting {m['id']} from {rel}\n")
     log.write(f"[xpuway] server env: {json.dumps(cfg.get('xpuway', {}).get('server_env') or {})}; "
-              f"{host_of(cfg)}:{port_of(cfg)}, aliases {cfg.get('aliases') or []}, {cards_words(cards)} "
+              f"{serve_host(cfg)}:{serve_port(cfg)}, aliases {cfg.get('aliases') or []}, {cards_words(cards)} "
               f"({', '.join(cards)})\n")
     log.flush()
     return subprocess.Popen([str(py), str(server), "--engine", "strata", "--config", str(m["path"]), "--host",
-                             host_of(cfg), "--port", str(port_of(cfg))], cwd=str(rel), env=env, stdout=log,
+                             serve_host(cfg), "--port", str(serve_port(cfg))], cwd=str(rel), env=env, stdout=log,
                             stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, start_new_session=True)
 
@@ -684,11 +738,12 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
         for sv in plan["stop"]:
             if not _stop_one(sv, say):
                 return False
-        port = port_of(m["cfg"])
+        port = serve_port(m["cfg"])
         if port_busy(port):
             say(f"! port {port} is taken by another program: not starting {m['id']} (change its port: e)")
             return False
-        say(f"starting {m['id']} on {cards_words(plan['cards'])}, {host_of(m['cfg'])}:{port} ...")
+        say(f"starting {m['id']} on {cards_words(plan['cards'])}, {serve_host(m['cfg'])}:{port}" +
+            (f" (behind the router on {port_of(m['cfg'])})" if behind_router(m["cfg"]) else "") + " ...")
         try:
             proc = launch(m)
         except (OSError, KeyError) as e:
@@ -696,6 +751,8 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
             return False
     finally:
         lock.close()
+    if router_settings()["on"]:
+        ensure_router(say)
     if not wait:
         return True
     t0 = time.monotonic()
@@ -709,6 +766,123 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
         time.sleep(2)
     say(f"{m['id']} is not ready after {READY_TIMEOUT_S} s: see {log_path(m['id'])}")
     return False
+
+
+ROUTER_PID = STATE / "router.pid"
+ROUTER_LOG = STATE / "router.log"
+
+
+def router_proc() -> dict | None:
+    """The running router's process (its pid file, checked against its command line), or None."""
+    try:
+        pid = int(ROUTER_PID.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    argv = _argv(pid)
+    return _proc(pid) if len(argv) >= 3 and argv[-2:] == ["router", "run"] else None
+
+
+def router_backends() -> list[dict]:
+    """The servers the router sends to: every running one but a server on the router's own port."""
+    r, by_id = router_settings(), {m["id"]: m for m in models()}
+    return [{"port": sv["port"], "id": sv["id"], "key": server_key(sv),
+             "label": model_label(by_id.get(sv["id"]), sv["id"])[0] if sv["id"] in by_id else sv["id"]}
+            for sv in servers() if sv["port"] != r["port"]]
+
+
+def router_names(port: int, key: str | None) -> list[str] | None:
+    code, body = http_json("/v1/models", port, key=key)
+    if code != 200 or not isinstance(body, dict):
+        return None
+    return [str(m["id"]) for m in body.get("data") or [] if isinstance(m, dict) and m.get("id")]
+
+
+def router_fetch_models(port: int, auth: str | None) -> dict | None:
+    """A server's /v1/models with the client's own Authorization (the router lends no key)."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models")
+    if auth:
+        req.add_header("Authorization", auth)
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            body = json.loads(r.read() or b"null")
+            return body if isinstance(body, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def router_blocker() -> str:
+    """Why the router cannot listen on its port ("" when it can): who holds the port."""
+    r = router_settings()
+    if not port_busy(r["port"]):
+        return ""
+    held = next((sv for sv in servers() if sv["port"] == r["port"]), None)
+    return (f"{id_label(held['id'])} still listens on port {r['port']}: restart it to move it behind the router"
+            if held else f"port {r['port']} is taken by another program")
+
+
+def ensure_router(say=print) -> bool:
+    """Start the router when it is on and not running (detached, its log in ROUTER_LOG)."""
+    r = router_settings()
+    if not r["on"] or router_proc() is not None:
+        return True
+    why = router_blocker()
+    if why:
+        say(f"! the router is not running: {why}")
+        return False
+    STATE.mkdir(parents=True, exist_ok=True)
+    log = open(ROUTER_LOG, "a")
+    log.write(f"[xpuway] {time.strftime('%Y-%m-%d %H:%M:%S')} router on "
+              f"{'0.0.0.0' if r['network'] else '127.0.0.1'}:{r['port']}\n")
+    log.flush()
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "router", "run"], stdout=log,
+                            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    ROUTER_PID.write_text(f"{proc.pid}\n")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 5:
+        if proc.poll() is not None:
+            say(f"! the router exited (code {proc.returncode}): see {ROUTER_LOG}")
+            return False
+        if port_busy(r["port"]):
+            say(f"the router answers on port {r['port']}")
+            return True
+        time.sleep(0.2)
+    say(f"! the router did not answer on port {r['port']}: see {ROUTER_LOG}")
+    return False
+
+
+def stop_router(say=print) -> bool:
+    p = router_proc()
+    if p is None:
+        return True
+    _kill(p)
+    t0 = time.monotonic()
+    while _alive(p) and time.monotonic() - t0 < 5:
+        time.sleep(0.1)
+    ROUTER_PID.unlink(missing_ok=True)
+    say("the router stopped")
+    return not _alive(p)
+
+
+def router_run() -> int:
+    """The router itself (xpuway router run, started by ensure_router)."""
+    sys.path.insert(0, str(HERE))
+    import xpuway_router
+    r = router_settings()
+    table = xpuway_router.Table(router_backends, router_names)
+    xpuway_router.serve("0.0.0.0" if r["network"] else "127.0.0.1", r["port"], table, router_fetch_models)
+    return 0
+
+
+def router_words() -> str:
+    """One line for status and the UI: "router on :32123 (network): 2 models" / "router off"."""
+    r = router_settings()
+    if not r["on"]:
+        return "router off"
+    where = f"router on :{r['port']} ({'network' if r['network'] else 'this machine only'})"
+    if router_proc() is None:
+        return f"{where}: not running ({router_blocker() or 'it starts with the next model'})"
+    n = len(router_backends())
+    return f"{where}: {n} model{'s' if n != 1 else ''} behind it"
 
 
 def logs() -> list[tuple[str, Path]]:
@@ -753,7 +927,7 @@ def stages_of(snaps: list[dict]) -> list:
 
 def status_lines(snaps: list[dict] | None = None, with_xpus: bool = True) -> list[str]:
     snaps = snapshots() if snaps is None else snaps
-    out = [] if snaps else ["stopped"]
+    out = ([] if snaps else ["stopped"]) + ([router_words()] if router_settings()["on"] else [])
     ram = None
     for snap in snaps:
         r = snap["running"]
@@ -814,7 +988,8 @@ KV_SHARE_OK = 0.15        # KV up to this share of the usable VRAM: the rest sta
 KV_SHARE_MAX = 0.30       # past this the KV eats the expert cache noticeably
 # The families XPUWay can fetch sizes of.  "pattern" picks a size's shards out of the repository's file list; "ple":
 # where the per-layer token table is (the same file in every size, read from the SSD, not held in memory): "last" = its
-# own last shard, or its size in GiB (in whichever shard: write_config finds it by its tensor).  "max_par": the
+# own last shard, or its size in GiB (in whichever shard: write_config finds it by its tensor), or a size per quant
+# ({tier: GiB, "*": the rest}) where the table is quantized with the size (ple_bytes).  "max_par": the
 # concurrency recommended at most (Hy4: Strata offers no batch slots for it - settable, untested).  "kv_token": KV bytes a token (Qwen: 12 full-attention layers of
 # 2 int8 heads, setup.py's ~2.8 GB at 200K; Hy4: 12 of 42 layers full MLA, 576 + a 128 indexer key, fp16 - the other
 # 30 keep 512 tokens); "seq_gib": the state each running request keeps besides (Qwen's linear-attention layers).
@@ -942,7 +1117,11 @@ CATALOG = [
      "pattern": r"^Qwen4-35B-A3B-Uncensored-(?P<tier>AD-[A-Za-z0-9_]+|Q8_0)(?:-(?P<i>\d{5})-of-(?P<n>\d{5}))?\.gguf$",
      "dir": "atomicchat-Qwen4-35B-A3B-Uncensored-{tier}", "pack": "atomicchat-qwen4-35b-a3b-{tl}",
      "pack_args": ["--compat-bf16"],
-     "id": "xpuway-qwen4-35b-a3b-atomic-{tl}", "ple": 10.7, "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
+     "id": "xpuway-qwen4-35b-a3b-atomic-{tl}",
+     # the token table is quantized per size here (read from each GGUF header, 2026-12-04): Q4_0 below IQ4,
+     # Q4_1 at IQ4_XS, Q5_0 at Q4_K_M, Q5_1 at Q5_K_M, Q8_0 at Q6_K and Q8_0
+     "ple": {"AD-IQ4_XS": 11.92, "AD-Q4_K_M": 13.11, "AD-Q5_K_M": 14.31, "AD-Q6_K": 20.27, "Q8_0": 20.27,
+             "*": 10.73}, "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
      "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "Qwen4-35B-A3B-Uncensored-", "license": "Apache-2.0",
      "mmproj": {"repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "path": "mmproj-Qwen4-35B-A3B-F16.gguf"},
      "quants": {"AD-IQ3_S": "3-bit i-quant: 29.0 GiB with the token table", "AD-IQ4_XS": "~4-bit: 33.0 GiB",
@@ -1065,8 +1244,9 @@ GROUPS = [("qwen38", "Qwen 3.8 Flash-Next", "the 512-expert MoE: 66-94 GB, one o
           ("hy4", "Hy4-Flash (Project Maya)", "a large MoE on two cards, one chat at a time"),
           ("inkling", "Inkling-2-Mini", "1.8B of 128 experts, 32K, fits on one card"),
           ("sensenova", "SenseNova-Loop-9B", "9B dense, a 32-layer loop run 56 times, 512K, text and images"),
-          ("qwen36", "Qwen3.6-35B-A3B", "35B, 3B active, on one card; MTP drafts; up to 256K"),
-          ("qwen4", "Qwen4", "Flash-Next's architecture at 35B-A3B: one card, MTP, pictures + video; Unsloth and AtomicChat (uncensored)")]
+          ("qwen36", "Qwen3.6-35B-A3B", "35B, 3B active: one card, or two (layer split); MTP drafts; up to 256K"),
+          ("qwen4", "Qwen4-35B-A3B", "Flash-Next's architecture at 35B-A3B: one card, MTP, pictures + video; "
+                                     "Unsloth and AtomicChat (uncensored)")]
 
 
 def variants(group: str) -> list[dict]:
@@ -1115,6 +1295,51 @@ def arg_of(cfg: dict, flag: str) -> str | None:
     return a[a.index(flag) + 1] if flag in a[:-1] else None
 
 
+_QUANT_RE = None
+
+
+def quant_of(m: dict) -> str:
+    """The quant of an installed config's model file (UD-Q4_K_XL, AD-Q4_K_M, IQ3_XXS ...), "" when it names none."""
+    global _QUANT_RE
+    import re
+    if _QUANT_RE is None:
+        _QUANT_RE = re.compile(r"(?<![A-Za-z0-9])((?:UD-|AD-)?(?:I?Q\d+(?:_[A-Z0-9]+)*|BF16|F16)|SQ-\d+)"
+                               r"(?=-\d{5}-of-|\.gguf$|\.strata$)")
+    name = Path((arg_of(m.get("cfg") or {}, "--native") or "").replace("\\", "/")).name
+    mt = _QUANT_RE.search(name)
+    return mt.group(1) if mt else ""
+
+
+_LAYOUT_WORDS = {"1gpu": "1 card", "2gpu": "2 cards", "split": "split", "helper": "helper card"}
+
+
+def model_label(m: dict | None, fallback: str = "") -> tuple[str, str]:
+    """What a person reads for an installed config: ("Alias · Model name Quant", its layout tag or "").  The alias
+    only when it has one; the config's own id only when its model is not in the catalog."""
+    if not m or not m.get("cfg"):
+        return (fallback or (m or {}).get("id", ""), "")
+    import re
+    e, q = family_of(m), quant_of(m)
+    alias = [a for a in (m["cfg"].get("aliases") or []) if a]
+    if e:
+        name = f"{e['title']} {q}".strip()
+    else:                                   # not in the catalog: its model file's name, without the shard numbers
+        gguf = Path((arg_of(m["cfg"], "--native") or "").replace("\\", "/")).name
+        name = re.sub(r"(-\d{5}-of-\d{5})?\.(gguf|strata)$", "", gguf) or m["id"]
+    label = f"{alias[0]} · {name}" if alias else name
+    slug = q.lower().replace("_", "-")
+    if slug and slug in m["id"]:
+        words = m["id"].split(slug, 1)[1].strip("-").split("-")
+    else:                                   # the id's own last words that name a layout
+        words = []
+        for w in reversed(m["id"].split("-")):
+            if w not in _LAYOUT_WORDS and not re.fullmatch(r"\d+k", w):
+                break
+            words.insert(0, w)
+    tag = ", ".join(_LAYOUT_WORDS.get(w, w) for w in words if w)
+    return (label, tag)
+
+
 def hf_files(repo: str, refresh: bool = False) -> list[dict]:
     """A repository's file list from the Hub (path, bytes, sha256).  Cached 10 minutes."""
     hit = _HF_CACHE.get(repo)
@@ -1161,7 +1386,7 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
         if len(t["files"]) != t["n"]:            # an incomplete upload
             continue
         t["download"] = sum(x["size"] for x in t["files"])
-        ple = t["files"][-1]["size"] if e["ple"] == "last" else e["ple"] * GiB
+        ple = ple_bytes(e, t["files"][0]["name"], t["files"][-1]["size"])
         t["resident"] = max(0, t["download"] - ple)
         t["label"] = f"{t['sub']} {t['tier']}".strip()
         t["about"] = (e.get("quants") or {}).get(t["tier"]) or (e.get("quants") or {}).get(t["sub"]) or ""
@@ -1202,6 +1427,17 @@ def host_memory(cards: list[dict] | None = None) -> dict:
             "vram_use": max(0, vram - len(cards) * 1.5 * GiB), "ram_use": max(0, ram - 8 * GiB)}
 
 
+def ple_bytes(e: dict, name: str, last_size: int) -> int:
+    """The per-layer token table's bytes for the size whose (first) file is `name`: see "ple" above."""
+    p = e["ple"]
+    if p == "last":
+        return last_size
+    if isinstance(p, dict):
+        key = next((k for k in sorted(p, key=len, reverse=True) if k != "*" and f"-{k}" in name), "*")
+        return int(p[key] * GiB)
+    return int(p * GiB)
+
+
 def model_need(m: dict) -> dict | None:
     """An installed model's resident bytes (its GGUF shards less the per-layer table) and its family's KV figures."""
     e = family_of(m)
@@ -1215,7 +1451,7 @@ def model_need(m: dict) -> dict | None:
         if mt else [first]
     sizes = [s.stat().st_size for s in shards if s.exists()]
     total = sum(sizes)
-    ple = (sizes[-1] if sizes else 0) if e["ple"] == "last" else e["ple"] * GiB
+    ple = ple_bytes(e, first.name, sizes[-1] if sizes else 0)
     cfg = all_cards_cfg(m["cfg"])           # the conversation cache of its full layout; one card gets a smaller one
     conv = arg_of(cfg, "--conversation-cache-mib")
     conv = int(conv) * 2 ** 20 if conv and conv.isdigit() else 0
@@ -1364,8 +1600,8 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
     On one card (host_for), "fits" also asks for RAM for the experts the card cannot hold, the buffers beside them, the
     conversation cache and ONE_SPARE; nothing may stream from the SSD."""
     e = need["family"]
-    if e.get("one_card") and not host.get("one_card"):
-        host = host_for(host, 1)
+    if e.get("one_card") and not host.get("one_card") and not host.get("split"):
+        host = host_for(host, 1)                 # more cards are copies of it (replicas), unless its layers split
     kv_token = need.get("kv_token", e["kv_token"])         # an installed model's own KV format
     kv = kv_token * ctx * par + e["seq_gib"] * GiB * par
     vram = max(0, host["vram_use"] - need.get("reserve", 0))     # host_for counts the default 512 MiB reserve
@@ -1388,7 +1624,7 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
         over = max(0, need["resident"] + kv + e.get("one_extra_gib", ONE_EXTRA / GiB) * GiB - vram)
         want = (over + ONE_PINNED if over else 0) + need.get("conv_one", need["conv_cache"]) + ONE_SPARE
         fits = want <= host["ram_use"] and share <= KV_SHARE_MAX
-        if e.get("plain") and over:             # the plain path never copies experts into RAM: the rest comes from the file
+        if e.get("plain") and over and e.get("kind") != "gguf":   # a .strata model's rest is read from the file
             tier, fits, words = 2, False, f"{over / GiB:.1f} GiB too big for one card"
         elif want > host["ram_use"]:
             tier, words = 2, f"needs {want / GiB:.1f} GiB of RAM, {host['ram_use'] / GiB:.1f} usable"
@@ -2063,10 +2299,46 @@ def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, g
             (cfg.get("env") or {}).pop("ONEAPI_DEVICE_SELECTOR", None)
     elif card:
         raise ValueError("a card can only be chosen for a model on one card (set gpus 1 first)")
+    cfg = plain_ram_cfg({**m, "cfg": cfg}, host)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, indent=2))
     tmp.replace(path)
     m["cfg"] = cfg
+
+
+def set_flag(cfg: dict, flag: str, on: bool) -> None:
+    """A flag without a value (--mmap-experts) in or out of the config's args."""
+    a = cfg.setdefault("args", [])
+    while not on and flag in a:
+        a.remove(flag)
+    if on and flag not in a:
+        a.append(flag)
+
+
+def plain_ram_cfg(m: dict, host: dict | None = None) -> dict:
+    """A plain GGUF model's (Qwen3.6-35B-A3B's) config with its experts where fit() puts them: all in VRAM, read in
+    place (--mmap-experts, no RAM copy); more than its cards hold, the rest in RAM (--resident-experts with a budget of
+    that much and 2 GiB more).  Other configs come back as they are."""
+    cfg = m["cfg"]
+    e = family_of(m)
+    if not (e and e.get("plain") and e.get("kind") == "gguf"):
+        return cfg
+    need = model_need(m)
+    if need is None:
+        return cfg
+    host = host or host_memory()
+    h = host_for(host, 1) if gpus_of(cfg) == 1 else {**host, "split": True}
+    ft = fit(need, h, ctx_of(cfg), par_of(cfg))
+    cfg = json.loads(json.dumps(cfg))
+    if ft["over"] > 0 and ft["tier"] < 2:
+        set_flag(cfg, "--mmap-experts", False)
+        set_flag(cfg, "--resident-experts", True)
+        set_arg(cfg, "--resident-budget-gib", str(int(-(-(ft["over"] + 2 * GiB) // GiB))))
+    else:
+        set_flag(cfg, "--resident-experts", False)
+        set_arg(cfg, "--resident-budget-gib", None)
+        set_flag(cfg, "--mmap-experts", True)
+    return cfg
 
 
 def ctx_of(cfg: dict) -> int:
@@ -2212,7 +2484,7 @@ def vision_words(mode: str, video: dict | None = None) -> str:
 # ---- presets: a model and how it runs, under a name (presets/NAME.json)
 PRESETS = HERE / "presets"
 PRESET_KEYS = ("model", "context", "concurrency", "gpus", "card", "vision", "video", "port", "network", "aliases",
-               "api_key", "kv", "extra_args", "note")
+               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "note")
 
 
 def preset_name_ok(name: str) -> bool:
@@ -2239,7 +2511,10 @@ def presets() -> list[dict]:
 def preset_of(m: dict) -> dict:
     """A model's settings as they are in its config: the preset it would make."""
     cfg = m["cfg"]
+    lay = layout_of(cfg)
     return {"model": m["id"], "context": ctx_of(cfg), "concurrency": par_of(cfg), "gpus": gpus_of(cfg),
+            "layout": lay["layout"], **({"split_at": lay["split_at"]} if lay["split_at"] else {}),
+            **({"helper_mib": lay["helper_mib"]} if lay["helper_mib"] else {}),
             **({"card": one_card_of(cfg)} if one_card_of(cfg) else {}), "vision": vision_mode(cfg), "video": video_opts(cfg), "port": (cfg.get("xpuway") or {}).get("port", DEFAULT_PORT),
             "network": network_of(cfg), "aliases": list(cfg.get("aliases") or [])}
 
@@ -2315,12 +2590,33 @@ def _bytes_in(d: Path) -> int:
     return n
 
 
-def removal_plan(m: dict) -> dict:
+def model_groups(ms: list[dict]) -> list[dict]:
+    """The installed models as a person counts them: one per model file, {"base", "layouts", "ids"}.  "base" is the
+    config with no layout in its name (else the shortest id); "layouts" are its other configs (two cards, a layer split
+    ...), started through presets.  A config that cannot be read is a group of its own."""
+    by: dict = {}
+    order = []
+    for m in ms:
+        key = ("error", m["id"]) if m.get("error") else ("file", (arg_of(m["cfg"], "--native") or m["id"]))
+        if key not in by:
+            by[key] = []
+            order.append(key)
+        by[key].append(m)
+    out = []
+    for key in order:
+        g = by[key]
+        base = min(g, key=lambda m: (bool(model_label(m)[1]) if not m.get("error") else False, len(m["id"]), m["id"]))
+        out.append({"base": base, "layouts": [m for m in g if m is not base], "ids": {m["id"] for m in g}})
+    return out
+
+
+def removal_plan(m: dict, besides: set | frozenset = frozenset()) -> dict:
     """What removing model `m` takes away: its config, its tokenizer folder, the presets that name it, and - with the
-    files - the model and pack folders no other XPUWay config uses (with what else names them)."""
+    files - the model and pack folders no other XPUWay config uses (with what else names them).  `besides`: the ids of
+    configs removed with it (its other layouts), which do not keep a folder."""
     cfg = m["cfg"] or {}
     own = CONFIGS / m["id"]
-    others = [x for x in models() if x["id"] != m["id"] and not x.get("error")]
+    others = [x for x in models() if x["id"] != m["id"] and x["id"] not in besides and not x.get("error")]
     used = {d: [x["id"] for x in others if d in _data_dirs(x["cfg"])] for d in _data_dirs(cfg)}
     outside: dict = {}
     texts = []
@@ -2343,6 +2639,7 @@ def removal_plan(m: dict) -> dict:
         files.append((d, _bytes_in(d)))
     return {"config": m["path"], "tokdir": own if own.is_dir() else None,
             "presets": [p["name"] for p in presets() if not p.get("error") and p.get("model") == m["id"]],
+            "layouts": sorted(besides),
             "files": files, "kept": kept, "outside": outside, "bytes": sum(b for _d, b in files)}
 
 
@@ -2368,13 +2665,13 @@ def plan_text(m: dict, plan: dict) -> str:
     return s
 
 
-def remove_model(m: dict, with_files: bool, say=print) -> bool:
+def remove_model(m: dict, with_files: bool, say=print, besides: set | frozenset = frozenset()) -> bool:
     """Remove model `m`: its config (a copy kept in REMOVED), tokenizer folder and presets, and with `with_files` the
-    folders removal_plan lists.  Refused while it runs."""
+    folders removal_plan lists (`besides`: configs removed with it, as removal_plan).  Refused while it runs."""
     if running(m["id"]) is not None:
         say(f"! {m['id']} is running: stop it first (s)")
         return False
-    plan = removal_plan(m)
+    plan = removal_plan(m, besides)
     REMOVED.mkdir(parents=True, exist_ok=True)
     try:
         shutil.copy2(m["path"], REMOVED / f"{m['id']}-{time.strftime('%Y%m%d-%H%M%S')}.json")
@@ -2403,8 +2700,15 @@ def remove_model(m: dict, with_files: bool, say=print) -> bool:
 
 def apply_settings(m: dict, p: dict) -> None:
     """Write a preset's (or the setup's) settings into model `m`'s config: port, access, aliases, context,
-    concurrency, cards, pictures and video.  A preset from before the cards setting means the config's full layout.
-    The cards are checked first, so a refusal leaves the config as it was."""
+    concurrency, cards, layout, pictures and video.  A preset from before the cards setting means the config's full
+    layout.  The cards are checked first, so a refusal leaves the config as it was."""
+    if p.get("layout"):
+        if layout_style(m["cfg"]) == "split":          # Flash-Next's own split: the cards setting, then the point
+            p = {**p, "gpus": 1 if p["layout"] == "one" else gpus_of(all_cards_cfg(m["cfg"]))}
+        else:
+            set_layout(m, p["layout"], split_at=p.get("split_at"), helper_mib=p.get("helper_mib"))
+            m["cfg"] = json.loads(Path(m["path"]).read_text())      # in place: previewed() reads it back
+            p = {k: v for k, v in p.items() if k not in ("gpus", "card")}
     gpus = p.get("gpus") or gpus_of(all_cards_cfg(m["cfg"]))
     host = None
     if gpus == 1 or gpus != gpus_of(m["cfg"]):
@@ -2425,6 +2729,232 @@ def apply_settings(m: dict, p: dict) -> None:
         save_vision(m, p["vision"], p.get("video"))
     if any(k in p for k in ("api_key", "kv", "extra_args")):
         save_extras(m, api_key=p.get("api_key"), kv=p.get("kv"), extra=p.get("extra_args"))
+    if p.get("layout") == "split" and p.get("split_at") and layout_style(m["cfg"]) == "split":
+        set_split_point(m, int(p["split_at"]))
+
+
+# ---- layouts: how a model uses more than one card, as a setting (never a hand-made config of its own)
+# "one": one card.  "split": one engine, its layers split over two cards at a point (--layer-split N: layers 0..N-1 on
+# the first card).  "replicas": a full copy of the model on each card behind one server ("replicas", each copy its own
+# concurrency).  "helper": the model on its card, the second card an extra expert cache (--expert-cache-device1 MiB).
+# Flash-Next's 2-card configs are already a split (their "cards" setting turns it off and on, all_cards_cfg); for them
+# only the split point is set here.  A one-card config (Qwen4-35B-A3B, Qwen3.6) gets any of the four: what a layout
+# changes is kept in "xpuway.layout_restore" and put back before the next one is written.
+LAYOUTS = ("one", "split", "replicas", "helper")
+LAYOUT_WORDS = {"one": "one card", "split": "layer split", "replicas": "a copy per card", "helper": "helper card"}
+HELPER_MIB = 4000                 # the helper card's expert cache (the 2026-12-04 trial's)
+_LAYERS: dict = {}
+
+
+def model_layers(cfg: dict) -> int | None:
+    """The model's layer count from its GGUF header (block_count less the MTP layers), None when unreadable."""
+    gguf = arg_of(cfg, "--native")
+    if not gguf:
+        return None
+    if gguf in _LAYERS:
+        return _LAYERS[gguf]
+    n = None
+    tools = release_of(cfg) / "tools"
+    try:
+        sys.path.insert(0, str(tools))
+        from gguf_reader import GGUFFile
+        md = GGUFFile(gguf).metadata
+        arch = md.get("general.architecture")
+        n = int(md[f"{arch}.block_count"]) - int(md.get(f"{arch}.nextn_predict_layers") or 0)
+    except Exception:   # noqa: BLE001 - a header the reader does not know, or no release
+        n = None
+    finally:
+        if sys.path and sys.path[0] == str(tools):
+            sys.path.pop(0)
+    _LAYERS[gguf] = n
+    return n
+
+
+def layout_style(cfg: dict) -> str:
+    """"split": a config whose full layout is a layer split (Flash-Next's 2-card configs: the cards setting and a split
+    point); "any": a one-card config (all four layouts)."""
+    if (cfg.get("xpuway") or {}).get("layout_restore"):
+        return "any"
+    return "split" if gpus_of(all_cards_cfg(cfg)) > 1 else "any"
+
+
+def layout_of(cfg: dict) -> dict:
+    """The layout a config runs in: {"layout", "split_at", "helper_mib"}."""
+    split = arg_of(all_cards_cfg(cfg), "--layer-split")
+    at = int(split) if split and split.isdigit() else None
+    if isinstance(cfg.get("replicas"), list) and len(cfg["replicas"]) > 1:
+        return {"layout": "replicas", "split_at": None, "helper_mib": None}
+    hm = arg_of(cfg, "--expert-cache-device1")
+    if hm:
+        return {"layout": "helper", "split_at": None, "helper_mib": int(hm) if hm.isdigit() else None}
+    if gpus_of(cfg) > 1:
+        return {"layout": "split", "split_at": at, "helper_mib": None}
+    return {"layout": "one", "split_at": at, "helper_mib": None}
+
+
+def layout_choices(m: dict) -> tuple[list[str], str]:
+    """The layouts model `m` can be set to on this machine, and why the others are missing."""
+    have = [p for p, _ in _intel_cards()]
+    if len(have) < 2:
+        return ["one"], "this machine has one card"
+    cfg = m["cfg"]
+    if layout_style(cfg) == "split":
+        return ["one", "split"], "a Flash-Next config: one card or its layer split"
+    e = family_of(m)
+    if e and e.get("plain") and e.get("kind") == "gguf":
+        return ["one", "split"], "the plain engine: one card or a layer split"
+    if not (e and e.get("one_card") and e.get("arch") == "qwen"):
+        return ["one"], "more cards are offered for the Qwen4-35B-A3B and Qwen3.6-35B-A3B families"
+    return list(LAYOUTS), ""
+
+
+def _two_cards(cfg: dict) -> tuple[str, str, list[str]]:
+    have = [p for p, _ in _intel_cards()]
+    first = (cfg.get("gpu_pci") or one_card_of(cfg) or have[0]).lower()
+    if first not in have:
+        raise ValueError(f"its card {first} is not in this machine")
+    second = next(p for p in have if p != first)
+    return first, second, have
+
+
+def undo_layout(cfg: dict) -> dict:
+    """The config with its layout's changes put back (a copy)."""
+    cfg = json.loads(json.dumps(cfg))
+    rs = (cfg.get("xpuway") or {}).pop("layout_restore", None)
+    if not rs:
+        return cfg
+    for flag, old in rs.get("args", {}).items():
+        set_arg(cfg, flag, old)
+    for key, old in rs.get("keys", {}).items():
+        if old is None:
+            cfg.pop(key, None)
+        else:
+            cfg[key] = old
+    env = cfg.setdefault("env", {})
+    for key, old in rs.get("env", {}).items():
+        if old is None:
+            env.pop(key, None)
+        else:
+            env[key] = old
+    return cfg
+
+
+def layout_cfg(cfg: dict, layout: str, split_at: int | None = None, helper_mib: int | None = None) -> dict:
+    """A copy of one-card config `cfg` in `layout` (layout_style "any")."""
+    cfg = undo_layout(cfg)
+    if layout == "one":
+        return cfg
+    first, second, have = _two_cards(cfg)
+    rs: dict = {"args": {}, "keys": {}, "env": {}}
+
+    def arg(flag, val):
+        rs["args"].setdefault(flag, arg_of(cfg, flag))
+        set_arg(cfg, flag, val)
+
+    def key(k, val):
+        rs["keys"].setdefault(k, cfg.get(k))
+        if val is None:
+            cfg.pop(k, None)
+        else:
+            cfg[k] = val
+
+    def env(k, val):
+        e = cfg.setdefault("env", {})
+        rs["env"].setdefault(k, e.get(k))
+        e[k] = val
+
+    def own_state(tag):                     # each layout learns and saves its own expert ranking and conversations
+        for flag in ("--expert-profile-save", "--conversation-save"):
+            v = arg_of(cfg, flag)
+            if v:
+                pth = Path(v)
+                arg(flag, str(pth.with_name(f"{pth.stem}-{tag}{pth.suffix}")))
+
+    if layout == "replicas":
+        par = par_of(cfg)
+        prof = arg_of(cfg, "--expert-profile-save")
+        conv = arg_of(cfg, "--conversation-save")
+        res = arg_of(cfg, "--vram-reserve-mib") or "512"
+        reps = []
+        for i, pci in enumerate((first, second)):
+            r = str(IMAGE_RESERVE_MIB) if cfg.get("images") and i == 0 else ("512" if cfg.get("images") else res)
+            a = ["--batch", str(par), "--vram-reserve-mib", r]
+            if prof:
+                pp = Path(prof)
+                a += ["--expert-profile-save", str(pp.with_name(f"{pp.stem}-r{i}{pp.suffix}"))]
+            if conv:
+                a += ["--conversation-save", f"{conv}-r{i}"]
+            reps.append({"gpus": [pci], "args": a})
+        for flag in ("--expert-profile-save", "--conversation-save", "--vram-reserve-mib"):
+            arg(flag, None)
+        key("replicas", reps)
+        key("gpu_pci", first)
+    elif layout == "split":
+        n = model_layers(cfg)
+        at = int(split_at or (n // 2 if n else 0))
+        if not n:
+            raise ValueError("the model's layer count cannot be read, so no split point can be checked")
+        if not 1 <= at < n:
+            raise ValueError(f"the split point is a layer from 1 to {n - 1} (the model has {n})")
+        arg("--layer-split", str(at))
+        arg("--split-device", second)
+        key("layer_split", str(at))
+        key("gpu_pci", first)
+        both = sorted((have.index(first), have.index(second)))
+        env("ONEAPI_DEVICE_SELECTOR", f"level_zero:{both[0]},{both[1]}")
+        own_state("split")
+    elif layout == "helper":                 # the model on the engine's first device (xpu0), the helper the next
+        first, second = have[0], have[1]
+        mib = int(helper_mib or HELPER_MIB)
+        if not 512 <= mib <= 30000:
+            raise ValueError("the helper card's cache is 512 to 30000 MiB")
+        arg("--expert-cache-device1", str(mib))
+        key("gpu_pci", first)
+        env("ONEAPI_DEVICE_SELECTOR", f"level_zero:{have.index(first)},{have.index(second)}")
+        own_state("helper")
+    else:
+        raise ValueError(f"the layout is one of {', '.join(LAYOUTS)}")
+    cfg.setdefault("xpuway", {})["layout_restore"] = rs
+    return cfg
+
+
+def set_split_point(m: dict, at: int) -> None:
+    """A Flash-Next split config's split point (its full layout's, kept while it runs on one card)."""
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    n = model_layers(cfg)
+    if not n or not 1 <= at < n:
+        raise ValueError(f"the split point is a layer from 1 to {(n or 2) - 1}")
+    kept = (cfg.get("xpuway") or {}).get("all_cards")
+    if kept:                                # on one card now: the split it goes back to
+        kept["args"]["--layer-split"] = str(at)
+        kept["layer_split"] = str(at)
+    else:
+        set_arg(cfg, "--layer-split", str(at))
+        cfg["layer_split"] = str(at)
+    path.write_text(json.dumps(cfg, indent=2))
+
+
+def set_layout(m: dict, layout: str, split_at: int | None = None, helper_mib: int | None = None) -> None:
+    """Model `m`'s layout into its config (see LAYOUTS); a running server keeps its own until it is started again.  A
+    refusal leaves the config as it was."""
+    choices, why = layout_choices(m)
+    if layout not in choices:
+        raise ValueError(f"{LAYOUT_WORDS.get(layout, layout)} is not offered for this model: {why}")
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    bak = path.with_suffix(".json.bak-pre-xpuway-settings")
+    if not bak.exists():
+        bak.write_text(path.read_text())
+    if layout_style(cfg) == "split":
+        save_run_settings(m, gpus=1 if layout == "one" else gpus_of(all_cards_cfg(cfg)))
+        if split_at:
+            set_split_point(m, int(split_at))
+        return
+    new = plain_ram_cfg({**m, "cfg": layout_cfg(cfg, layout, split_at, helper_mib)})
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(new, indent=2))
+    tmp.replace(path)
 
 
 KV_TYPES = ("int8", "fp16", "q4_0", "k8v4")      # the engine's --kv choices
@@ -2499,16 +3029,17 @@ def save_extras(m: dict, api_key: bool | str | None = None, kv: str | None = Non
 
 
 # ---- image generation (Qwen-Image-2.1-Turbo on the release's xestrata-image)
-IMAGE_RESERVE_MIB = 5632      # VRAM kept for the image engine on its card (measured beside Flash-Next and Qwen4)
+IMAGE_RESERVE_MIB = 5632      # VRAM kept for the image engine on its card (beside Flash-Next and Qwen4-35B-A3B)
 IMAGE_QUANTS = ("Q4_K_M", "Q6_K", "Q8_0")
 
 
 def images_supported(cfg: dict | None = None, e: dict | None = None) -> str:
-    """Why image generation cannot be added ("" when it can): the Qwen3.8 Flash-Next and Qwen4 families, on a release
+    """Why image generation cannot be added ("" when it can): the Qwen3.8 Flash-Next and Qwen4-35B-A3B families, on a
+    release
     with the image engine."""
     e = e or family_of({"cfg": cfg or {}})
     if e is None or e.get("arch") != "qwen":
-        return "image generation runs beside Qwen3.8 Flash-Next and Qwen4 models"
+        return "image generation runs beside Qwen3.8 Flash-Next and Qwen4-35B-A3B models"
     rel = release_of(cfg) if cfg else (release_for(e) or default_release())
     if rel is None or not (rel / "engine/xestrata-image").is_file():
         return "the release has no image engine (xestrata-image): run ./install.sh"
@@ -3063,10 +3594,11 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "set":
         if len(argv) < 5 or argv[3] not in ("port", "alias", "access", "context", "concurrency", "gpus", "card",
-                                             "vision", "apikey", "images", "kv", "flags"):
+                                            "vision", "apikey", "images", "kv", "flags", "layout"):
             print("usage: xpuway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
                   "concurrency N | gpus N | card xpuN | vision off|images|video | apikey on|off | "
-                  "images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | flags \"--flag value ...\"|-")
+                  "images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | flags \"--flag value ...\"|- | "
+                  "layout one|replicas|split[:LAYER]|helper[:MiB]")
             return 2
         m = next((m for m in models() if m["id"] == argv[2]), None)
         if m is None:
@@ -3108,6 +3640,12 @@ def main(argv: list[str]) -> int:
                 save_extras(m, kv=val)
             elif what == "flags":
                 save_extras(m, extra="" if val == "-" else " ".join(argv[4:]))
+            elif what == "layout":
+                kind, _, num = val.partition(":")
+                if num and not num.isdigit():
+                    raise ValueError("the number after the colon is a layer (split) or MiB (helper)")
+                set_layout(m, kind, split_at=int(num) if kind == "split" and num else None,
+                           helper_mib=int(num) if kind == "helper" and num else None)
             elif what == "port":
                 save_settings(m, port=int(val))
             elif what == "alias":
@@ -3178,6 +3716,33 @@ def main(argv: list[str]) -> int:
         ok = start(m)
         notify(f"{m['id']} ({name}) is ready" if ok else f"{m['id']} did not start: xpuway log", ok)
         return 0 if ok else 1
+    if cmd == "router":
+        sub = argv[2] if len(argv) > 2 else ""
+        if sub == "run":
+            return router_run()
+        if sub == "on":
+            rest = argv[3:]
+            port = next((int(x) for x in rest if x.isdigit()), router_settings()["port"])
+            net = False if "local" in rest else True if "network" in rest else router_settings()["network"]
+            if not 1 <= port <= 65535:
+                print("usage: xpuway router on [PORT] [local|network]")
+                return 2
+            if router_proc() is not None and (port, net) != (router_settings()["port"], router_settings()["network"]):
+                stop_router()
+            save_router(on=True, port=port, network=net)
+            ok = ensure_router()
+            print(router_words())
+            return 0 if ok else 1
+        if sub == "off":
+            save_router(on=False)
+            stop_router()
+            print("router off: a server moved behind it keeps its own port until it starts again")
+            return 0
+        if sub in ("", "status"):
+            print(router_words())
+            return 0
+        print("usage: xpuway router [on [PORT] [local|network] | off]")
+        return 2
     if cmd == "log":
         rest = argv[2:]
         n = next((int(x) for x in rest if x.isdigit()), 40)

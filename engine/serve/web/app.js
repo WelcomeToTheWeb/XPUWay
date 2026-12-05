@@ -34,6 +34,8 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
   el.innerHTML = `${icon(names[kind] || "info")}<div><div class="st-toast__title"></div><div class="t-text"></div></div>`;
   el.querySelector(".st-toast__title").textContent = title;
   el.querySelector(".t-text").textContent = text;
+  // XPUWay: the text shows two lines (xpuway.css); a tap opens the rest, and an opened notice stays until closed
+  el.querySelector(".t-text").onclick = () => { el.classList.add("is-open"); clearTimeout(timer); };
   if (action) {
     const b = document.createElement("button");
     b.className = "st-btn st-btn--secondary";
@@ -96,6 +98,28 @@ fetch("api/xpuway").then((r) => (r.ok ? r.json() : null)).then((v) => {
   const el = document.getElementById("xw-ver");
   if (el && v && v.version) { el.textContent = v.version; el.title = `${v.release}${v.engine ? ` · engine ${v.engine}` : ""}`; el.hidden = false; }
 }).catch(() => {});
+// XPUWay's router (one address for every model, xpuway_router.py): the page's model picker. The choice is a cookie the
+// router reads for the page's own requests (status, Monitor, About, pictures); a chat names its model itself.
+fetch("api/router").then((r) => (r.ok ? r.json() : null)).then((v) => {
+  const models = (v && Array.isArray(v.models)) ? v.models : [];
+  if (models.length < 2) return;
+  const sel = $("route-select");
+  sel.innerHTML = models.map((m) => `<option value="${esc(m.id)}"${m.current ? " selected" : ""}${m.ready ? "" : " disabled"}>` +
+    `${esc(m.label || m.id)}${m.ready ? "" : ` (${esc(tr("model.loading", "Loading…"))})`}</option>`).join("");
+  sel.onchange = () => {
+    document.cookie = `xpuway_model=${encodeURIComponent(sel.value)}; path=/; max-age=31536000; samesite=lax`;
+    location.reload();
+  };
+  sel.title = sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : "";
+  $("route-switch").hidden = false;
+}).catch(() => {});
+// "1.0.1 · release xpuway-r12-qwen4, 2026-12-04" for About (XPUWay's version, else the release alone)
+function xpuwayWords() {
+  if (!xpuway || !(xpuway.version || xpuway.release)) return null;
+  const rel = xpuway.release ? `release ${xpuway.release}${xpuway.built ? `, ${xpuway.built.slice(0, 10)}` : ""}` : "";
+  return xpuway.version && xpuway.release && xpuway.version !== xpuway.release.replace(/^xpuway-/, "") ? `${xpuway.version} · ${rel}`
+                                                                                                    : rel || xpuway.version;
+}
 let tab = "chat";
 let aboutSub = "overview";   // About's own tabs: overview, terms (the models' terms), licenses (the software's)
 let noteShown = false;
@@ -157,7 +181,8 @@ function renderEmptyChat() {
   // with the chat's web search on, the search words go to the search engine and the pages it reads are fetched
   const searching = health.web_search && ($("chat-search").value || store.get("chat_search", "on")) !== "off";
   // before /health has answered, health.model is the placeholder: say "The model" rather than the engine's name
-  const model = health.model && health.model !== "xestrata" ? health.model : tr("chat.theModel", "The model");
+  const model = health.model_label || (health.model && health.model !== "xestrata" ? health.model
+                                                                                     : tr("chat.theModel", "The model"));
   $("chat-empty-sub").textContent = searching
     ? tr("chat.emptyModelSearch", "{model} runs on this PC. With web search on, the search words go to the search engine and the pages it reads are fetched; nothing else leaves it.", {model})
     : tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model});
@@ -358,9 +383,11 @@ document.addEventListener("click", () => { if (!$("pill-pop").hidden) openPill(f
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("pill-pop").hidden) { openPill(false); $("pill").focus(); } });
 // The pill's sentence is the first thing the header row can spare when it runs out of room.
 // the header row as far as it fits: the pill's text goes first, then the name (XeStrata), before the tabs scroll
+const railQuery = window.matchMedia("(min-width: 900px)");   // XPUWay: the header is a side rail there (xpuway.css)
 function fitHeader() {
   const header = document.querySelector(".st-header");
   if (!header) return;
+  if (railQuery.matches) { header.classList.remove("st-header--clip", "st-header--noname"); return; }
   const tabs = header.querySelector(".st-tabs");
   const over = () => header.scrollWidth > header.clientWidth || (tabs && tabs.scrollWidth > tabs.clientWidth + 1);
   header.classList.remove("st-header--clip", "st-header--noname");
@@ -897,13 +924,18 @@ function gpuPlanRows(eng, hw, st) {
     `${c.mem_total ? `, ${gb(c.mem_total, 0)} GB` : ""}: ${(c.roles || []).filter((r) => r !== "text" || !(c.roles || []).some((x) => x === "prefill" || x === "decode"))
       .map((r) => roleName(c, r)).join(tr("about.gpuPlanComma", ", "))}`])];
 }
+// a GPU's roles in About's plan (gpuPlanRows): its names from the GPU tabs' words. XPUWay: this was referenced but not
+// defined, so About stopped at the plan on a machine with more than one card and left its cards empty
+const ROLES = {text: () => tr("gpu.text", "Text"), image: () => tr("gpu.image", "Image"), helper: () => tr("gpu.helper", "Helper"),
+               prefill: () => tr("gpu.prefill", "Prefill"), decode: () => tr("gpu.decode", "Decode")};
 function renderAbout(eng, hw, st, xeKernel) {
   const kv = {int8: tr("about.kv8", "8-bit"), q4_0: tr("about.kv4", "4-bit (Hadamard-rotated)"), fp16: tr("about.kv16", "16-bit")}[eng.kv] || eng.kv;
   const drafts = Math.max(0, (eng.mtp_max || eng.spec) - 1);
   facts($("facts-engine"), [
-    [tr("switch.model", "Model"), eng.model],
-    ["XPUWay", xpuway && xpuway.release ? `${xpuway.release}${xpuway.built ? ` (${xpuway.built.slice(0, 10)})` : ""}` : null],
-    [tr("about.engine", "Engine"), eng.version ? `XPUWay ${eng.version}` : tr("about.fromSource", "built from source")],
+    [tr("switch.model", "Model"), health.model_label || eng.model],
+    // XPUWay: its version, then the release that runs and when it was built ("1.0.1 · release xpuway-r12-qwen4, 2026-12-04")
+    ["XPUWay", xpuwayWords()],
+    [tr("about.engine", "Engine"), eng.version ? `XeStrata ${eng.version}` : tr("about.fromSource", "built from source")],
     [tr("about.context", "Context"), eng.max_context ? tr("chat.tokens", "{n} tokens", {n: fmt(eng.max_context)}) : null],
     [tr("about.kv", "KV cache"), !kv ? null : eng.kv_resident
       ? tr("about.kvStreamed", "{kv}, streamed: {n} positions per layer in VRAM, the rest in RAM", {kv, n: fmt(eng.kv_resident)})
@@ -1032,7 +1064,7 @@ async function loadUpdate(force = false) {
 function renderUpdate(u) {
   const when = u.checked_at ? new Date(u.checked_at * 1000).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : null;
   facts($("facts-update"), [
-    [tr("update.version", "This version"), `xe${u.current}`],
+    [tr("update.version", "This version"), xpuwayWords() || (u.current ? `xe${u.current}` : null)],
     [tr("update.latest", "Latest release"), u.tag ? `${u.tag} ${u.newer ? tr("update.newer", "(newer)") : tr("update.isLatest", "(up to date)")}` : null],
     [tr("update.checked", "Checked"), when ? `${when}${u.automatic ? "" : ` ${tr("update.autoOffNote", "(automatic checks off)")}`}`
                                            : (u.automatic ? tr("update.notYet", "not yet") : tr("update.autoOff", "automatic checks off"))],
@@ -1245,8 +1277,9 @@ function cfgInput(k, id, v, placeholder) {
       opts.map(([val, text]) => `<option value="${esc(val)}"${cur === val ? " selected" : ""}>${esc(text)}</option>`).join("") + `</select>`;
   }
   if (k.kind === "secret")
-    return `<input class="st-input" id="${id}" type="password" value="" placeholder="${esc(k.set ? tr("about.cfgSecretSet", "set (type to replace)") : tr("about.cfgSecretUnset", "not set"))}" autocomplete="off">` +
-      (k.set ? ` <button class="st-btn st-btn--secondary" type="button" data-cfg-clear="${esc(k.key)}">${esc(tr("about.cfgClear", "Clear"))}</button>` : "");
+    // one grid cell for the field and its Clear button (XPUWay: a third cell moved every row after it)
+    return `<span class="cfg-secret"><input class="st-input" id="${id}" type="password" value="" placeholder="${esc(k.set ? tr("about.cfgSecretSet", "set (type to replace)") : tr("about.cfgSecretUnset", "not set"))}" autocomplete="off">` +
+      (k.set ? `<button class="st-btn st-btn--secondary" type="button" data-cfg-clear="${esc(k.key)}">${esc(tr("about.cfgClear", "Clear"))}</button>` : "") + `</span>`;
   // the stored empty value has one spelling in every language: a translated word would come back as that word and
   // be saved as a URL, a name or a number (the selects carry their own value, so their labels may be translated)
   const text = v == null ? "" : v === "" ? "off" : Array.isArray(v) ? v.join(", ") : String(v);

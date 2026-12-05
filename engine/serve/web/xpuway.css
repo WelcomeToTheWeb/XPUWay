@@ -1,77 +1,129 @@
 /* SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors */
 /* SPDX-License-Identifier: LGPL-3.0-or-later */
-/* XPUWay's theme over the shared tokens (tokens.css): the TUI's blue synthwave - deep navy, icy text, periwinkle muted,
-   neon cyan accent, hot pink focus - and a daylight version of it.  Loaded after tokens.css on every page. */
+/* XPUWay's theme over the shared tokens (tokens.css), the terminal UI's look: graphite with one electric-blue accent
+   (#0087ff, the TUI's colour 33). Green, amber and red only ever mean a status. Loaded after tokens.css and app.css on
+   every page. On a wide screen the header becomes a side rail, as the TUI's sidebar: the name, the views, and what runs
+   at its foot. */
 :root{
-  --xw-cyan:#0e7490; --xw-pink:#c026d3; --xw-violet:#5b5bd6;
-  --xw-grad:linear-gradient(90deg,#0891b2 0%,#5b5bd6 55%,#c026d3 100%);
+  --xw-blue:#0069d1;     /* the accent as text and lines on white (4.9:1) */
+  --xw-ok:#00875a; --xw-amber:#a36200; --xw-red:#c93a3a;
+  --xw-rail:208px;
 
-  --st-bg:#f3f5ff;
+  --st-bg:#f4f5f7;
   --st-surface:#ffffff;
-  --st-surface-2:#eceffd;
-  --st-line:#d3d9f3;
-  --st-line-soft:#e5e9fa;
-  --st-ink:#0d1035;
-  --st-ink-soft:#262a55;
-  --st-ink-muted:#545a8a;
-  --st-icon:#262a55;
+  --st-surface-2:#eceef1;
+  --st-line:#d9dce1;
+  --st-line-soft:#e7e9ec;
+  --st-ink:#1b1c1f;
+  --st-ink-soft:#33353a;
+  --st-ink-muted:#5e6168;
+  --st-icon:#33353a;
 
-  --st-accent:#0e7490;
-  --st-accent-hover:#155e75;
+  --st-accent:#0075e6;
+  --st-accent-hover:#005fbd;
   --st-accent-ink:#ffffff;
-  --st-accent-tint:#e0f6fa;
-  --st-accent-text:#0e7490;
-  --st-focus:#c026d3;
+  --st-accent-tint:#e5f1fe;
+  --st-accent-text:#0069d1;
+  --st-focus:#0075e6;
 
-  --st-info:#5b5bd6;     --st-info-tint:#ecebff;   --st-info-text:#4338ca;
-  --st-warn:#e08a00;     --st-warn-tint:#fff3e0;   --st-warn-text:#8a4b00;
-  --st-danger:#d6336c;   --st-danger-tint:#fde8ef; --st-danger-text:#a3164a;
+  --st-info:#0075e6;     --st-info-tint:#e5f1fe;   --st-info-text:#0069d1;
+  --st-warn:#d18700;     --st-warn-tint:#fff4de;   --st-warn-text:#8a5300;
+  --st-danger:#d64545;   --st-danger-tint:#fdeaea; --st-danger-text:#b02e2e;
 
-  --st-code-bg:#0b0f2e;  --st-code-ink:#dff7ff;
+  --st-code-bg:#1c1c1f;  --st-code-ink:#e6e6e8;
 
-  --st-r-sm:6px; --st-r-md:10px; --st-r-lg:14px; --st-r-xl:18px;
-  --st-sh-card:0 1px 2px rgba(13,16,53,.06),0 6px 18px rgba(13,16,53,.05);
-  --st-sh-pop:0 14px 40px rgba(13,16,53,.14),0 1px 3px rgba(13,16,53,.08);
+  --st-r-sm:5px; --st-r-md:8px; --st-r-lg:10px; --st-r-xl:12px;
+  --st-sh-card:0 1px 2px rgba(20,22,26,.06);
+  --st-sh-bar:0 8px 24px rgba(20,22,26,.10),0 1px 3px rgba(20,22,26,.08);
+  --st-sh-pop:0 10px 30px rgba(20,22,26,.14),0 1px 3px rgba(20,22,26,.08);
 }
 [data-theme="dark"]{
-  --xw-cyan:#22e5f0; --xw-pink:#ff6ee7; --xw-violet:#8b93ff;
-  --xw-grad:linear-gradient(90deg,#22e5f0 0%,#8b93ff 55%,#ff6ee7 100%);
+  --xw-blue:#3d9eff;
+  --xw-ok:#00d787; --xw-amber:#ffaf00; --xw-red:#ff5f5f;
 
-  --st-bg:#070a24;
-  --st-surface:#0d1236;
-  --st-surface-2:#161c4c;
-  --st-line:#283070;
-  --st-line-soft:#1b2156;
-  --st-ink:#e6fbff;
-  --st-ink-soft:#c4d6ff;
-  --st-ink-muted:#8fa3f0;
-  --st-icon:#c4d6ff;
+  --st-bg:#151517;
+  --st-surface:#1c1c1f;
+  --st-surface-2:#242428;
+  --st-line:#333338;
+  --st-line-soft:#2a2a2e;
+  --st-ink:#e8e8ea;
+  --st-ink-soft:#c9c9cd;
+  --st-ink-muted:#8e8e94;      /* the TUI's muted grey (colour 245), 5.6:1 on the surface */
+  --st-icon:#c9c9cd;
 
-  --st-accent:#22e5f0;
-  --st-accent-hover:#7af2f8;
-  --st-accent-ink:#03132a;
-  --st-accent-tint:rgba(34,229,240,.13);
-  --st-accent-text:#5ff0f7;
-  --st-focus:#ff6ee7;
+  --st-accent:#0087ff;
+  --st-accent-hover:#339fff;
+  --st-accent-ink:#ffffff;
+  --st-accent-tint:rgba(0,135,255,.14);
+  --st-accent-text:#4da8ff;
+  --st-focus:#4da8ff;
 
-  --st-info:#8b93ff;     --st-info-tint:rgba(139,147,255,.15); --st-info-text:#b3b9ff;
-  --st-warn:#ffad5c;     --st-warn-tint:rgba(255,173,92,.14);  --st-warn-text:#ffc68f;
-  --st-danger:#ff5c8a;   --st-danger-tint:rgba(255,92,138,.14);--st-danger-text:#ff94b2;
+  --st-info:#0087ff;     --st-info-tint:rgba(0,135,255,.14);   --st-info-text:#4da8ff;
+  --st-warn:#ffaf00;     --st-warn-tint:rgba(255,175,0,.12);   --st-warn-text:#ffc74d;
+  --st-danger:#ff5f5f;   --st-danger-tint:rgba(255,95,95,.12); --st-danger-text:#ff8a8a;
 
-  --st-code-bg:#050720;  --st-code-ink:#dff7ff;
+  --st-code-bg:#111113;  --st-code-ink:#e6e6e8;
 
-  --st-sh-card:0 0 0 1px rgba(34,229,240,.03),0 10px 30px rgba(0,0,16,.45);
-  --st-sh-bar:0 12px 32px rgba(0,0,16,.55),0 2px 6px rgba(0,0,16,.4);
-  --st-sh-pop:0 16px 48px rgba(0,0,16,.6),0 0 0 1px rgba(139,147,255,.18);
+  --st-sh-card:none;
+  --st-sh-bar:0 12px 32px rgba(0,0,0,.5),0 2px 6px rgba(0,0,0,.4);
+  --st-sh-pop:0 14px 40px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.04);
 }
-[data-theme="dark"] body{background:radial-gradient(1200px 500px at 85% -10%,rgba(255,110,231,.07),transparent 60%),
-  radial-gradient(900px 500px at -10% 10%,rgba(34,229,240,.06),transparent 60%),var(--st-bg);background-attachment:fixed}
 
-/* the wordmark and the header's neon rule, on every page */
-.st-header__brand,.brand,.xw-brand{background:var(--xw-grad);-webkit-background-clip:text;background-clip:text;color:transparent;
-  font-weight:800;letter-spacing:-.4px}
-.st-header,header{border-bottom:1px solid transparent!important;
-  border-image:var(--xw-grad) 1!important}
-.xw-ver{font:500 11px var(--st-font-mono);color:var(--st-ink-muted);margin-left:8px;padding:2px 7px;border:1px solid var(--st-line);
-  border-radius:999px;-webkit-text-fill-color:currentColor;letter-spacing:0;vertical-align:middle;white-space:nowrap}
-@media (forced-colors:active){.st-header__brand,.brand,.xw-brand{color:CanvasText;background:none}}
+/* the wordmark: plain text, "Way" in the accent (the TUI's header) */
+.st-header__brand,.brand,.xw-brand{color:var(--st-ink);font-weight:800;letter-spacing:-.3px}
+.xw-brand__way{color:var(--st-accent-text)}
+.xw-ver{font:500 11px var(--st-font-mono);color:var(--st-ink-muted);margin-left:8px;padding:1px 6px;border:1px solid var(--st-line);
+  border-radius:var(--st-r-sm);letter-spacing:0;vertical-align:middle;white-space:nowrap}
+
+/* cards and tabs: flat, lines rather than shadows */
+.st-card{box-shadow:var(--st-sh-card)}
+.st-tabs{background:transparent}
+.st-tab{border-radius:var(--st-r-sm)}
+.st-tab[aria-selected="true"]{background:var(--st-accent-tint);color:var(--st-accent-text);box-shadow:none}
+.st-tab[aria-selected="true"] .st-icon{color:var(--st-accent-text)}
+
+/* the notices: small, two lines of text until opened (a tap on the text), at most three at once */
+.st-toasts{right:16px;bottom:16px;gap:8px;max-height:calc(100vh - 32px);overflow:hidden}
+.st-toast{max-width:360px;padding:10px 12px;gap:10px;font-size:var(--st-fs-sm);border-left:3px solid var(--st-info)}
+.st-toast--warn{border-left-color:var(--st-warn)}
+.st-toast--error{border-left-color:var(--st-danger)}
+.st-toast--success{border-left-color:var(--xw-ok)}
+.st-toast .t-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden;cursor:pointer}
+.st-toast.is-open .t-text{display:block;cursor:auto}
+.st-toast .t-text:empty{display:none}
+.st-toast .st-btn{height:28px!important;padding:0 10px}
+.st-toasts .st-toast > .st-icon{width:16px;height:16px;margin-top:2px}
+.st-toasts > .st-toast:nth-last-child(n+4){display:none}
+
+/* About's model settings: the description wraps, the field keeps a usable width (the label column was max-content,
+   so a long description left the field a few pixels) */
+.cfg-form{grid-template-columns:minmax(0,1fr) minmax(200px,320px);gap:var(--st-s-3) var(--st-s-6)}
+.cfg-form > label{line-height:1.4}
+.cfg-form > .st-input{max-width:none;margin:0}
+.cfg-form > .cfg-secret{display:flex;gap:var(--st-s-2);align-items:center}
+.cfg-secret .st-input{flex:1;min-width:0;max-width:none}
+.cfg-form label code{margin-top:2px;overflow-wrap:anywhere}
+
+/* ------------------------------------------------------------------ the side rail (wide screens) */
+@media (min-width:900px){
+  body{flex-direction:row}
+  .st-header{flex-direction:column;align-items:stretch;gap:var(--st-s-1);width:var(--xw-rail);height:auto;padding:var(--st-s-4) var(--st-s-3);
+    border-bottom:0;border-right:1px solid var(--st-line);background:var(--st-surface)}
+  .st-header__brand{padding:2px var(--st-s-2) var(--st-s-4);font-size:var(--st-fs-lg)}
+  .st-header .st-tabs{flex-direction:column;gap:2px;margin:0;padding:0;border:0;background:none;overflow:visible}
+  .st-header .st-tab{justify-content:flex-start;height:36px;padding:0 var(--st-s-3);font-weight:500}
+  .st-header .st-tab[aria-selected="true"]{font-weight:700}
+  .st-header .st-tab .st-icon{display:inline-block}
+  .st-header .model-switch{flex-direction:column;align-items:stretch;gap:4px;margin:0 0 var(--st-s-3)}
+  .st-header .model-switch select{width:100%}
+  .st-header #pill{justify-content:flex-start;width:100%;border-radius:var(--st-r-md)}
+  .st-header #pill-text{overflow:hidden;text-overflow:ellipsis}
+  .st-header--clip #pill-text,.st-header--noname .st-header__brand{display:revert}
+  .pill-pop{top:auto;bottom:calc(var(--st-s-4) + 46px);left:var(--st-s-3);right:auto;width:340px}
+  main{min-width:0}
+}
+@media (max-width:1000px){
+  .cfg-form{grid-template-columns:minmax(0,1fr);gap:4px}
+  .cfg-form > .st-input,.cfg-form > .cfg-secret{margin-bottom:var(--st-s-3)}
+}
+@media (forced-colors:active){.st-tab[aria-selected="true"]{outline:2px solid Highlight}}
