@@ -9,7 +9,7 @@ $ xpuway start xpuway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+Version **1.0.1** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
 
 ---
 
