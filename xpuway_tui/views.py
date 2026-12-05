@@ -722,12 +722,26 @@ def wizard_steps(app, cv, top, bottom, sb) -> None:
 
 
 def split_words(g, f, n) -> str:
-    """The split point row's value: "‹ 20 ›  of 40: layers 0-19 on the first card"."""
-    at = f["split_at"]
-    out = f"{g.left} {at or 'half'} {g.right}"
-    if n:
-        out += f"  of {n}: layers 0-{(at or n // 2) - 1} on the first card"
-    return out
+    """The split row's value: two cards "‹ 20 ›  of 40: layers 0-19 on the first card"; more cards the first layer
+    of each later card, "16,32  of 48: 0-15 | 16-31 | 32-47" (Enter types them; empty shares them evenly)."""
+    k = f["gpus"]
+    if k <= 2:
+        at = f["split_at"]
+        at = int(at) if str(at or "").isdigit() else None
+        out = f"{g.left} {at or 'half'} {g.right}"
+        if n:
+            out += f"  of {n}: layers 0-{(at or n // 2) - 1} on the first card"
+        return out
+    pts = [int(x) for x in str(f["split_at"] or "").split(",") if x.strip().isdigit()]
+    if len(pts) != k - 1 and n:
+        pts = [round(n * i / k) for i in range(1, k)]
+        shown = "even"
+    else:
+        shown = ",".join(map(str, pts)) or "even"
+    if not n or len(pts) != k - 1:
+        return shown
+    edges = [0] + pts + [n]
+    return f"{shown}  of {n}: " + " | ".join(f"{a}-{b - 1}" for a, b in zip(edges, edges[1:]))
 
 
 def wiz_rows(app, wz) -> list[dict]:
@@ -770,8 +784,9 @@ def wiz_rows(app, wz) -> list[dict]:
     elif step == "cards":
         for opt in wz.card_options():
             on = opt["gpus"] == f["gpus"] and (opt["gpus"] != 1 or opt["card"] == f["card"]) and \
-                (opt["gpus"] == 1 or opt.get("layout", "split") == f["layout"])
-            rows.append({"key": ("card", opt["card"], opt["gpus"]), "label": f"{g.on if on else g.off} {opt['label']}",
+                (opt["gpus"] == 1 or (opt.get("layout", "split") == f["layout"] and
+                                      (not f.get("cards") or opt.get("cards") == f["cards"])))
+            rows.append({"key": ("card", opt["card"], opt["gpus"], opt.get("layout")), "label": f"{g.on if on else g.off} {opt['label']}",
                          "value": opt["note"], "style": opt["style"], "kind": "choice", "opt": opt,
                          "help": {"replicas": "A full copy of the model on each card behind one server: twice "
                                               "the chats at once, each copy with its own memory.",
@@ -797,10 +812,13 @@ def wiz_rows(app, wz) -> list[dict]:
             {"key": "extra", "label": "Custom flags", "value": f["extra"] or "(none)", "style": "text" if f["extra"]
              else "mute", "kind": "text", "help": "Extra engine flags, e.g. --prefill 2048. Enter types them; a flag "
                                                  "given here replaces the config's own."},
-            *([{"key": "split_at", "label": "Split at layer", "value": split_words(g, f, wz.layers()),
-                "style": "text", "kind": "cycle",
+            *([{"key": "split_at", "label": "Split at layer" if f["gpus"] <= 2 else "Split points",
+                "value": split_words(g, f, wz.layers()), "style": "text",
+                "kind": "cycle" if f["gpus"] <= 2 else "text",
                 "help": "Where the layers move to the second card. Lower puts more on the second card (more room "
-                        "for context on the first)."}]
+                        "for context on the first)." if f["gpus"] <= 2 else
+                        f"The first layer of each later card, {f['gpus'] - 1} rising numbers such as 16,32 (Enter "
+                        "types them; empty shares the layers evenly)."}]
               if f["layout"] == "split" and f["gpus"] > 1 else []),
             *([{"key": "helper_mib", "label": "Helper cache", "value": f"{g.left} {f['helper_mib']} MiB {g.right}",
                 "style": "text", "kind": "cycle", "help": "How much of the second card holds extra experts."}]

@@ -208,15 +208,14 @@ def features(X, e: dict) -> list[tuple[str, bool]]:
 
 
 def card_counts(X, e: dict, n_cards: int) -> list[int]:
-    """The card counts a family can run on, before a config exists: Flash-Next and Qwen4-35B-A3B one or all cards, Hy4
-    all
-    (its layer split), the plain engine one."""
+    """The card counts a family can run on, before a config exists: Flash-Next, Qwen4-35B-A3B and the plain engine's
+    GGUF (Qwen3.6-35B-A3B) one card or a layer split over any two or more; Hy4 two or more (its split); others one."""
     if n_cards <= 1:
         return [1] if e.get("arch") != "hy4" else []
     if e.get("arch") == "hy4":
-        return [n_cards]
+        return list(range(2, n_cards + 1))
     if e.get("arch") == "qwen" or (e.get("plain") and e.get("kind") == "gguf"):
-        return [1, n_cards]                  # Qwen3.6-35B-A3B: the plain engine's layer split
+        return list(range(1, n_cards + 1))
     return [1]
 
 
@@ -227,7 +226,8 @@ def need_of(e: dict, t: dict) -> dict:
 
 def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
     """Whether quant `t` fits this host, and how best: {"sym", "style", "short", "words", "gpus", "ctx", "par"}.
-    Tried on one card first (other cards stay free), then on all of them."""
+    GPU before RAM, whatever the machine: tried on 1 card, 2, ... up to every card; the fewest cards that hold it all
+    in VRAM win (the others stay free), else the count that leaves the least of it in RAM (every card, as a rule)."""
 
     need = need_of(e, t)
     counts = card_counts(X, e, host.get("cards", 0))
@@ -236,7 +236,7 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
                 "gpus": 0, "ctx": 0, "par": 0}
     best = None
     for n in counts:
-        h = X.host_for(host, n) if n == 1 else {**host, "split": True}     # more cards: a layer split
+        h = X.host_for(host, 1) if n == 1 else {**X.host_for(host, n), "split": True}   # more cards: a layer split
         try:
             ctx, par = X.recommend(need, h)
             ft = X.fit(need, h, ctx, par)
@@ -244,7 +244,11 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
             return {"sym": "warn", "style": "warn", "short": "unknown", "words": str(ex), "gpus": n, "ctx": 0, "par": 0}
         ok = ft["fits"] if n == 1 else ft["tier"] < 2
         cand = {"n": n, "ctx": ctx, "par": par, "ft": ft, "ok": ok and ft["tier"] < 3}
-        if cand["ok"] and (best is None or not best["ok"] or cand["ft"]["tier"] < best["ft"]["tier"]):
+        # all in VRAM: the fewest cards (tried first); with part in RAM: the count with the least in RAM, so a quant
+        # that spills 3 GiB on two cards is not shown as one card with 30 GiB in RAM (Unsloth UD Q3_K_XL, 12-04)
+        better = best is None or not best["ok"] or cand["ft"]["tier"] < best["ft"]["tier"] or (
+            cand["ft"]["tier"] == best["ft"]["tier"] > 0 and cand["ft"].get("over", 0) < best["ft"].get("over", 0))
+        if cand["ok"] and better:
             best = cand
             if ft["tier"] == 0:
                 break
@@ -308,7 +312,7 @@ class Wizard:
         self.m: dict | None = model if model and not model.get("error") else None
         self.preset_name = (preset or {}).get("name")
         self.f = {"ctx": 131072, "par": 2, "gpus": 1, "card": cards[0][0] if cards else None, "kv": None,
-                  "layout": "one", "split_at": None, "helper_mib": getattr(X, "HELPER_MIB", 4000),
+                  "layout": "one", "split_at": None, "helper_mib": getattr(X, "HELPER_MIB", 4000), "cards": None,
                   "extra": "", "vision": "off", "video": dict(getattr(X, "VIDEO_DEFAULT", {})),
                   "images": None, "uncensored": True, "port": str(self.free_port()), "network": False,
                   "api_key": False, "key": "", "aliases": "", "save": True,
@@ -350,7 +354,8 @@ class Wizard:
             return self.t["label"] if self.t else (self.quant_label() if self.m else "")
         if step == "cards":
             if f["layout"] in ("replicas", "helper") or (f["layout"] == "split" and f["gpus"] > 1):
-                return getattr(X, "LAYOUT_WORDS", {}).get(f["layout"], f["layout"])
+                return getattr(X, "LAYOUT_WORDS", {}).get(f["layout"], f["layout"]) + \
+                    (f", {len(f['cards'])} cards" if f.get("cards") and len(self.cards) > 2 else "")
             return X.card_name(f["card"]) if f["gpus"] == 1 and f["card"] else f"{f['gpus']} cards"
         if step == "params":
             return f"{X.fmt_ctx(f['ctx'])} x {f['par']}"
@@ -426,6 +431,8 @@ class Wizard:
             self.f["ctx"], self.f["par"] = (fit["ctx"], fit["par"]) if fit["ctx"] else (32768, 1)
             self.f["card"] = self.best_card()
             self.f["layout"] = "split" if self.f["gpus"] > 1 else "one"
+            self.f["cards"] = self.pick(self.f["gpus"]) if self.f["gpus"] > 1 else None
+            self.f["split_at"] = None
             self.f["vision"] = "images" if self.e.get("vision") else "off"
             self.f["images"] = None
             self.had_images = False
@@ -464,8 +471,15 @@ class Wizard:
         self.f["layout"] = p.get("layout") or lay["layout"]
         self.f["split_at"] = p.get("split_at") or lay["split_at"]
         self.f["helper_mib"] = p.get("helper_mib") or lay["helper_mib"] or getattr(X, "HELPER_MIB", 4000)
-        if self.f["layout"] in ("replicas", "helper"):
-            self.f["gpus"] = len(self.cards)
+        have = [c for c, _ in self.cards]
+        own = [c for c in (p.get("cards") or lay.get("cards") or []) if c in have]
+        if self.f["layout"] != "one" and len(own) > 1:
+            self.f["cards"], self.f["gpus"] = own, len(own)
+        elif self.f["layout"] in ("replicas", "helper"):
+            self.f["gpus"] = 2 if self.f["layout"] == "helper" else len(self.cards)
+            self.f["cards"] = self.pick(self.f["gpus"])
+        elif self.f["gpus"] > 1:
+            self.f["cards"] = own if len(own) == self.f["gpus"] else self.pick(self.f["gpus"])
         if self.f["gpus"] == 1 and not self.f["card"]:
             self.f["card"] = self.best_card()
 
@@ -477,6 +491,20 @@ class Wizard:
         while p in used:
             p += 1
         return p
+
+    def busy(self) -> set:
+        """The cards other servers use (the model being set up aside)."""
+        return {c for sn in self.snaps for c in sn["running"]["cards"]
+                if self.m is None or sn["running"]["id"] != self.m["id"]}
+
+    def pick(self, n: int, first: str | None = None) -> list[str]:
+        """`n` cards for a multi-card layout: `first` (or the model's own card), then free cards, then busy ones."""
+        have = [c for c, _ in self.cards]
+        first = first or (self.f.get("card") if self.f.get("card") in have else None)
+        busy = self.busy()
+        rest = [c for c in have if c != first]
+        order = ([first] if first else []) + [c for c in rest if c not in busy] + [c for c in rest if c in busy]
+        return order[:n]
 
     def best_card(self) -> str | None:
         """A card no server uses, else the first."""
@@ -508,7 +536,8 @@ class Wizard:
         return 1 if self.f["layout"] in ("replicas", "helper") else self.f["gpus"]
 
     def host_now(self) -> dict:
-        return self.X.host_for(self.host, 1) if self.fit_gpus() == 1 else {**self.host, "split": True}
+        n = self.fit_gpus()
+        return self.X.host_for(self.host, 1) if n == 1 else {**self.X.host_for(self.host, n), "split": True}
 
     def layouts(self) -> list[str]:
         """The layouts on offer for this model here (xpuway's layout_choices; before it is installed, the family's)."""
@@ -548,21 +577,33 @@ class Wizard:
                             "note": f"used by {', '.join(map(label, other))} (it would stop)" if other else "free",
                             "style": "warn" if other else "ok"})
         lays = self.layouts()
-        multi = [n for n in counts if n > 1]
-        other = sorted({i for v in by.values() for i in v if self.m is None or i != self.m["id"]})
-        busy = {"note": f"stops {', '.join(map(label, other))}" if other else "free",
-                "style": "warn" if other else "ok"}
         n = len(self.cards)
-        if "replicas" in lays:
-            out.append({"gpus": n, "card": None, "layout": "replicas", "label": f"All {n} cards: a copy on each",
-                        **busy})
-        if multi or "split" in lays:
-            at = self.f.get("split_at")
-            out.append({"gpus": n, "card": None, "layout": "split",
-                        "label": f"All {n} cards: one engine, layers split" + (f" at {at}" if at else ""), **busy})
-        if "helper" in lays:
-            out.append({"gpus": n, "card": None, "layout": "helper",
-                        "label": f"{X.card_name(self.cards[0][0])} + a helper card (extra expert cache)", **busy})
+        multi = sorted({k for k in counts if k > 1} |
+                       (set(range(2, n + 1)) if "split" in lays or "replicas" in lays else set()))
+
+        def busy(cards):
+            other = sorted({i for c in cards for i in by.get(c, []) if self.m is None or i != self.m["id"]})
+            return {"note": f"stops {', '.join(map(label, other))}" if other else "free",
+                    "style": "warn" if other else "ok"}
+
+        def which(cards):
+            return "All {} cards".format(n) if len(cards) == n else " + ".join(X.card_name(c) for c in cards)
+
+        for k in multi:                        # every count from two cards up, the free cards taken first
+            cards = self.f["cards"] if self.f.get("cards") and len(self.f["cards"]) == k else self.pick(k)
+            if "replicas" in lays:
+                out.append({"gpus": k, "card": None, "cards": cards, "layout": "replicas",
+                            "label": f"{which(cards)}: a copy on each", **busy(cards)})
+            if "split" in lays or any(c > 1 for c in counts):
+                at = self.f.get("split_at") if self.f.get("cards") == cards else None
+                out.append({"gpus": k, "card": None, "cards": cards, "layout": "split",
+                            "label": f"{which(cards)}: one engine, layers split" + (f" at {at}" if at else ""),
+                            **busy(cards)})
+        if "helper" in lays and n > 1:
+            cards = sorted(self.pick(2), key=[c for c, _ in self.cards].index)
+            out.append({"gpus": 2, "card": None, "cards": cards, "layout": "helper",
+                        "label": f"{X.card_name(cards[0])} + a helper card {X.card_name(cards[1])} (extra expert cache)",
+                        **busy(cards)})
         if not out:
             out.append({"gpus": 0, "card": None, "label": "no card can run it", "note": why or "", "style": "bad"})
         return out
@@ -632,8 +673,13 @@ class Wizard:
         if f["ctx"] > self.e.get("max_ctx", 1 << 30):
             return f"{self.e['title']} holds at most {X.fmt_ctx(self.e['max_ctx'])} of context"
         n = self.layers()
-        if f["layout"] == "split" and f["split_at"] and n and not 1 <= f["split_at"] < n:
-            return f"the split point is a layer from 1 to {n - 1}"
+        if f["layout"] == "split" and f["split_at"] and f["gpus"] > 1 and hasattr(X, "split_error"):
+            try:
+                err = X.split_error(X.split_list(f["split_at"]), n, f["gpus"])
+            except ValueError as ex:
+                err = str(ex)
+            if err:
+                return err
         any_style = not hasattr(X, "layout_style") or self.m is None or X.layout_style(self.m["cfg"]) == "any"
         if self.m is not None and f["layout"] == "one" or (self.m is not None and not any_style and
                                                            f["gpus"] != X.gpus_of(self.m["cfg"])):
@@ -662,11 +708,14 @@ class Wizard:
         if self.layouts() != ["one"] or f["layout"] != "one":
             p["layout"] = f["layout"]
             if f["layout"] == "split" and f["split_at"]:
-                p["split_at"] = int(f["split_at"])
+                p["split_at"] = int(f["split_at"]) if str(f["split_at"]).isdigit() else str(f["split_at"])
             if f["layout"] == "helper":
                 p["helper_mib"] = int(f["helper_mib"])
             if f["layout"] != "one":
                 p.pop("card", None)
+                if f.get("cards"):
+                    p["cards"] = list(f["cards"])
+                    p["gpus"] = len(f["cards"])
         if f["kv"]:
             p["kv"] = f["kv"]
         if self.e and self.e.get("vision"):
@@ -699,7 +748,7 @@ class Wizard:
                                           sn["running"]["id"])[0] for sn in self.snaps
                             if (self.m and sn["running"]["id"] == self.m["id"]) or
                             (f["gpus"] == 1 and f["card"] in sn["running"]["cards"]) or
-                            (f["gpus"] > 1)})
+                            (f["gpus"] > 1 and (not f.get("cards") or set(f["cards"]) & set(sn["running"]["cards"])))})
             out.append(("Start it" + (f" (this stops {', '.join(stops)} first; you are asked again)" if stops
                                       else ""), "warn" if stops else "text"))
         return out

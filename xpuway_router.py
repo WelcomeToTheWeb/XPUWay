@@ -4,7 +4,8 @@ A request goes to the server whose model it names: the "model" field of its JSON
 matched against each server's model names and aliases (its /v1/models) and the name XPUWay shows for it (its label).
 A request that names none (the web page's own traffic: its status, Monitor, About, pictures) goes to the model its
 X-XPUWay-Model header names (the Monitor reads every model's figures so), else to the one chosen in the page's picker
-(the cookie xpuway_model), else to the oldest running server.  GET /v1/models lists every running
+(the cookie xpuway_model), else to the oldest running server.  A name no running server answers to goes there too, as
+a server on its own takes any name (clients keep the model id they saw first).  GET /v1/models lists every running
 model; GET /api/router lists them for the web page's picker.
 
 It holds no key of its own: a request's Authorization goes to the server, which checks it as it does on its own port.
@@ -12,6 +13,7 @@ Standard library only: it runs with the system's python3, as xpuway does."""
 import http.client
 import http.server
 import json
+import sys
 import threading
 import time
 import urllib.parse
@@ -21,6 +23,12 @@ HEADER = "X-XPUWay-Model"
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding",
        "upgrade", "host", "content-length"}
 REFRESH_S = 3.0              # how often the list of servers and their model names is read again
+
+
+def log(msg: str) -> None:
+    """One line on the router's log (its stdout): what it refused, rerouted or could not reach."""
+    sys.stdout.write(f"[router] {time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    sys.stdout.flush()
 
 
 class Table:
@@ -87,6 +95,9 @@ def make_handler(table: Table, fetch_models):
         def log_message(self, fmt, *args):   # one line per request on the router's log is noise; errors only
             pass
 
+        def log_error(self, fmt, *args):
+            log(f"{self.client_address[0]} {fmt % args}")
+
         def _json(self, code: int, obj) -> None:
             b = json.dumps(obj).encode()
             self.send_response(code)
@@ -103,10 +114,16 @@ def make_handler(table: Table, fetch_models):
             """The server for this request, and the name it asked for (None: the page's choice or the first)."""
             asked = model_of(body, self.headers.get("Content-Type", "")) or self.headers.get(HEADER) or None
             if asked:
-                return table.find(asked), asked
+                b = table.find(asked)
+                if b is not None:
+                    return b, asked
             chosen = table.find(cookie_model(self.headers.get("Cookie")))
             backends = table.get()
-            return chosen or (backends[0] if backends else None), None
+            b = chosen or (backends[0] if backends else None)
+            if asked and b is not None:
+                log(f"{self.client_address[0]} {self.command} {self.path}: no running model is called {asked!r}; "
+                    f"sent to {b.get('label') or b['id']} (port {b['port']})")
+            return b, asked
 
         def _handle(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
@@ -122,11 +139,7 @@ def make_handler(table: Table, fetch_models):
                 return self._models()
             b, asked = self._pick(body)
             if b is None:
-                if asked:
-                    names = [x["id"] for x in self._names()]
-                    return self._json(404, {"error": {"type": "not_found_error", "message":
-                                                      f"no running model is called {asked!r}; running: "
-                                                      f"{', '.join(names) or 'none'}"}})
+                log(f"{self.client_address[0]} {self.command} {self.path}: 503, no model server is running")
                 return self._json(503, {"error": {"type": "unavailable", "message": "no model server is running"}})
             self._forward(b["port"], body)
 
@@ -151,6 +164,7 @@ def make_handler(table: Table, fetch_models):
                 r = conn.getresponse()
             except OSError as e:
                 conn.close()
+                log(f"{self.client_address[0]} {self.command} {self.path}: 502, port {port} did not answer: {e}")
                 return self._json(502, {"error": {"type": "bad_gateway", "message": f"the model server on port {port} "
                                                   f"did not answer: {e}"}})
             try:

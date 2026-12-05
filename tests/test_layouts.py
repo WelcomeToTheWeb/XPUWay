@@ -51,7 +51,7 @@ class Layouts(unittest.TestCase):
         self.assertEqual((X.arg_of(cfg, "--layer-split"), X.arg_of(cfg, "--split-device")), ("20", B))
         self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0,1")
         self.assertEqual(X.gpus_of(cfg), 2)
-        self.assertEqual(X.layout_of(cfg), {"layout": "split", "split_at": 20, "helper_mib": None})
+        self.assertEqual(X.layout_of(cfg), {"layout": "split", "split_at": 20, "helper_mib": None, "cards": [A, B]})
         self.assertTrue(X.arg_of(cfg, "--expert-profile-save").endswith("-split.bin"))
         with self.assertRaises(ValueError):
             X.layout_cfg(base_cfg(), "split", split_at=40)
@@ -161,3 +161,127 @@ class RouterSetting(unittest.TestCase):
         self.assertFalse(X.router_settings()["on"])
         X.ROUTER_FILE.write_text(json.dumps({"on": True, "port": 99999}))
         self.assertEqual(X.router_settings()["port"], 32123)
+
+
+class QuantFitPrefersLessRam(unittest.TestCase):
+    """A quant that needs RAM on one card and on two shows the two-card row (less in RAM), not "1 card+RAM"."""
+
+    def test_two_cards_plus_ram_beats_one_card_plus_ram(self):
+        sys.path.insert(0, str(ROOT))
+        from xpuway_tui import model as M
+        e = next(v for g in X.GROUPS for v in X.variants(g[0]) if v.get("arch") == "qwen")
+        host = {"cards": 2, "card_vram": 32 * GiB, "vram": 64 * GiB, "vram_use": 61 * GiB, "ram": 92 * GiB,
+                "ram_use": 84 * GiB}
+        ft = M.quant_fit(X, e, {"label": "Q3", "resident": int(56.5 * GiB), "download": 0}, host)
+        self.assertEqual(ft["gpus"], 2)
+        self.assertEqual(ft["short"], "2 cards+RAM")
+        small = M.quant_fit(X, e, {"label": "Q1", "resident": 35 * GiB, "download": 0}, host)
+        self.assertEqual((small["gpus"], small["short"]), (2, "2 cards"))
+
+    def test_gpu_first_on_any_host(self):
+        """Whatever the mix of cards and RAM: a quant that needs RAM on one card goes on all the cards when they hold
+        more of it, and one that fits one card's VRAM stays on one card."""
+        sys.path.insert(0, str(ROOT))
+        from xpuway_tui import model as M
+        e = next(v for g in X.GROUPS for v in X.variants(g[0]) if v.get("arch") == "qwen")
+        for n, card, ram in ((2, 16, 256), (2, 32, 32), (2, 32, 96), (4, 24, 64)):
+            host = {"cards": n, "card_vram": card * GiB, "vram": n * card * GiB,
+                    "vram_use": (n * card - 1.5 * n) * GiB, "ram": ram * GiB, "ram_use": (ram - 8) * GiB}
+            for res in (40, 56, 77):
+                ft = M.quant_fit(X, e, {"label": "q", "resident": res * GiB, "download": 0}, host)
+                if ft["short"].endswith("+RAM"):         # part in RAM: every card holds as much as it can first
+                    self.assertEqual(ft["gpus"], n, (n, card, ram, res, ft["short"]))
+                elif ft["sym"] != "no" and ft["gpus"] > 2:   # all in VRAM: one card fewer would not hold it so
+                    need = M.need_of(e, {"resident": res * GiB, "download": 0})
+                    h = X.split_host(host, ft["gpus"] - 1)
+                    c, q = X.recommend(need, h)
+                    self.assertGreater(X.fit(need, h, c, q)["tier"], 0, (n, card, ram, res, ft["short"]))
+
+
+C, D = "0000:0b:00.0", "0000:0f:00.0"
+
+
+class ManyCards(unittest.TestCase):
+    """Layouts and fit on a machine with four cards: a split or a copy per card over any of them."""
+    def setUp(self):
+        self.cards, self.layers = X._intel_cards, X.model_layers
+        X._intel_cards = lambda: [(A, "/sys/a"), (B, "/sys/b"), (C, "/sys/c"), (D, "/sys/d")]
+        X.model_layers = lambda cfg: 48
+
+    def tearDown(self):
+        X._intel_cards, X.model_layers = self.cards, self.layers
+
+    def test_split_points(self):
+        self.assertEqual(X.even_split(48, 3), [16, 32])
+        self.assertEqual(X.even_split(40, 2), [20])
+        self.assertEqual(X.split_list("16, 32"), [16, 32])
+        self.assertEqual(X.split_list(24), [24])
+        self.assertEqual(X.split_list("auto"), [])
+        self.assertTrue(X.split_error([16], 48, 3))          # three cards need two points
+        self.assertTrue(X.split_error([32, 16], 48, 3))      # they rise
+        self.assertTrue(X.split_error([16, 48], 48, 3))      # inside the model
+        self.assertEqual(X.split_error([16, 32], 48, 3), "")
+
+    def test_split_over_three_of_four(self):
+        cfg = X.layout_cfg(base_cfg(), "split", cards=[A, C, D])
+        self.assertEqual(X.arg_of(cfg, "--layer-split"), "16,32")
+        self.assertEqual(X.arg_of(cfg, "--split-device"), f"{C},{D}")
+        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0,2,3")
+        self.assertEqual(X.gpus_of(cfg), 3)
+        self.assertEqual(X.cards_of(cfg), [A, C, D])
+        lay = X.layout_of(cfg)
+        self.assertEqual((lay["layout"], lay["split_at"], lay["cards"]), ("split", "16,32", [A, C, D]))
+        self.assertTrue(X.arg_of(cfg, "--expert-profile-save").endswith("-split3.bin"))
+        given = X.layout_cfg(base_cfg(), "split", cards=["xpu1", "xpu3"], split_at=30)
+        self.assertEqual((X.arg_of(given, "--layer-split"), given["gpu_pci"]), ("30", B))
+        with self.assertRaises(ValueError):
+            X.layout_cfg(base_cfg(), "split", cards=[A, B, C], split_at=20)     # one point for three cards
+
+    def test_default_layout_takes_every_card(self):
+        cfg = X.layout_cfg(dict(base_cfg(), gpu_pci=C), "split")
+        self.assertEqual(X.cards_of(cfg), [A, B, C, D])
+        self.assertEqual(cfg["gpu_pci"], C)                  # its own card keeps the first share
+        self.assertEqual(X.arg_of(cfg, "--layer-split"), "12,24,36")
+
+    def test_replicas_on_some_cards(self):
+        cfg = X.layout_cfg(base_cfg(), "replicas", cards=[B, D])
+        self.assertEqual([r["gpus"] for r in cfg["replicas"]], [[B], [D]])
+        self.assertEqual(X.cards_of(cfg), [B, D])            # the others stay free for another model
+        three = X.layout_cfg(base_cfg(), "replicas", cards=[A, B, C])
+        self.assertEqual(len(three["replicas"]), 3)
+
+    def test_split_config_moves_to_other_cards(self):
+        two = X.layout_cfg(base_cfg(), "split", split_at=20, cards=[A, B])
+        three = X.split_cards_cfg(two, [A, B, C])
+        self.assertEqual(X.arg_of(three, "--layer-split"), "16,32")      # a new even share for three
+        self.assertEqual(X.arg_of(three, "--split-device"), f"{B},{C}")
+        same = X.split_cards_cfg(two, [C, D])
+        self.assertEqual((X.arg_of(same, "--layer-split"), same["gpu_pci"]), ("20", C))   # its own point kept
+
+    def test_pick_cards_free_first(self):
+        self.assertEqual(X.pick_cards(2, A, busy={B}), [A, C])
+        self.assertEqual(X.pick_cards(3, None, busy={A}), [B, C, D])
+        with self.assertRaises(ValueError):
+            X.pick_cards(5)
+
+    def test_host_for_some_cards(self):
+        host = {"cards": 4, "vram": 96 * GiB, "card_vram": 24 * GiB, "vram_use": 90 * GiB, "ram": 64 * GiB,
+                "ram_use": 56 * GiB}
+        two = X.host_for(host, 2)
+        self.assertEqual((two["cards"], two["vram"], two["vram_use"]), (2, 48 * GiB, 45 * GiB))
+        self.assertIs(X.host_for(host, 4), host)
+        self.assertTrue(X.split_host(host, 3)["split"])
+
+    def test_quant_fit_uses_only_the_cards_it_needs(self):
+        sys.path.insert(0, str(ROOT))
+        from xpuway_tui import model as M
+        e = next(v for g in X.GROUPS for v in X.variants(g[0]) if v.get("arch") == "qwen")
+        host = {"cards": 4, "card_vram": 24 * GiB, "vram": 96 * GiB, "vram_use": 90 * GiB, "ram": 64 * GiB,
+                "ram_use": 56 * GiB}
+        self.assertEqual(M.card_counts(X, e, 4), [1, 2, 3, 4])
+        small = M.quant_fit(X, e, {"label": "s", "resident": 30 * GiB, "download": 0}, host)
+        self.assertEqual((small["gpus"], small["short"]), (2, "2 cards"))     # all in VRAM on 2: 2 stay free
+        mid = M.quant_fit(X, e, {"label": "m", "resident": 50 * GiB, "download": 0}, host)
+        self.assertEqual((mid["gpus"], mid["short"]), (3, "3 cards"))
+        big = M.quant_fit(X, e, {"label": "b", "resident": 110 * GiB, "download": 0}, host)
+        self.assertEqual((big["gpus"], big["short"]), (4, "4 cards+RAM"))    # more than VRAM: every card, then RAM

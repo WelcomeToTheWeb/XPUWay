@@ -158,7 +158,9 @@ the model's id, one of its aliases, or the name the UI shows. `GET /v1/models` l
 page gets a model picker, and its Monitor lists every running model (state, speed, busy chats, cards) and names the model
 on each card. The server set to the router's port moves to a port of its own on this machine (1000 higher)
 at its next start; servers on other ports keep answering there too. The router holds no key: an API key goes to the
-model's server, which checks it as before. `xpuway router off` turns it off.
+model's server, which checks it as before. A name no running model answers to goes to the default model (the one
+picked in the chat page, else the oldest running), as a lone server would take it; the router's log says so.
+`xpuway router off` turns it off.
 
 ## Everyday commands
 
@@ -182,11 +184,20 @@ model's server, which checks it as before. `xpuway router off` turns it off.
 Change how a model runs with `xpuway set` (or **e** on a model in the UI, which reopens the setup on it). Restart the
 model for changes to apply.
 
+On a machine with more than two cards a model can use any number of them: the setup's Cards step offers each count
+(free cards first), and the Models list shows the fewest cards that hold a quant all in VRAM, or, when it needs RAM
+anyway, the count that leaves the least of it in RAM. A split over N cards takes N-1 split points, the first layer of
+each later card (`split:16,32` for three cards; none shares the layers evenly).
+
+A model starts from the newest release whose engine is the same as its own, byte for byte (only the server and the web
+page are newer); `"release_pin": true` in a config's `xpuway` section keeps it on its own release.
+
 ```bash
 xpuway set ID context 128k          # tokens of context per chat
 xpuway set ID concurrency 4         # chats served at the same time
-xpuway set ID gpus 2                # run on one card or split across two
-xpuway set ID layout split:20       # one | replicas | split[:LAYER] | helper[:MiB] (two cards)
+xpuway set ID gpus 2                # run on one card or split across 2 (or more) cards
+xpuway set ID layout split:20       # one | replicas | split[:LAYER[,LAYER..]] | helper[:MiB]
+xpuway set ID cards xpu0,xpu2       # which cards a split or a copy per card uses (the first holds the first layers)
 xpuway set ID card xpu1             # which card a one-card model uses
 xpuway set ID port 32125            # each running server needs its own port
 xpuway set ID access network        # listen on every interface (default: local)

@@ -373,6 +373,14 @@ def server_ram(sv: dict) -> int:
     return total
 
 
+def busy_cards(but: str | None = None) -> set:
+    """The cards the running servers use (but model `but`'s own)."""
+    try:
+        return {c for sv in servers() if sv["id"] != but for c in (sv.get("cards") or [])}
+    except Exception:   # noqa: BLE001 - no process table: nothing counts as busy
+        return set()
+
+
 def running(id_: str | None = None) -> dict | None:
     """The server that runs model `id_`; with no id the oldest server."""
     return next((x for x in servers() if id_ is None or x["id"] == id_), None)
@@ -386,6 +394,11 @@ def cards_of(cfg: dict) -> list[str]:
     have = [p for p, _ in _intel_cards()]
     env = cfg.get("env") or {}
     sel = env.get("ONEAPI_DEVICE_SELECTOR")
+    reps = cfg.get("replicas")
+    if isinstance(reps, list) and reps and not cfg.get("images"):    # a copy per card: those cards, when all are known
+        got = [str(g).lower() for r in reps for g in ((r or {}).get("gpus") or [])]
+        if got and all(g in have for g in got):
+            return sorted(set(got), key=have.index)
     if any(cfg.get(k) for k in ("split_pci", "gpu", "replicas", "split_serve")) or \
             arg_of(cfg, "--expert-cache-device1"):   # the helper layout's second card is "device 1": every card
         return have
@@ -412,7 +425,7 @@ def cards_of(cfg: dict) -> list[str]:
     later = [d.strip().lower() for d in (arg_of(cfg, "--split-device") or "").split(",") if d.strip()]
     if not later or any(not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", d) for d in later):
         return have
-    return sorted({first, *later})
+    return sorted({first, *later}, key=lambda c: have.index(c) if c in have else len(have))
 
 
 def card_name(pci: str) -> str:
@@ -716,6 +729,74 @@ def launch(m: dict) -> subprocess.Popen:
                             stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+_SHA: dict = {}
+
+
+def _sha(p: Path) -> str | None:
+    """A file's sha256, kept per (path, size, mtime): a start hashes each engine file once."""
+    import hashlib
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    k = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    if k not in _SHA:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        _SHA[k] = h.hexdigest()
+    return _SHA[k]
+
+
+def newer_release(cfg: dict) -> Path | None:
+    """The newest release a config can move to without changing its engine: same shape (release_geometry), a server
+    of its own, and every file of the config's release engine/ (binaries, lib/) byte for byte the same there; such a
+    move changes only the server and the web page.  None: none newer, or the config says "release_pin": true
+    (in its "xpuway" section) to keep its own."""
+    if (cfg.get("xpuway") or {}).get("release_pin"):
+        return None
+    rel = release_of(cfg)
+    if not (rel / "engine").is_dir():
+        return None
+    def made(r: Path) -> float:
+        return (r / "BUILDINFO").stat().st_mtime if (r / "BUILDINFO").is_file() else 0.0
+    mine = [p for p in (rel / "engine").rglob("*") if p.is_file() and not p.is_symlink()]
+    links = {p.relative_to(rel): os.readlink(p) for p in (rel / "engine").rglob("*") if p.is_symlink()}
+    g = release_geometry(rel)
+    cands = sorted((r for r in (HERE / "release").iterdir() if r.is_dir() and r.resolve() != rel
+                    and made(r) > made(rel) and release_geometry(r) == g
+                    and (r / "serve/server.py").is_file() and (r / ".venv/bin/python").exists()),
+                   key=lambda r: (made(r), str(r)), reverse=True)
+    for r in cands:
+        if all((r / k).is_symlink() and os.readlink(r / k) == v for k, v in links.items()) and \
+                all(_sha(r / p.relative_to(rel)) == _sha(p) for p in mine):
+            return r
+    return None
+
+
+def follow_release(m: dict, say=print) -> dict:
+    """Move config `m` to newer_release() before it starts (its file rewritten, the old one kept once as
+    <config>.bak-<old release>), so an update's server and web page are the ones that run.  Returns `m`, reread."""
+    new = newer_release(m["cfg"])
+    if new is None:
+        return m
+    old = release_of(m["cfg"])
+    prefix = str(Path(m["cfg"]["exe"]).parent.parent)       # as the config spells it
+    path = Path(m["path"])
+    text = path.read_text()
+    bak = path.with_name(f"{path.name}.bak-{old.name}")
+    if not bak.exists():
+        bak.write_text(text)
+    text = text.replace(prefix + "/", str(new) + "/").replace(str(old) + "/", str(new) + "/")
+    json.loads(text)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+    say(f"{m['id']}: moved from release {old.name} to {new.name} (the same engine; a newer server and web page)")
+    return {**m, "cfg": json.loads(text)}
+
+
 def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
     """Start model `m`.  It replaces the servers that use its cards (or run the same model); the others keep running.
     Everything is checked before anything stops.  `allow`: the pids the user agreed to stop (None: any it must)."""
@@ -744,6 +825,10 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
             return False
         say(f"starting {m['id']} on {cards_words(plan['cards'])}, {serve_host(m['cfg'])}:{port}" +
             (f" (behind the router on {port_of(m['cfg'])})" if behind_router(m["cfg"]) else "") + " ...")
+        try:
+            m = follow_release(m, say)
+        except (OSError, ValueError) as e:
+            say(f"{m['id']}: could not move it to the newest release ({e}); it starts on its own")
         try:
             proc = launch(m)
         except (OSError, KeyError) as e:
@@ -1549,11 +1634,103 @@ def one_card_cfg(cfg: dict, need: dict, host: dict) -> dict:
 
 
 def host_for(host: dict, gpus: int) -> dict:
-    """The host's memory as a model on `gpus` cards sees it."""
-    if gpus != 1:
+    """The host's memory as a model on `gpus` of its cards sees it (all of them: the host as it is)."""
+    if gpus >= host.get("cards", gpus) and gpus != 1:
         return host
     v = host["card_vram"]
-    return {**host, "cards": 1, "vram": v, "vram_use": max(0, v - 1.5 * GiB), "one_card": True}
+    if gpus == 1:
+        return {**host, "cards": 1, "vram": v, "vram_use": max(0, v - 1.5 * GiB), "one_card": True}
+    return {**host, "cards": gpus, "vram": v * gpus, "vram_use": max(0, gpus * (v - 1.5 * GiB))}
+
+
+def split_host(host: dict, gpus: int) -> dict:
+    """The host as one engine whose layers split over `gpus` cards sees it (one card: that card alone)."""
+    return host_for(host, 1) if gpus == 1 else {**host_for(host, gpus), "split": True}
+
+
+# ---- which cards, and where the layers split between them (any number of cards)
+def split_list(v) -> list[int]:
+    """Split points as given: 24, "24", "16,32", [16, 32]; [] for none or "auto".  ValueError for anything else."""
+    if v is None or v == "" or (isinstance(v, str) and v.strip().lower() == "auto"):
+        return []
+    items = v if isinstance(v, (list, tuple)) else str(v).split(",")
+    try:
+        return [int(str(x).strip()) for x in items]
+    except ValueError:
+        raise ValueError(f"split points are layer numbers such as 24 or 16,32: not {v!r}") from None
+
+
+def even_split(layers: int, gpus: int) -> list[int]:
+    """The first layer of each later card's share, the layers shared evenly: 48 layers on 3 cards -> [16, 32]."""
+    return [round(layers * i / gpus) for i in range(1, gpus)]
+
+
+def split_error(points: list[int], layers: int | None, gpus: int) -> str:
+    """Why these split points do not fit `gpus` cards and a model of `layers` layers ("" when they do)."""
+    if len(points) != gpus - 1:
+        return (f"{gpus} cards need {gpus - 1} split point{'s' if gpus != 2 else ''} (the first layer of each later "
+                f"card), not {len(points)}")
+    if any(b <= a for a, b in zip(points, points[1:])) or (points and points[0] < 1):
+        return "the split points rise, each a layer from 1"
+    if layers and points and points[-1] >= layers:
+        return f"the split points are layers from 1 to {layers - 1} (the model has {layers})"
+    return ""
+
+
+def split_words(points) -> str:
+    return ",".join(str(x) for x in split_list(points))
+
+
+def pick_cards(gpus: int, first: str | None = None, busy=()) -> list[str]:
+    """`gpus` of this machine's cards: `first` (if given) first, then the cards no other server uses, then the others,
+    each group in xpu order."""
+    have = [p for p, _ in _intel_cards()]
+    if gpus > len(have):
+        raise ValueError(f"this machine has {len(have)} card{'s' if len(have) != 1 else ''}, not {gpus}")
+    rest = [c for c in have if c != first]
+    order = ([first] if first in have else []) + [c for c in rest if c not in busy] + [c for c in rest if c in busy]
+    return order[:gpus]
+
+
+def card_list(v) -> list[str]:
+    """Cards as given: PCI addresses or xpuN names, a list or comma-separated; ValueError for one not in this machine."""
+    have = [p for p, _ in _intel_cards()]
+    out = []
+    for x in (v if isinstance(v, (list, tuple)) else str(v).split(",")):
+        x = str(x).strip().lower()
+        if x.startswith("xpu") and x[3:].isdigit() and int(x[3:]) < len(have):
+            x = have[int(x[3:])]
+        if x not in have:
+            raise ValueError(f"no card {x!r} in this machine ({', '.join(card_name(c) for c in have)})")
+        if x in out:
+            raise ValueError(f"card {card_name(x)} is named twice")
+        out.append(x)
+    return out
+
+
+def split_cards_cfg(cfg: dict, cards: list[str], points=None) -> dict:
+    """A copy of layer-split config `cfg` on `cards` (the first holds the first share): --split-device, the split
+    points (given, its own when the count still matches, else an even share), the selector and its first card."""
+    cfg = json.loads(json.dumps(cfg))
+    have = [p for p, _ in _intel_cards()]
+    if len(cards) < 2:
+        raise ValueError("a layer split needs two cards or more")
+    n = model_layers(cfg)
+    pts = split_list(points) if points not in (None, "") else split_list(arg_of(cfg, "--layer-split"))
+    if len(pts) != len(cards) - 1:
+        if not n:
+            raise ValueError("the model's layer count cannot be read, so no split points can be made")
+        pts = even_split(n, len(cards))
+    err = split_error(pts, n, len(cards))
+    if err:
+        raise ValueError(err)
+    set_arg(cfg, "--layer-split", split_words(pts))
+    set_arg(cfg, "--split-device", ",".join(cards[1:]))
+    cfg["layer_split"] = split_words(pts)
+    cfg["gpu_pci"] = cards[0]
+    cfg.setdefault("env", {})["ONEAPI_DEVICE_SELECTOR"] = \
+        "level_zero:" + ",".join(str(i) for i in sorted(have.index(c) for c in cards))
+    return cfg
 
 
 def gpu_choices(cfg: dict, need: dict | None, host: dict) -> tuple[list[int], str]:
@@ -1562,21 +1739,24 @@ def gpu_choices(cfg: dict, need: dict | None, host: dict) -> tuple[list[int], st
     full = gpus_of(all_cards_cfg(cfg))
     if full == 1:
         return [1], "its config has no layer split, so it always runs on one card"
+    multi = list(range(2, max(full, host.get("cards", full)) + 1))      # a split over any two or more of its cards
     if need is None:
-        return [full], "one card is not offered: XPUWay has no memory figures for this model"
+        return multi, "one card is not offered: XPUWay has no memory figures for this model"
     if need["family"]["arch"] != "qwen":
-        return [full], "one card is only offered for Qwen3.8-Flash-Next: this family's settings are made for the split"
+        return multi, "one card is only offered for Qwen3.8-Flash-Next: this family's settings are made for the split"
     ft = fit(need, host_for(host, 1), CONTEXTS[0], 1)
     if not ft["fits"]:
-        return [full], f"one card is not offered: {ft['words']}, even at {fmt_ctx(CONTEXTS[0])} x 1"
-    return [1, full], ""
+        return multi, f"one card is not offered: {ft['words']}, even at {fmt_ctx(CONTEXTS[0])} x 1"
+    return [1] + multi, ""
 
 
 def gpus_error(cfg: dict, need: dict | None, host: dict, gpus: int, ctx: int, par: int) -> str:
     """Why this model cannot be set to `gpus` cards with this context and concurrency, or ""."""
     choices, why = gpu_choices(cfg, need, host)
     if gpus not in choices:
-        return why if len(choices) == 1 else f"the cards must be {' or '.join(map(str, choices))}"
+        return why if len(choices) == 1 else f"the cards must be {', '.join(map(str, choices))}"
+    if gpus > host.get("cards", gpus):
+        return f"this machine has {host.get('cards')} cards"
     if gpus == 1 and len(choices) > 1:
         ft = fit(need, host_for(host, 1), ctx, par)
         if not ft["fits"]:
@@ -2250,7 +2430,8 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
 
 
 def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, gpus: int | None = None,
-                      host: dict | None = None, card: str | None = None) -> None:
+                      host: dict | None = None, card: str | None = None, cards: list[str] | None = None,
+                      split_at=None) -> None:
     """A model's context (--max-context), concurrency ("parallel"; 1 = one request at a time) and cards into its
     config.  `card`: the PCI address of a one-card model's card (None: the one it has, else its first).  On one card the fit is checked again and the RAM budget follows the context and concurrency."""
     import shutil
@@ -2277,8 +2458,25 @@ def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, g
             cfg.pop("parallel", None)
         else:
             cfg["parallel"] = par
+    if cards:
+        cards = card_list(cards)
+        gpus = len(cards)
     on_one = bool((cfg.get("xpuway") or {}).get("all_cards"))
-    if (gpus is not None and gpus != gpus_of(cfg)) or (on_one and gpus != gpus_of(all_cards_cfg(cfg))):
+    if gpus is not None and gpus > 1 and gpus_of(all_cards_cfg(cfg)) > 1 and (
+            cards or split_at or gpus != gpus_of(cfg)):
+        need, host = model_need({**m, "cfg": cfg}), host or host_memory()
+        err = gpus_error(cfg, need, host, gpus, ctx_of(cfg), par_of(cfg))
+        if err:
+            raise ValueError(err)
+        full = all_cards_cfg(cfg)
+        if not cards:                          # its own cards while they are enough, then the free ones
+            own = cards_of(full)
+            cards = own[:gpus] if len(own) >= gpus else pick_cards(gpus, own[0] if own else None,
+                                                                   busy_cards(m["id"]))
+        same = cards == cards_of(full) and (split_at in (None, "") or split_list(split_at) ==
+                                            split_list(arg_of(full, "--layer-split")))
+        cfg = full if same else split_cards_cfg(full, cards, split_at)
+    elif (gpus is not None and gpus != gpus_of(cfg)) or (on_one and gpus != gpus_of(all_cards_cfg(cfg))):
         gpus = gpus or 1
         need, host = model_need({**m, "cfg": cfg}), host or host_memory()
         err = gpus_error(cfg, need, host, gpus, ctx_of(cfg), par_of(cfg))
@@ -2484,7 +2682,7 @@ def vision_words(mode: str, video: dict | None = None) -> str:
 # ---- presets: a model and how it runs, under a name (presets/NAME.json)
 PRESETS = HERE / "presets"
 PRESET_KEYS = ("model", "context", "concurrency", "gpus", "card", "vision", "video", "port", "network", "aliases",
-               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "note")
+               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "cards", "note")
 
 
 def preset_name_ok(name: str) -> bool:
@@ -2515,6 +2713,7 @@ def preset_of(m: dict) -> dict:
     return {"model": m["id"], "context": ctx_of(cfg), "concurrency": par_of(cfg), "gpus": gpus_of(cfg),
             "layout": lay["layout"], **({"split_at": lay["split_at"]} if lay["split_at"] else {}),
             **({"helper_mib": lay["helper_mib"]} if lay["helper_mib"] else {}),
+            **({"cards": lay["cards"]} if lay["layout"] != "one" and lay.get("cards") else {}),
             **({"card": one_card_of(cfg)} if one_card_of(cfg) else {}), "vision": vision_mode(cfg), "video": video_opts(cfg), "port": (cfg.get("xpuway") or {}).get("port", DEFAULT_PORT),
             "network": network_of(cfg), "aliases": list(cfg.get("aliases") or [])}
 
@@ -2702,13 +2901,16 @@ def apply_settings(m: dict, p: dict) -> None:
     """Write a preset's (or the setup's) settings into model `m`'s config: port, access, aliases, context,
     concurrency, cards, layout, pictures and video.  A preset from before the cards setting means the config's full
     layout.  The cards are checked first, so a refusal leaves the config as it was."""
+    cards = card_list(p["cards"]) if p.get("cards") else None
     if p.get("layout"):
-        if layout_style(m["cfg"]) == "split":          # Flash-Next's own split: the cards setting, then the point
-            p = {**p, "gpus": 1 if p["layout"] == "one" else gpus_of(all_cards_cfg(m["cfg"]))}
+        if layout_style(m["cfg"]) == "split":          # Flash-Next's own split: the cards setting, then the points
+            p = {**p, "gpus": 1 if p["layout"] == "one" else
+                 (len(cards) if cards else p.get("gpus") if (p.get("gpus") or 0) > 1 else gpus_of(all_cards_cfg(m["cfg"])))}
         else:
-            set_layout(m, p["layout"], split_at=p.get("split_at"), helper_mib=p.get("helper_mib"))
+            set_layout(m, p["layout"], split_at=p.get("split_at"), helper_mib=p.get("helper_mib"), cards=cards)
             m["cfg"] = json.loads(Path(m["path"]).read_text())      # in place: previewed() reads it back
-            p = {k: v for k, v in p.items() if k not in ("gpus", "card")}
+            p = {k: v for k, v in p.items() if k not in ("gpus", "card", "cards", "split_at")}
+            cards = None
     gpus = p.get("gpus") or gpus_of(all_cards_cfg(m["cfg"]))
     host = None
     if gpus == 1 or gpus != gpus_of(m["cfg"]):
@@ -2724,13 +2926,14 @@ def apply_settings(m: dict, p: dict) -> None:
         port = p.get("port")
         save_settings(m, port=int(port) if port is not None else None, network=p.get("network"),
                       aliases=list(p["aliases"]) if "aliases" in p else None)
-    save_run_settings(m, ctx=p.get("context"), par=p.get("concurrency"), gpus=gpus, host=host, card=card)
+    save_run_settings(m, ctx=p.get("context"), par=p.get("concurrency"), gpus=gpus, host=host, card=card,
+                      cards=cards if gpus > 1 else None, split_at=p.get("split_at") if gpus > 1 else None)
     if p.get("vision") and (p["vision"] != vision_mode(m["cfg"]) or p["vision"] == "video"):
         save_vision(m, p["vision"], p.get("video"))
     if any(k in p for k in ("api_key", "kv", "extra_args")):
         save_extras(m, api_key=p.get("api_key"), kv=p.get("kv"), extra=p.get("extra_args"))
-    if p.get("layout") == "split" and p.get("split_at") and layout_style(m["cfg"]) == "split":
-        set_split_point(m, int(p["split_at"]))
+    if p.get("layout") == "split" and p.get("split_at") and layout_style(m["cfg"]) == "split" and gpus > 1:
+        set_split_point(m, p["split_at"])
 
 
 # ---- layouts: how a model uses more than one card, as a setting (never a hand-made config of its own)
@@ -2779,17 +2982,27 @@ def layout_style(cfg: dict) -> str:
 
 
 def layout_of(cfg: dict) -> dict:
-    """The layout a config runs in: {"layout", "split_at", "helper_mib"}."""
+    """The layout a config runs in: {"layout", "split_at", "helper_mib", "cards"}.  split_at: a number for two cards,
+    "16,32" for more (the first layer of each later card); cards: the PCI addresses, the first card first."""
     split = arg_of(all_cards_cfg(cfg), "--layer-split")
-    at = int(split) if split and split.isdigit() else None
+    try:
+        pts = split_list(split)
+    except ValueError:
+        pts = []
+    at = pts[0] if len(pts) == 1 else (split_words(pts) if pts else None)
+    cards = cards_of(cfg)
     if isinstance(cfg.get("replicas"), list) and len(cfg["replicas"]) > 1:
-        return {"layout": "replicas", "split_at": None, "helper_mib": None}
+        return {"layout": "replicas", "split_at": None, "helper_mib": None, "cards": cards}
     hm = arg_of(cfg, "--expert-cache-device1")
     if hm:
-        return {"layout": "helper", "split_at": None, "helper_mib": int(hm) if hm.isdigit() else None}
+        return {"layout": "helper", "split_at": None, "helper_mib": int(hm) if hm.isdigit() else None, "cards": cards}
     if gpus_of(cfg) > 1:
-        return {"layout": "split", "split_at": at, "helper_mib": None}
-    return {"layout": "one", "split_at": at, "helper_mib": None}
+        first = str(cfg.get("gpu_pci") or "").lower()
+        later = [d.strip().lower() for d in (arg_of(cfg, "--split-device") or "").split(",") if d.strip()]
+        if first and later:
+            cards = [first] + later
+        return {"layout": "split", "split_at": at, "helper_mib": None, "cards": cards}
+    return {"layout": "one", "split_at": at, "helper_mib": None, "cards": cards}
 
 
 def layout_choices(m: dict) -> tuple[list[str], str]:
@@ -2808,13 +3021,19 @@ def layout_choices(m: dict) -> tuple[list[str], str]:
     return list(LAYOUTS), ""
 
 
-def _two_cards(cfg: dict) -> tuple[str, str, list[str]]:
+def _layout_cards(cfg: dict, cards: list[str] | None) -> tuple[list[str], list[str]]:
+    """The cards a layout runs on (given, else every card, the config's own card first) and the machine's cards."""
     have = [p for p, _ in _intel_cards()]
-    first = (cfg.get("gpu_pci") or one_card_of(cfg) or have[0]).lower()
-    if first not in have:
-        raise ValueError(f"its card {first} is not in this machine")
-    second = next(p for p in have if p != first)
-    return first, second, have
+    if cards:
+        cards = card_list(cards)
+    else:
+        first = (cfg.get("gpu_pci") or one_card_of(cfg) or have[0]).lower()
+        if first not in have:
+            raise ValueError(f"its card {first} is not in this machine")
+        cards = [first] + [p for p in have if p != first]
+    if len(cards) < 2:
+        raise ValueError("a layout on more than one card needs two cards or more")
+    return cards, have
 
 
 def undo_layout(cfg: dict) -> dict:
@@ -2839,12 +3058,15 @@ def undo_layout(cfg: dict) -> dict:
     return cfg
 
 
-def layout_cfg(cfg: dict, layout: str, split_at: int | None = None, helper_mib: int | None = None) -> dict:
-    """A copy of one-card config `cfg` in `layout` (layout_style "any")."""
+def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = None,
+               cards: list[str] | None = None) -> dict:
+    """A copy of one-card config `cfg` in `layout` (layout_style "any") on `cards` (None: every card, its own first):
+    a copy on each, a layer split over all of them, or the helper layout (two cards)."""
     cfg = undo_layout(cfg)
     if layout == "one":
         return cfg
-    first, second, have = _two_cards(cfg)
+    cards, have = _layout_cards(cfg, cards)
+    first, second = cards[0], cards[1]
     rs: dict = {"args": {}, "keys": {}, "env": {}}
 
     def arg(flag, val):
@@ -2876,7 +3098,7 @@ def layout_cfg(cfg: dict, layout: str, split_at: int | None = None, helper_mib: 
         conv = arg_of(cfg, "--conversation-save")
         res = arg_of(cfg, "--vram-reserve-mib") or "512"
         reps = []
-        for i, pci in enumerate((first, second)):
+        for i, pci in enumerate(cards):
             r = str(IMAGE_RESERVE_MIB) if cfg.get("images") and i == 0 else ("512" if cfg.get("images") else res)
             a = ["--batch", str(par), "--vram-reserve-mib", r]
             if prof:
@@ -2891,20 +3113,20 @@ def layout_cfg(cfg: dict, layout: str, split_at: int | None = None, helper_mib: 
         key("gpu_pci", first)
     elif layout == "split":
         n = model_layers(cfg)
-        at = int(split_at or (n // 2 if n else 0))
         if not n:
             raise ValueError("the model's layer count cannot be read, so no split point can be checked")
-        if not 1 <= at < n:
-            raise ValueError(f"the split point is a layer from 1 to {n - 1} (the model has {n})")
-        arg("--layer-split", str(at))
-        arg("--split-device", second)
-        key("layer_split", str(at))
+        pts = split_list(split_at) or even_split(n, len(cards))
+        err = split_error(pts, n, len(cards))
+        if err:
+            raise ValueError(err)
+        arg("--layer-split", split_words(pts))
+        arg("--split-device", ",".join(cards[1:]))
+        key("layer_split", split_words(pts))
         key("gpu_pci", first)
-        both = sorted((have.index(first), have.index(second)))
-        env("ONEAPI_DEVICE_SELECTOR", f"level_zero:{both[0]},{both[1]}")
-        own_state("split")
-    elif layout == "helper":                 # the model on the engine's first device (xpu0), the helper the next
-        first, second = have[0], have[1]
+        env("ONEAPI_DEVICE_SELECTOR", "level_zero:" + ",".join(str(i) for i in sorted(have.index(c) for c in cards)))
+        own_state("split" if len(cards) == 2 else f"split{len(cards)}")
+    elif layout == "helper":                 # the model on the engine's first device, the helper the next (two cards)
+        first, second = sorted(cards[:2], key=have.index)
         mib = int(helper_mib or HELPER_MIB)
         if not 512 <= mib <= 30000:
             raise ValueError("the helper card's cache is 512 to 30000 MiB")
@@ -2918,24 +3140,30 @@ def layout_cfg(cfg: dict, layout: str, split_at: int | None = None, helper_mib: 
     return cfg
 
 
-def set_split_point(m: dict, at: int) -> None:
-    """A Flash-Next split config's split point (its full layout's, kept while it runs on one card)."""
+def set_split_point(m: dict, at) -> None:
+    """A Flash-Next split config's split points (its full layout's, kept while it runs on one card): one layer for two
+    cards, "16,32" for three, one rising number per card after the first."""
     path = Path(m["path"])
     cfg = json.loads(path.read_text())
     n = model_layers(cfg)
-    if not n or not 1 <= at < n:
-        raise ValueError(f"the split point is a layer from 1 to {(n or 2) - 1}")
+    if not n:
+        raise ValueError("the model's layer count cannot be read, so no split point can be checked")
+    pts = split_list(at)
+    err = split_error(pts, n, gpus_of(all_cards_cfg(cfg)))
+    if err:
+        raise ValueError(err)
     kept = (cfg.get("xpuway") or {}).get("all_cards")
     if kept:                                # on one card now: the split it goes back to
-        kept["args"]["--layer-split"] = str(at)
-        kept["layer_split"] = str(at)
+        kept["args"]["--layer-split"] = split_words(pts)
+        kept["layer_split"] = split_words(pts)
     else:
-        set_arg(cfg, "--layer-split", str(at))
-        cfg["layer_split"] = str(at)
+        set_arg(cfg, "--layer-split", split_words(pts))
+        cfg["layer_split"] = split_words(pts)
     path.write_text(json.dumps(cfg, indent=2))
 
 
-def set_layout(m: dict, layout: str, split_at: int | None = None, helper_mib: int | None = None) -> None:
+def set_layout(m: dict, layout: str, split_at=None, helper_mib: int | None = None,
+               cards: list[str] | None = None) -> None:
     """Model `m`'s layout into its config (see LAYOUTS); a running server keeps its own until it is started again.  A
     refusal leaves the config as it was."""
     choices, why = layout_choices(m)
@@ -2947,11 +3175,13 @@ def set_layout(m: dict, layout: str, split_at: int | None = None, helper_mib: in
     if not bak.exists():
         bak.write_text(path.read_text())
     if layout_style(cfg) == "split":
-        save_run_settings(m, gpus=1 if layout == "one" else gpus_of(all_cards_cfg(cfg)))
-        if split_at:
-            set_split_point(m, int(split_at))
+        if layout == "one":
+            save_run_settings(m, gpus=1)
+        else:
+            save_run_settings(m, gpus=len(cards) if cards else gpus_of(all_cards_cfg(cfg)), cards=cards,
+                              split_at=split_at)
         return
-    new = plain_ram_cfg({**m, "cfg": layout_cfg(cfg, layout, split_at, helper_mib)})
+    new = plain_ram_cfg({**m, "cfg": layout_cfg(cfg, layout, split_at, helper_mib, cards)})
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(new, indent=2))
     tmp.replace(path)
@@ -3594,11 +3824,11 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "set":
         if len(argv) < 5 or argv[3] not in ("port", "alias", "access", "context", "concurrency", "gpus", "card",
-                                            "vision", "apikey", "images", "kv", "flags", "layout"):
+                                            "cards", "vision", "apikey", "images", "kv", "flags", "layout"):
             print("usage: xpuway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
-                  "concurrency N | gpus N | card xpuN | vision off|images|video | apikey on|off | "
-                  "images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | flags \"--flag value ...\"|- | "
-                  "layout one|replicas|split[:LAYER]|helper[:MiB]")
+                  "concurrency N | gpus N | card xpuN | cards xpu0,xpu2[,..] | vision off|images|video | "
+                  "apikey on|off | images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | "
+                  "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]]|helper[:MiB]")
             return 2
         m = next((m for m in models() if m["id"] == argv[2]), None)
         if m is None:
@@ -3612,6 +3842,15 @@ def main(argv: list[str]) -> int:
                 save_run_settings(m, par=int(val))
             elif what == "gpus":
                 save_run_settings(m, gpus=int(val))
+            elif what == "cards":            # the cards of its multi-card layout, the first card first
+                cl = card_list(val)
+                lay = layout_of(m["cfg"])
+                if len(cl) == 1:
+                    save_run_settings(m, gpus=1, card=cl[0]) if layout_style(m["cfg"]) == "split" else \
+                        set_layout(m, "one")
+                else:
+                    set_layout(m, lay["layout"] if lay["layout"] != "one" else "split", cards=cl,
+                               split_at=None, helper_mib=lay["helper_mib"])
             elif what == "card":
                 have = [p for p, _ in _intel_cards()]
                 save_run_settings(m, card=have[int(val[3:])] if val[:3] == "xpu" and val[3:].isdigit() and
@@ -3642,10 +3881,13 @@ def main(argv: list[str]) -> int:
                 save_extras(m, extra="" if val == "-" else " ".join(argv[4:]))
             elif what == "layout":
                 kind, _, num = val.partition(":")
-                if num and not num.isdigit():
-                    raise ValueError("the number after the colon is a layer (split) or MiB (helper)")
-                set_layout(m, kind, split_at=int(num) if kind == "split" and num else None,
-                           helper_mib=int(num) if kind == "helper" and num else None)
+                if num and not num.replace(",", "").isdigit():
+                    raise ValueError("after the colon: split points (24, or 16,32 for three cards) or MiB (helper)")
+                lay = layout_of(m["cfg"])
+                keep = lay["cards"] if lay["layout"] != "one" and len(lay.get("cards") or []) > 1 else None
+                set_layout(m, kind, split_at=num if kind == "split" and num else None,
+                           helper_mib=int(num) if kind == "helper" and num else None,
+                           cards=keep if kind in ("split", "replicas") else None)
             elif what == "port":
                 save_settings(m, port=int(val))
             elif what == "alias":

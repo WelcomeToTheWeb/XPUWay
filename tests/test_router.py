@@ -130,12 +130,14 @@ class RouterTest(unittest.TestCase):
         code, _ = self.req("POST", "/v1/chat/completions", {"model": "xpuway-atomic", "messages": []})
         self.assertEqual(code, 401)          # the router lends no key: the server's own check answers
 
-    def test_unknown_model(self):
+    def test_unknown_model_goes_to_the_default(self):
+        # a server on its own takes any model name; behind the router a client's old id must keep working
         code, body = self.req("POST", "/v1/chat/completions", {"model": "nope", "messages": []})
-        self.assertEqual(code, 404)
-        msg = json.loads(body)["error"]["message"]
-        self.assertIn("nope", msg)
-        self.assertIn("xpuway-unsloth", msg)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["server"], "xpuway-unsloth")          # the oldest
+        code, body = self.req("POST", "/v1/chat/completions", {"model": "nope", "messages": []},
+                              {"Cookie": "xpuway_model=xpuway-atomic", "Authorization": "Bearer k1"})
+        self.assertEqual(json.loads(body)["server"], "xpuway-atomic")           # or the page's choice
 
     def test_page_follows_the_cookie(self):
         _, body = self.req("GET", "/health")

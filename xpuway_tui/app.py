@@ -476,7 +476,7 @@ class App:
                 self.wiz_change(wz, r, 1)
             elif r["kind"] == "text":
                 cur = {"extra": wz.f["extra"], "port": wz.f["port"], "aliases": wz.f["aliases"],
-                       "name": wz.f["name"]}[r["key"]]
+                       "name": wz.f["name"], "split_at": str(wz.f["split_at"] or "")}[r["key"]]
                 wz.edit = (r["key"], cur)
             elif r["kind"] == "action":
                 self.wiz_action(wz, r)
@@ -489,6 +489,14 @@ class App:
             if key == "port" and buf and not buf.isdigit():
                 wz.err = "the port is a number"
                 return
+            if key == "split_at":
+                pts = [x.strip() for x in buf.replace(" ", ",").split(",") if x.strip()]
+                if not all(x.isdigit() for x in pts):
+                    wz.err = "split points are layer numbers such as 16,32"
+                    return
+                wz.f["split_at"] = ",".join(pts) or None
+                wz.edit, wz.err = None, ""
+                return
             wz.f[key] = buf.strip() if key != "extra" else buf
             wz.edit, wz.err = None, ""
         elif k in (263, 127, 8):
@@ -497,7 +505,8 @@ class App:
             wz.edit = (key, "")
         elif k == 23:                                     # Ctrl-W
             wz.edit = (key, buf.rstrip().rsplit(" ", 1)[0] if " " in buf.rstrip() else "")
-        elif 32 <= k < 127 and len(buf) < 200 and (key != "port" or chr(k).isdigit()):
+        elif 32 <= k < 127 and len(buf) < 200 and (key != "port" or chr(k).isdigit()) and \
+                (key != "split_at" or chr(k) in "0123456789, "):
             wz.edit = (key, buf + chr(k))
 
     def wiz_choose(self, wz, r) -> None:
@@ -513,7 +522,10 @@ class App:
             if not opt["gpus"]:
                 wz.err = opt["note"] or "no card can run it"
                 return
+            if opt.get("cards") != wz.f.get("cards"):
+                wz.f["split_at"] = None              # other cards: the layers shared evenly again until set
             wz.f["gpus"], wz.f["card"] = opt["gpus"], opt["card"] or wz.f["card"]
+            wz.f["cards"] = opt.get("cards") if opt["gpus"] > 1 else None
             wz.f["layout"] = opt.get("layout") or ("split" if opt["gpus"] > 1 else "one")
             rc, rp = wz.recommend_now()
             ft = wz.fit_now()
@@ -531,7 +543,7 @@ class App:
             wz.cycle("kv", wz.kv_choices(), d)
         elif key == "split_at":
             n = wz.layers() or 64
-            cur = f["split_at"] or n // 2
+            cur = int(f["split_at"]) if str(f["split_at"] or "").isdigit() else n // 2
             f["split_at"] = min(n - 1, max(1, cur + d))
         elif key == "helper_mib":
             wz.cycle("helper_mib", list(range(2000, 16001, 2000)) + [4000] if f["helper_mib"] not in
