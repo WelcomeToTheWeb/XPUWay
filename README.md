@@ -246,7 +246,7 @@ XPUWay/
 ├── xpuway_tui/       the terminal UI (stdlib curses: theme, canvas, state, views, app)
 ├── tests/            the UI's headless tests (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xpuway
-├── VERSION           1.0
+├── VERSION           1.0.1
 ├── LICENSE           MIT (XPUWay's own files)
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XPUWay changes; LGPL-3.0-or-later)
