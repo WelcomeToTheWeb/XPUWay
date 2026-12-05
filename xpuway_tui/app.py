@@ -1,0 +1,923 @@
+"""The XPUWay TUI: state and input.  views.py draws it; model.py holds the live data, jobs, catalog and wizard.
+run(X) is the entry point (`X` is the xpuway module)."""
+import os
+import signal
+from pathlib import Path
+
+from . import model as M
+from . import views as V
+from .canvas import Canvas
+from .theme import Glyphs, color_wanted, curses_attrs, utf8_wanted
+
+SECTION_KEYS = [k for k, _ in V.SECTIONS]
+
+
+class App:
+    def __init__(self, X, glyphs=None, live=None, catalog=None, jobs=None):
+        self.X = X
+        self.g = glyphs or Glyphs(True)
+        self.version = getattr(X, "__version__", "")
+        self.live = live or M.Live(X)
+        self.cat = catalog or M.Catalog(X)
+        self.jobs = jobs or M.Jobs()
+        self.section = "running"
+        self.focus = "side"
+        self.running_i = self.presets_i = self.installed_i = 0
+        self.mcol, self.gi, self.vi, self.ti = 0, 0, 0, 0
+        self.log_i, self.log_scroll = 0, 0
+        self.scroll: dict = {}
+        self.wizard: M.Wizard | None = None
+        self.overlay: dict | None = None
+        self.quit = False
+        self.live_view = self.live.view()
+        self._fit_cache: dict = {}
+        self._log_cache: dict = {}
+        self._cards_cache = None
+        self.page = 10
+
+    # -------------------------------------------------------------------------------------------- derived data
+    def tick(self) -> None:
+        self.live_view = self.live.view()
+        self.jobs.finish()
+
+    def cards(self) -> list[tuple[str, str]]:
+        """(PCI address, name) of every Intel card, in xpuN order."""
+        if self._cards_cache is None:
+            try:
+                pcis = [p for p, _sys in self.X._intel_cards()]
+            except Exception:
+                pcis = []
+            names = {c.get("pci"): c.get("name") for c in self.live_view["cards"]}
+            self._cards_cache = [(p, names.get(p) or "Intel card") for p in pcis]
+        return self._cards_cache
+
+    def host(self) -> dict:
+        return self.X.host_memory(self.live_view["cards"] or None)
+
+    def host_words(self) -> list[str]:
+        cards = self.live_view["cards"]
+        if not cards:
+            return []
+        names = {c.get("name", "card") for c in cards}
+        h = self.host()
+        return [f"{len(cards)} x {'/'.join(sorted(names))}"[:30], f"{h['vram'] / 2 ** 30:.0f} GiB VRAM",
+                f"{h['ram'] / 2 ** 30:.0f} GiB RAM"]
+
+    def host_line(self) -> str:
+        h = self.host()
+        return (f"This machine: {h['cards']} card{'s' if h['cards'] != 1 else ''}, "
+                f"{h['card_vram'] / 2 ** 30:.0f} GiB VRAM each, {h['ram'] / 2 ** 30:.0f} GiB RAM")
+
+    def ram(self):
+        for sn in self.live_view["snaps"]:
+            st = sn["st"] if isinstance(sn["st"], dict) else {}
+            r = (st.get("machine") or {}).get("ram") or {}
+            if r.get("total_gib"):
+                return r.get("used_gib", 0), r["total_gib"]
+        try:
+            mi = {}
+            with open("/proc/meminfo") as fh:
+                for line in fh:
+                    k, v = line.split(":", 1)
+                    mi[k] = int(v.split()[0]) * 1024
+            return (mi["MemTotal"] - mi["MemAvailable"]) / 2 ** 30, mi["MemTotal"] / 2 ** 30
+        except (OSError, KeyError, ValueError):
+            return None
+
+    def fit_of(self, e: dict, t: dict) -> dict:
+        h = self.host()
+        k = (e["family"], t["label"], h.get("cards"), h.get("vram_use"), h.get("ram_use"))
+        if k not in self._fit_cache:
+            self._fit_cache[k] = M.quant_fit(self.X, e, t, h)
+        return self._fit_cache[k]
+
+    def installed_by_group(self) -> dict:
+        out: dict = {}
+        for m in self.live_view["models"]:
+            if m.get("error"):
+                continue
+            fam = self.X.family_of(m)
+            if fam:
+                out[fam.get("group")] = out.get(fam.get("group"), 0) + 1
+        return out
+
+    def log_sources(self) -> list[tuple[str, Path | None]]:
+        out = [("Activity", None)]
+        try:
+            out += [(n, Path(p)) for n, p in self.X.logs()]
+        except Exception:
+            pass
+        return out
+
+    def log_lines(self, src) -> list[str]:
+        name, path = src
+        if path is None:
+            return [f"{t}  {m}" for t, m in list(self.jobs.log)]
+        try:
+            st = path.stat()
+        except OSError:
+            return [f"! {path} cannot be read"]
+        k = (str(path), st.st_size, st.st_mtime)
+        if self._log_cache.get("k") != k:
+            self._log_cache = {"k": k, "lines": self.X.log_tail(2000, path)}
+        return self._log_cache["lines"]
+
+    def layout(self) -> tuple:
+        """What the screen is made of: when it changes the whole screen is repainted, so no cell of the old layout
+        can stay behind on a terminal that missed an update."""
+        wz = self.wizard
+        return (self.section, self.focus, None if wz is None else (wz.step, wz.edit is not None),
+                None if self.overlay is None else self.overlay["kind"], self.mcol if self.section == "models" else 0,
+                self.log_i if self.section == "log" else 0)
+
+    def crumb(self) -> str:
+        g = self.g
+        if self.wizard is not None:
+            return f"Setup {g.right} " + (f"preset {self.wizard.preset_name}" if self.wizard.preset_name else "new model")
+        title = dict(V.SECTIONS)[self.section]
+        if self.section == "models":
+            gr = self.cat.groups()
+            if 0 <= self.gi < len(gr):
+                title += f" {g.right} {gr[self.gi][1]}"
+                if self.mcol >= 1:
+                    vs = self.cat.models(gr[self.gi][0])
+                    if 0 <= self.vi < len(vs):
+                        title += f" {g.right} {V.model_name(vs[self.vi])}"
+        return title
+
+    def hints(self) -> list[tuple[str, str]]:
+        g = self.g
+        arrow = "→" if g.lr == "←→" else ">"
+        return [(k.replace("↑↓", g.ud).replace("←→", g.lr).replace("→", arrow), d) for k, d in self._hints()]
+
+    def _hints(self) -> list[tuple[str, str]]:
+        if self.overlay is not None:
+            k = self.overlay["kind"]
+            return [("←→", "choose"), ("Enter", "ok"), ("Esc", "cancel")] if k == "confirm" else \
+                [("Enter", "ok"), ("Esc", "cancel")] if k == "input" else [("Esc", "close")]
+        if self.wizard is not None:
+            wz = self.wizard
+            if wz.edit is not None:
+                return [("type", "to edit"), ("Enter", "keep"), ("Esc", "cancel"), ("Ctrl-U", "clear")]
+            return [("↑↓", "move"), ("←→", "change"), ("Enter", "choose"), ("Esc", "back"), ("Ctrl-X", "leave setup")]
+        if self.focus == "side":
+            return [("↑↓", "section"), ("Enter →", "open"), ("1-5", "jump"), ("n", "new setup")]
+        s = self.section
+        nav = [("↑↓", "move")]
+        if s == "running":
+            return nav + [("s", "stop"), ("r", "restart"), ("e", "settings"), ("l", "log"), ("Tab", "sidebar")]
+        if s == "presets":
+            return nav + [("Enter", "start"), ("e", "edit"), ("x", "delete"), ("n", "new")]
+        if s == "models":
+            return [("↑↓", "move"), ("←→", "column"), ("Enter", "set up"), ("i", "install"), ("r", "refresh")]
+        if s == "installed":
+            return nav + [("Enter", "start"), ("s", "stop"), ("e", "settings"), ("p", "preset"), ("x", "remove")]
+        return [("←→", "log"), ("↑↓", "scroll"), ("G", "end"), ("Tab", "sidebar")]
+
+    # -------------------------------------------------------------------------------------------- input
+    def key(self, k) -> None:
+        """One key: an int from curses (or a 1-character str in the tests)."""
+        if isinstance(k, str):
+            k = {"UP": 259, "DOWN": 258, "LEFT": 260, "RIGHT": 261, "ENTER": 10, "ESC": 27, "TAB": 9,
+                 "BTAB": 353, "PGUP": 339, "PGDN": 338, "HOME": 262, "END": 360, "BS": 263}.get(k, None) or ord(k)
+        if k == 3:                                       # Ctrl-C
+            return self.ask_quit()
+        if self.overlay is not None:
+            return self.key_overlay(k)
+        if self.wizard is not None:
+            return self.key_wizard(k)
+        ch = chr(k) if 32 <= k < 127 else ""
+        if ch == "q":
+            return self.ask_quit()
+        if ch == "?":
+            self.overlay = {"kind": "help"}
+            return
+        if ch in "12345" and ch:
+            self.section, self.focus = SECTION_KEYS[int(ch) - 1], "main"
+            return
+        if ch == "n":
+            return self.open_wizard()
+        if k == 9 or k == 353:
+            self.focus = "main" if self.focus == "side" else "side"
+            return
+        if self.focus == "side":
+            i = SECTION_KEYS.index(self.section)
+            if k in (259, ord("k")):
+                self.section = SECTION_KEYS[(i - 1) % len(SECTION_KEYS)]
+            elif k in (258, ord("j")):
+                self.section = SECTION_KEYS[(i + 1) % len(SECTION_KEYS)]
+            elif k in (10, 13, 261, ord("l"), 343):
+                self.focus = "main"
+            return
+        getattr(self, "key_" + self.section)(k, ch)
+
+    def move(self, attr: str, k: int, n: int) -> bool:
+        """↑↓ j k PgUp PgDn g G Home End on a list of `n`."""
+        i = getattr(self, attr)
+        d = {259: -1, ord("k"): -1, 258: 1, ord("j"): 1, 339: -self.page, 338: self.page}.get(k)
+        if d is not None:
+            setattr(self, attr, max(0, min(n - 1, i + d)))
+            return True
+        if k in (ord("g"), 262):
+            setattr(self, attr, 0)
+            return True
+        if k in (ord("G"), 360):
+            setattr(self, attr, max(0, n - 1))
+            return True
+        return False
+
+    def back_to_side(self, k) -> bool:
+        if k in (27, 260, ord("h")):
+            self.focus = "side"
+            return True
+        return False
+
+    def key_running(self, k, ch) -> None:
+        snaps = self.live_view["snaps"]
+        if self.move("running_i", k, len(snaps)) or self.back_to_side(k) or not snaps:
+            return
+        sv = snaps[min(self.running_i, len(snaps) - 1)]["running"]
+        m = self.model_by_id(sv["id"])
+        if ch == "s":
+            self.confirm(f"Stop {sv['id']}?", [f"Clients on port {sv['port']} lose it until it starts again.",
+                                                "Other servers keep running."],
+                         [("stop", "Stop it", "bad")], lambda: self.do_stop(sv))
+        elif ch == "r":
+            if m is None:
+                self.jobs.say(f"! {sv['id']} is not an XPUWay config: restart it where it was started")
+                return
+            self.confirm(f"Restart {sv['id']}?", ["It stops, then loads again with the settings in its config "
+                                                   "(this takes a few minutes)."],
+                         [("go", "Restart", "warn")], lambda: self.do_start(m, [sv["pid"]]))
+        elif ch == "e" and m is not None:
+            self.open_wizard(model=m)
+        elif ch == "l" or k in (10, 13):
+            srcs = self.log_sources()
+            self.log_i = next((i for i, (n, _p) in enumerate(srcs) if n == sv["id"]), 0)
+            self.log_scroll, self.section = 0, "log"
+
+    def key_presets(self, k, ch) -> None:
+        ps = self.live_view["presets"]
+        if self.move("presets_i", k, len(ps)) or self.back_to_side(k) or not ps:
+            return
+        p = ps[min(self.presets_i, len(ps) - 1)]
+        m = self.model_by_id(p.get("model"))
+        if ch == "x":
+            self.confirm(f"Delete the preset {p['name']}?", [f"presets/{p['name']}.json is removed. The model and its "
+                                                             "config stay."], [("del", "Delete", "bad")],
+                         lambda: self.do_quick(lambda: self.X.delete_preset(p["name"]), f"preset {p['name']} deleted"))
+            return
+        if p.get("error"):
+            self.jobs.say(f"! preset {p['name']} cannot be read: {p['error']}")
+            return
+        if m is None:
+            self.jobs.say(f"! preset {p['name']}: its model {p.get('model')} is not installed")
+            return
+        if ch == "e":
+            self.open_wizard(model=m, preset=p)
+        elif k in (10, 13):
+            self.start_preset(p, m)
+
+    def key_installed(self, k, ch) -> None:
+        ms = self.live_view["models"]
+        if self.move("installed_i", k, len(ms)) or self.back_to_side(k) or not ms:
+            return
+        m = ms[min(self.installed_i, len(ms) - 1)]
+        if m.get("error"):
+            if ch == "x":
+                self.ask_remove(m)
+            return
+        sv = next((sn["running"] for sn in self.live_view["snaps"] if sn["running"]["id"] == m["id"]), None)
+        if k in (10, 13):
+            self.ask_start(m)
+        elif ch == "s":
+            if sv is None:
+                self.jobs.say(f"{m['id']} is not running")
+            else:
+                self.confirm(f"Stop {m['id']}?", [f"Clients on port {sv['port']} lose it."],
+                             [("stop", "Stop it", "bad")], lambda: self.do_stop(sv))
+        elif ch == "e":
+            self.open_wizard(model=m)
+        elif ch == "p":
+            self.ask_input("Save as a preset", f"A name for {m['id']}'s current settings:",
+                           m["id"].replace("xpuway-", "")[:48],
+                           lambda name: self.X.save_preset(name, self.X.preset_of(m)) and None,
+                           "preset {} saved")
+        elif ch == "x":
+            self.ask_remove(m)
+
+    def key_models(self, k, ch) -> None:
+        groups = self.cat.groups()
+        vs = self.cat.models(groups[self.gi][0]) if groups else []
+        e = vs[self.vi] if vs and self.vi < len(vs) else None
+        q = self.cat.quants(e) if e else None           # starts the Hub call the first time
+        sizes = (q or {}).get("sizes") or []
+        if k in (260, ord("h"), 27):
+            if self.mcol == 0:
+                self.focus = "side"
+            else:
+                self.mcol -= 1
+            return
+        if k in (261, ord("l")):
+            self.mcol = min(2, self.mcol + 1) if e is not None or self.mcol < 1 else self.mcol
+            return
+        attr, n = [("gi", len(groups)), ("vi", len(vs)), ("ti", len(sizes))][self.mcol]
+        old = getattr(self, attr)
+        if self.move(attr, k, n):
+            if getattr(self, attr) != old:
+                if self.mcol == 0:
+                    self.vi = self.ti = 0
+                elif self.mcol == 1:
+                    self.ti = 0
+            return
+        if ch == "r" and e is not None:
+            self.cat.quants(e, refresh=True)
+            self.jobs.note(f"asking Hugging Face for {e['title']}", "text")
+            return
+        if k in (10, 13):
+            if self.mcol < 2:
+                self.mcol = min(2, self.mcol + 1) if e is not None or self.mcol < 1 else self.mcol
+                return
+            if sizes:
+                self.open_wizard(e=e, t=sizes[min(self.ti, len(sizes) - 1)])
+            return
+        if ch == "i" and self.mcol == 2 and sizes:
+            self.ask_install(e, sizes[min(self.ti, len(sizes) - 1)])
+
+    def key_log(self, k, ch) -> None:
+        srcs = self.log_sources()
+        if k in (27,):
+            self.focus = "side"
+        elif k in (260, ord("h")):
+            if self.log_i == 0:
+                self.focus = "side"
+            else:
+                self.log_i, self.log_scroll = self.log_i - 1, 0
+        elif k in (261, ord("l")):
+            self.log_i, self.log_scroll = min(len(srcs) - 1, self.log_i + 1), 0
+        elif k in (259, ord("k")):
+            self.log_scroll += 1
+        elif k in (258, ord("j")):
+            self.log_scroll = max(0, self.log_scroll - 1)
+        elif k == 339:
+            self.log_scroll += self.page
+        elif k == 338:
+            self.log_scroll = max(0, self.log_scroll - self.page)
+        elif k in (ord("G"), 360):
+            self.log_scroll = 0
+        elif k in (ord("g"), 262):
+            self.log_scroll = 10 ** 6
+        if self.log_scroll:
+            n = len(self.log_lines(srcs[min(self.log_i, len(srcs) - 1)]))
+            self.log_scroll = min(self.log_scroll, max(0, n - 1))
+
+    # -------------------------------------------------------------------------------------------- the wizard
+    def open_wizard(self, model=None, preset=None, e=None, t=None) -> None:
+        try:
+            wz = M.Wizard(self.X, self.cat, self.host(), self.cards(), self.live_view["snaps"], model, preset)
+        except Exception as ex:
+            self.jobs.say(f"! the setup cannot open: {type(ex).__name__}: {ex}")
+            return
+        if e is not None:
+            groups = [gk for gk, _t, _n in self.cat.groups()]
+            wz.gi = groups.index(e["group"]) if e.get("group") in groups else 0
+            wz.vi = next((i for i, v in enumerate(self.cat.models(groups[wz.gi])) if v["family"] == e["family"]), 0)
+            wz.e = e
+            if t is not None:
+                wz.step = M.STEPS.index("quant")
+                wz.take_quant(t)
+            else:
+                wz.goto("quant")
+        elif model is None:
+            wz.idx = self.gi if self.section == "models" else 0
+        self.wizard = wz
+        self.scroll["wiz"] = 0
+
+    def key_wizard(self, k) -> None:
+        wz = self.wizard
+        rows = V.wiz_rows(self, wz)
+        sel = V.selectable(rows)
+        if wz.edit is not None:
+            return self.key_edit(k, wz)
+        if k == 24:                                       # Ctrl-X
+            return self.ask_leave()
+        if k == ord("q"):
+            return self.confirm("Quit XPUWay?", ["The setup is not finished: nothing has been written. Servers keep "
+                                                 "running."], [("quit", "Quit", "bad")], self.set_quit)
+        if k == 27:
+            if wz.step == 0 or all(wz.skipped(s) for s in M.STEPS[:wz.step]):
+                return self.ask_leave()
+            wz.go(-1)
+            return
+        if k == ord("?"):
+            self.overlay = {"kind": "help"}
+            return
+        if not sel:
+            return
+        if wz.idx not in sel:
+            wz.idx = sel[0]
+        pos = sel.index(wz.idx)
+        if k in (259, ord("k")):
+            wz.idx = sel[max(0, pos - 1)]
+            return
+        if k in (258, ord("j"), 9):
+            wz.idx = sel[min(len(sel) - 1, pos + 1)]
+            return
+        if k in (262, ord("g")):
+            wz.idx = sel[0]
+            return
+        if k in (360, ord("G")):
+            wz.idx = sel[-1]
+            return
+        r = rows[wz.idx]
+        if k in (260, 261, ord("h"), ord("l")):
+            d = -1 if k in (260, ord("h")) else 1
+            if r["kind"] in ("cycle", "toggle"):
+                self.wiz_change(wz, r, d)
+            elif k == 260 and wz.name in ("model", "quant", "cards"):
+                wz.go(-1)
+            return
+        if k in (10, 13, 32):
+            wz.err = ""
+            if r["kind"] == "choice":
+                self.wiz_choose(wz, r)
+            elif r["kind"] in ("cycle", "toggle"):
+                self.wiz_change(wz, r, 1)
+            elif r["kind"] == "text":
+                cur = {"extra": wz.f["extra"], "port": wz.f["port"], "aliases": wz.f["aliases"],
+                       "name": wz.f["name"]}[r["key"]]
+                wz.edit = (r["key"], cur)
+            elif r["kind"] == "action":
+                self.wiz_action(wz, r)
+
+    def key_edit(self, k, wz) -> None:
+        key, buf = wz.edit
+        if k == 27:
+            wz.edit = None
+        elif k in (10, 13):
+            if key == "port" and buf and not buf.isdigit():
+                wz.err = "the port is a number"
+                return
+            wz.f[key] = buf.strip() if key != "extra" else buf
+            wz.edit, wz.err = None, ""
+        elif k in (263, 127, 8):
+            wz.edit = (key, buf[:-1])
+        elif k == 21:                                     # Ctrl-U
+            wz.edit = (key, "")
+        elif k == 23:                                     # Ctrl-W
+            wz.edit = (key, buf.rstrip().rsplit(" ", 1)[0] if " " in buf.rstrip() else "")
+        elif 32 <= k < 127 and len(buf) < 200 and (key != "port" or chr(k).isdigit()):
+            wz.edit = (key, buf + chr(k))
+
+    def wiz_choose(self, wz, r) -> None:
+        key = r["key"]
+        if key[0] == "group":
+            wz.take_group(key[1])
+        elif key[0] == "variant":
+            wz.take_model_variant(key[1])
+        elif key[0] == "size":
+            wz.take_quant(r["t"])
+        elif key[0] == "card":
+            opt = r["opt"]
+            if not opt["gpus"]:
+                wz.err = opt["note"] or "no card can run it"
+                return
+            wz.f["gpus"], wz.f["card"] = opt["gpus"], opt["card"]
+            rc, rp = wz.recommend_now()
+            ft = wz.fit_now()
+            if ft is None or not ft["ok"]:
+                wz.f["ctx"], wz.f["par"] = rc, rp
+            wz.go(1)
+
+    def wiz_change(self, wz, r, d) -> None:
+        f, X, key = wz.f, self.X, r["key"]
+        if key == "ctx":
+            wz.cycle("ctx", wz.contexts(), d)
+        elif key == "par":
+            wz.cycle("par", wz.concurrencies(), d)
+        elif key == "kv":
+            wz.cycle("kv", wz.kv_choices(), d)
+        elif key == "vision":
+            wz.cycle("vision", wz.vision_choices(), d)
+        elif key in ("fps", "frames", "ftok"):
+            name, choices = {"fps": ("fps", X.VIDEO_FPS), "frames": ("max_frames", X.VIDEO_FRAMES),
+                             "ftok": ("frame_tokens", X.VIDEO_TOKENS)}[key]
+            cur = f["video"].get(name)
+            i = choices.index(cur) if cur in choices else 0
+            f["video"][name] = choices[(i + d) % len(choices)]
+        elif key == "images":
+            wz.cycle("images", [None] + list(X.IMAGE_QUANTS[::-1]), d)
+        elif key == "uncensored":
+            f["uncensored"] = not f["uncensored"]
+        elif key == "network":
+            f["network"] = not f["network"]
+        elif key == "api_key":
+            wz.toggle_key()
+        elif key in ("save", "start"):
+            f[key] = not f[key]
+            if key == "save" and f["save"] and not f["name"]:
+                f["name"] = (wz.t or {}).get("id", (wz.m or {}).get("id", "")).replace("xpuway-", "")[:48]
+
+    def wiz_action(self, wz, r) -> None:
+        key = r["key"]
+        if key == "next":
+            if wz.name == "params":
+                ft = wz.fit_now()
+                if not wz.fit_ok(ft):
+                    wz.err = f"{self.X.fmt_ctx(wz.f['ctx'])} x {wz.f['par']} does not fit: {ft['words']}"
+                    return
+            wz.go(1)
+        elif key == "rec":
+            wz.f["ctx"], wz.f["par"] = wz.recommend_now()
+        elif key == "keyshow":
+            wz.f["key"] = self.X.new_api_key()
+        elif key == "retry":
+            self.cat.quants(wz.e, refresh=True)
+        elif key == "do":
+            self.wiz_finish(wz)
+
+    def wiz_finish(self, wz) -> None:
+        err = wz.check()
+        if err:
+            wz.err = err
+            return
+        if self.jobs.busy:
+            wz.err = "another job is running: wait for it (see the status line)"
+            return
+        X, f = self.X, wz.f
+        allow = None
+        if f["start"] and wz.m is not None:
+            try:
+                plan = X.start_plan(X.previewed(wz.m, wz.settings()))
+            except (ValueError, OSError) as ex:
+                wz.err = str(ex)
+                return
+            if plan.get("error"):
+                wz.err = plan["error"]
+                return
+            if plan["stop"]:
+                names = ", ".join(sv["id"] for sv in plan["stop"])
+                return self.confirm("Stop servers to start it?", [
+                    f"Starting {wz.m['id']} stops {names} first (they use its cards or its port).",
+                    X.plan_words(plan)], [("go", "Stop them and go", "warn")],
+                    lambda: self.run_finish(wz, [sv["pid"] for sv in plan["stop"]]))
+            allow = []
+        self.run_finish(wz, allow)
+
+    def run_finish(self, wz, allow) -> None:
+        X, f = self.X, wz.f
+        e, t, m0 = wz.e, wz.t, wz.m
+        settings, preset = wz.settings(), wz.settings(for_preset=True)
+        name = f["name"] if f["save"] else None
+        images, unc, had = f["images"], f["uncensored"], wz.had_images
+        start = f["start"]
+
+        def job(say, progress):
+            m = m0
+            if m is None:
+                mid = X.fetch(e, t, say=say, progress=progress)
+                if not mid:
+                    return ("err", f"{t['label']} was not installed: see the Log (starting again resumes the download)")
+                m = next((x for x in X.models() if x["id"] == mid and not x.get("error")), None)
+                if m is None:
+                    return ("err", f"configs/{mid}.json was not written")
+            progress("writing the settings")
+            try:
+                X.apply_settings(m, {**settings, "model": m["id"]})
+            except (ValueError, OSError) as ex:
+                return ("err", f"settings not saved: {ex}")
+            if images and not had:
+                if not X.images_on(m, images, unc, say=say, progress=progress):
+                    return ("err", "image generation was not added: see the Log")
+            elif not images and had:
+                X.images_off(m)
+            if name:
+                try:
+                    X.save_preset(name, {**preset, "model": m["id"]})
+                except (ValueError, OSError) as ex:
+                    return ("err", f"preset not saved: {ex}")
+            if not start:
+                return ("done", m, None)
+            plan = X.start_plan(m)
+            if plan.get("error"):
+                return ("err", f"set up, but not started: {plan['error']}")
+            if plan["stop"] and (allow is None or any(sv["pid"] not in allow for sv in plan["stop"])):
+                return ("confirm", m, plan)
+            progress(f"starting {m['id']} (loading takes a few minutes)")
+            ok = X.start(m, [sv["pid"] for sv in plan["stop"]], say=say)
+            return ("done", m, ok)
+
+        def then(res):
+            self.live.kick.set()
+            if not res:
+                return
+            if res[0] == "err":
+                if self.wizard is wz:
+                    wz.err = res[1]
+                self.jobs.say("! " + res[1])
+            elif res[0] == "confirm":
+                _k, m, plan = res
+                self.wizard = None
+                names = ", ".join(sv["id"] for sv in plan["stop"])
+                self.confirm(f"Start {m['id']}?", [f"It is installed. Starting it stops {names} first.",
+                                                    X.plan_words(plan)], [("go", "Stop them and start", "warn")],
+                             lambda: self.do_start(m, [sv["pid"] for sv in plan["stop"]]))
+            else:
+                _k, m, ok = res
+                if self.wizard is wz:
+                    self.wizard = None
+                bits = [f"{m['id']} set up"] + ([f"preset {name} saved"] if name else []) + \
+                    (["started" if ok else "did not start (see the Log)"] if start else [])
+                self.jobs.note(", ".join(bits), "ok" if ok is not False else "warn")
+                self.section, self.focus = ("running" if start and ok else "installed"), "main"
+
+        label = (f"installing {t['label']}" if m0 is None else f"setting up {m0['id']}")
+        if not self.jobs.run(label, job, then):
+            wz.err = "another job is running"
+        else:
+            wz.err = ""
+            self.jobs.note(f"{label}: follow it here or in the Log", "text")
+
+    def ask_leave(self) -> None:
+        self.confirm("Leave the setup?", ["Nothing has been written yet; the choices made here are dropped."],
+                     [("leave", "Leave", "warn")], self.close_wizard)
+
+    def close_wizard(self) -> None:
+        self.wizard = None
+
+    # -------------------------------------------------------------------------------------------- actions
+    def model_by_id(self, mid):
+        return next((m for m in self.live_view["models"] if m["id"] == mid and not m.get("error")), None)
+
+    def ask_start(self, m) -> None:
+        try:
+            plan = self.X.start_plan(m)
+        except Exception as ex:
+            self.jobs.say(f"! {ex}")
+            return
+        if plan.get("error"):
+            self.jobs.say(f"! not starting {m['id']}: {plan['error']}")
+            return
+        lines = [self.X.plan_words(plan), "Loading takes a few minutes; the status line follows it."]
+        if plan["stop"]:
+            self.confirm(f"Start {m['id']}?", lines, [("go", "Stop them and start", "warn")],
+                         lambda: self.do_start(m, [sv["pid"] for sv in plan["stop"]]))
+        else:
+            self.confirm(f"Start {m['id']}?", lines, [("go", "Start", "ok")], lambda: self.do_start(m, []))
+
+    def start_preset(self, p, m) -> None:
+        X = self.X
+        try:
+            plan = X.start_plan(X.previewed(m, p))
+        except (ValueError, OSError) as ex:
+            self.jobs.say(f"! preset {p['name']}: {ex}")
+            return
+        if plan.get("error"):
+            self.jobs.say(f"! preset {p['name']}: {plan['error']}")
+            return
+        allow = [sv["pid"] for sv in plan["stop"]]
+
+        def job(say, progress):
+            X.apply_settings(m, p)
+            progress(f"starting {m['id']} (loading takes a few minutes)")
+            return X.start(m, allow, say=say)
+        self.confirm(f"Start the preset {p['name']}?", [X.preset_line(p), X.plan_words(plan)],
+                     [("go", "Stop them and start" if allow else "Start", "warn" if allow else "ok")],
+                     lambda: self.jobs.run(f"starting preset {p['name']}", job, self.after_start(m)))
+
+    def after_start(self, m):
+        def then(ok):
+            self.live.kick.set()
+            if ok:
+                self.jobs.note(f"{m['id']} is running", "ok")
+                self.section, self.focus = "running", "main"
+            elif ok is not None:
+                self.jobs.say(f"! {m['id']} did not start: see the Log")
+        return then
+
+    def do_start(self, m, allow) -> None:
+        X = self.X
+        if not self.jobs.run(f"starting {m['id']}", lambda say, progress: X.start(m, allow, say=say),
+                             self.after_start(m)):
+            self.jobs.say("! another job is running")
+
+    def do_stop(self, sv) -> None:
+        X = self.X
+
+        def then(ok):
+            self.live.kick.set()
+            self.jobs.note(f"{sv['id']} stopped", "ok") if ok else self.jobs.say(f"! {sv['id']} did not stop")
+        if not self.jobs.run(f"stopping {sv['id']}", lambda say, progress: X.stop(sv, say=say), then):
+            self.jobs.say("! another job is running")
+
+    def do_quick(self, fn, msg) -> None:
+        try:
+            fn()
+            self.jobs.note(msg, "ok")
+        except (ValueError, OSError) as ex:
+            self.jobs.say(f"! {ex}")
+        self.live.kick.set()
+        self.live._slow = 0
+
+    def ask_install(self, e, t) -> None:
+        X = self.X
+        if t.get("config"):
+            self.jobs.note(f"{t['label']} is installed already (configs/{t['config']}.json): Enter sets it up", "text")
+            return
+        try:
+            free = X.disk_free(Path(t["dir"])) / 1e9
+        except Exception:
+            free = 0
+        ft = self.fit_of(e, t)
+        lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']}, every file checked against the Hub, "
+                 f"then packed for the engine and given a config. {free:.0f} GB free on that disk.",
+                 f"{self.g.ok if ft['style'] == 'ok' else self.g.warn} {ft['words']}.",
+                 f"License: {e.get('license') or 'see the repository'}. Nothing starts afterwards."]
+
+        def job(say, progress):
+            return X.fetch(e, t, say=say, progress=progress)
+
+        def then(mid):
+            self.cat.quants(e, reload=True)
+            self._fit_cache.clear()
+            self.live._slow = 0
+            self.live.kick.set()
+            if mid:
+                self.jobs.note(f"{t['label']} installed as configs/{mid}.json", "ok")
+            else:
+                self.jobs.say(f"! {t['label']} was not installed: see the Log (installing again resumes)")
+        self.confirm(f"Install {model_label(e)} {t['label']}?", lines, [("go", "Download and install", "ok")],
+                     lambda: self.jobs.run(f"installing {t['label']}", job, then) or
+                     self.jobs.say("! another job is running"))
+
+    def ask_remove(self, m) -> None:
+        X = self.X
+        if any(sn["running"]["id"] == m["id"] for sn in self.live_view["snaps"]):
+            self.jobs.say(f"! {m['id']} is running: stop it first (s)")
+            return
+        try:
+            plan = X.removal_plan(m) if not m.get("error") else {"bytes": 0, "presets": [], "files": [], "kept": []}
+        except Exception as ex:
+            self.jobs.say(f"! {ex}")
+            return
+        lines = [f"configs/{m['id']}.json is removed (a copy is kept)."]
+        if plan["presets"]:
+            lines.append(f"Presets that use it go too: {', '.join(plan['presets'])}.")
+        if plan["files"]:
+            lines.append(f"With the files: {len(plan['files'])} folder(s), {plan['bytes'] / 1e9:.1f} GB, that no other "
+                         "config uses.")
+        if plan.get("kept"):
+            lines.append(f"Kept (used by other configs): {len(plan['kept'])} folder(s).")
+        buttons = [("cfg", "Remove config", "warn")]
+        if plan["files"]:
+            buttons.append(("all", f"Remove + files ({plan['bytes'] / 1e9:.0f} GB)", "bad"))
+
+        def go(which):
+            def job(say, progress):
+                return X.remove_model(m, which == "all", say=say)
+
+            def then(ok):
+                self.live._slow = 0
+                self.live.kick.set()
+                self.jobs.note(f"{m['id']} removed", "ok") if ok else self.jobs.say(f"! {m['id']} was not removed")
+            self.jobs.run(f"removing {m['id']}", job, then)
+        self.confirm(f"Remove {m['id']}?", lines, buttons, go, pass_key=True)
+
+    def ask_quit(self) -> None:
+        label, _p, _s = self.jobs.state()
+        if label and self.overlay is None:
+            self.confirm("Quit while a job runs?", [f"'{label}' is still running and stops with XPUWay.",
+                                                     "A download resumes when it is started again. Servers keep "
+                                                     "running either way."],
+                         [("quit", "Quit", "bad")], self.set_quit)
+        else:
+            self.quit = True
+
+    def set_quit(self) -> None:
+        self.quit = True
+
+    # -------------------------------------------------------------------------------------------- overlays
+    def confirm(self, title, lines, buttons, on_yes, pass_key=False) -> None:
+        """A dialog: Cancel first and chosen by default, then the buttons [(key, label, style)]."""
+        self.overlay = {"kind": "confirm", "title": title, "lines": lines,
+                        "buttons": [("cancel", "Cancel", "text")] + list(buttons), "sel": 0, "on_yes": on_yes,
+                        "pass_key": pass_key}
+
+    def ask_input(self, title, prompt, default, fn, done_msg) -> None:
+        self.overlay = {"kind": "input", "title": title, "prompt": prompt, "buf": default, "fn": fn,
+                        "done": done_msg, "err": ""}
+
+    def key_overlay(self, k) -> None:
+        ov = self.overlay
+        if ov["kind"] == "help":
+            if k in (27, ord("?"), ord("q"), 10, 13):
+                self.overlay = None
+            return
+        if ov["kind"] == "confirm":
+            n = len(ov["buttons"])
+            if k == 27:
+                self.overlay = None
+            elif k in (260, 353, ord("h")):
+                ov["sel"] = (ov["sel"] - 1) % n
+            elif k in (261, 9, ord("l")):
+                ov["sel"] = (ov["sel"] + 1) % n
+            elif k in (10, 13):
+                key = ov["buttons"][ov["sel"]][0]
+                self.overlay = None
+                if key != "cancel":
+                    ov["on_yes"](key) if ov["pass_key"] else ov["on_yes"]()
+            return
+        if ov["kind"] == "input":
+            if k == 27:
+                self.overlay = None
+            elif k in (10, 13):
+                try:
+                    ov["fn"](ov["buf"].strip())
+                except (ValueError, OSError) as ex:
+                    ov["err"] = str(ex)
+                    return
+                self.overlay = None
+                self.jobs.note(ov["done"].format(ov["buf"].strip()), "ok")
+                self.live._slow = 0
+                self.live.kick.set()
+            elif k in (263, 127, 8):
+                ov["buf"] = ov["buf"][:-1]
+            elif k == 21:
+                ov["buf"] = ""
+            elif 32 <= k < 127 and len(ov["buf"]) < 48:
+                ov["buf"] += chr(k)
+
+
+def model_label(e) -> str:
+    return V.model_name(e)
+
+
+# ------------------------------------------------------------------------------------------------ the terminal
+def run(X) -> int:
+    import curses
+    if not os.isatty(0) or not os.isatty(1):
+        print("xpuway: the TUI needs a terminal (try: xpuway status)")
+        return 2
+    if os.environ.get("TERM", "") in ("", "dumb", "unknown"):
+        print(f"xpuway: this terminal (TERM={os.environ.get('TERM', '')!r}) cannot draw the TUI; "
+              "xpuway status and xpuway help work anywhere")
+        return 2
+    os.environ.setdefault("ESCDELAY", "25")
+    app = App(X, Glyphs(utf8_wanted()))
+    app.live.start()
+
+    def on_term(*_a):
+        raise KeyboardInterrupt
+    old = signal.signal(signal.SIGTERM, on_term)
+
+    def main(scr) -> None:
+        try:
+            curses.curs_set(0)
+        except curses.error:                         # a terminal that cannot hide its cursor (TERM=dumb)
+            pass
+        scr.keypad(True)
+        scr.timeout(250)
+        attrs = curses_attrs(curses, color_wanted())
+        last = None
+        while not app.quit:
+            app.tick()
+            h, w = scr.getmaxyx()
+            app.page = max(5, h - 12)
+            now = (app.layout(), h, w)
+            if now != last:
+                scr.clear()                          # a full repaint on the next refresh
+                last = now
+            else:
+                scr.erase()
+            V.draw(app, Canvas(scr, attrs, app.g))
+            scr.noutrefresh()
+            curses.doupdate()
+            try:
+                k = scr.getch()
+            except KeyboardInterrupt:
+                k = 3
+            if k == -1:
+                continue
+            if k == curses.KEY_RESIZE:
+                curses.update_lines_cols()
+                continue
+            if k == 12:                                  # Ctrl-L: repaint everything
+                last = None
+                continue
+            try:
+                app.key(k)
+            except KeyboardInterrupt:
+                app.ask_quit()
+            except Exception as ex:                  # a bug must not leave the terminal broken: say it, carry on
+                app.jobs.say(f"! {type(ex).__name__}: {ex}")
+    try:
+        curses.wrapper(main)                         # restores the terminal on every exit, an exception too
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        app.live.stop_ev.set()
+    label, _p, _s = app.jobs.state()
+    if label:
+        print(f"xpuway: '{label}' was stopped with the TUI; starting it again resumes it")
+    return 0

@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
 """xpuway - start, stop and switch XPUWay model servers (default port 32123), as a terminal UI or as commands.
 
-    xpuway                 the terminal UI. Views (1-5, Tab or Left/Right): 1 Home - the server, the cards at a
-                           glance, and a Start list: the presets (Enter starts one, a writes its settings without
-                           starting, e opens it in the setup, x deletes it), New setup, Installed models, Download;
-                           2 Models (Enter starts, e settings, n setup, p save as preset, d sizes on Hugging Face,
-                           x removes); 3 Presets; 4 XPUs (with a load/power history; g Grafana); 5 Log. Everywhere:
-                           s stops the server, ? shows every key of the screen, t theme (blue synthwave / strata).
-                           The setup: family (Qwen 3.8 Flash-Next, Hy4-Flash, Inkling-2-Mini, SenseNova-Loop-9B,
-                           Qwen3.6-35B-A3B, Qwen4-35B-A3B) >
-                           variation (whose files: Unsloth, Swift 1.5, huihui-ai, ISTA-DASLab…) > quant (what that
-                           repository offers, with what fits this host) > context and concurrency > pictures and video
-                           where the model has them > port, network/local, aliases > then **save preset and start**,
-                           **save preset, don't start**, or **start, don't save a preset**. A size that is not on this
-                           machine is downloaded from Hugging Face, checked against its sha256, packed for the engine
-                           and given a config, inside the setup (resumable: starting it again continues).
+    xpuway                 the terminal UI (xpuway_tui/). A sidebar of sections (1-5, Tab between sidebar and
+                           content): 1 Running - every server with its live state, slots, last request and cache
+                           reuse, and each card's load, VRAM, power, temperature, clock and PCIe link with history
+                           (s stop, r restart, e settings, l log); 2 Presets (Enter starts, e edits, x deletes);
+                           3 Models - the catalog as columns, family > model > quant, every quant marked as fitting
+                           this machine or not (Enter sets it up, i installs it); 4 Installed (Enter starts, s stops,
+                           e settings, p save as preset, x removes); 5 Log. n opens the setup: family > model > quant >
+                           cards > context, chats at once, KV cache, custom flags > vision and video > image generation
+                           > access (local or network, port, API key on/off) > save as a preset and/or start. A quant
+                           that is not here is downloaded at the end (checked against Hugging Face's sha256, packed,
+                           given a config; starting again resumes). ? lists every key.
     xpuway version         this XPUWay's version
     xpuway list            the configured models (configs/*.json)
     xpuway status          what runs, the server's status and every XPU
@@ -24,7 +21,7 @@
     xpuway stop [ID]       stop that model's server, its engine and its picture reader; without ID, every server
     xpuway log [ID] [N]    each running server's log (or ID's), its last N lines (default 40)
     xpuway set ID port N | alias NAME[,NAME..] | access local|network | context N | concurrency N | gpus N |
-                           card xpuN | vision MODE
+                           card xpuN | vision MODE | apikey on|off | kv TYPE | flags "--flag value" | images on|off
                            a model's port, its aliases (none: "alias -"), who may connect, its context (tokens,
                            e.g. 131072 or 128k), how many requests run together, its cards (1 when it fits the
                            first card and RAM; 2 restores the layer split), which card a one-card
@@ -67,7 +64,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -392,9 +388,28 @@ def one_card_of(cfg: dict) -> str | None:
     return c[0] if gpus_of(cfg) == 1 and len(c) == 1 else None
 
 
-def http_json(path: str, port: int, timeout: float = 2.0) -> tuple[int, dict | None]:
+def config_key(cfg: dict | None) -> str | None:
+    """The API key a config's server asks for ("api_key": a string, comma-separated keys, or a list), else
+    XPUWAY_API_KEY, else None."""
+    k = (cfg or {}).get("api_key")
+    if isinstance(k, list):
+        k = next((x for x in k if isinstance(x, str) and x.strip()), None)
+    if isinstance(k, str) and k.strip():
+        return k.split(",")[0].strip()
+    return os.environ.get("XPUWAY_API_KEY") or None
+
+
+def server_key(sv: dict) -> str | None:
+    """The API key of a running server (servers()), read from its config."""
+    try:
+        return config_key(json.loads(Path(sv["config"]).read_text())) if sv.get("config") else config_key(None)
+    except (OSError, ValueError):
+        return config_key(None)
+
+
+def http_json(path: str, port: int, timeout: float = 2.0, key: str | None = None) -> tuple[int, dict | None]:
     req = urllib.request.Request(f"http://127.0.0.1:{port}" + path)
-    key = os.environ.get("XPUWAY_API_KEY")
+    key = key or os.environ.get("XPUWAY_API_KEY")
     if key:
         req.add_header("Authorization", f"Bearer {key}")
     try:
@@ -723,7 +738,7 @@ def snapshots() -> list[dict]:
     """Each server, whether it is loaded, and its /v1/status (code, body): one round of the slowish HTTP calls."""
     out = []
     for r in servers():
-        code, st = http_json("/v1/status", r["port"])
+        code, st = http_json("/v1/status", r["port"], key=server_key(r))
         out.append({"running": r, "ready": answering(r["port"]), "code": code, "st": st})
     return out
 
@@ -2197,7 +2212,7 @@ def vision_words(mode: str, video: dict | None = None) -> str:
 # ---- presets: a model and how it runs, under a name (presets/NAME.json)
 PRESETS = HERE / "presets"
 PRESET_KEYS = ("model", "context", "concurrency", "gpus", "card", "vision", "video", "port", "network", "aliases",
-               "note")
+               "api_key", "kv", "extra_args", "note")
 
 
 def preset_name_ok(name: str) -> bool:
@@ -2262,32 +2277,6 @@ def weights_of(cfg: dict) -> str:
     return "?"
 
 
-def by_weights(ms: list[dict]) -> list[dict]:
-    """The configs ordered so the ones that share weights are together (each group by name, then the config ids)."""
-    return sorted(ms, key=lambda m: ("~" if m.get("error") else weights_of(m["cfg"]).lower(), m["id"]))
-
-
-_WEIGHT_BYTES: dict = {}
-
-
-def weights_bytes(name: str) -> int | None:
-    """The size of a weights folder on disk (cached; None when it is not there)."""
-    if name not in _WEIGHT_BYTES:
-        d = MODELS_DIR / name
-        if not d.is_dir():
-            d = PACKS_DIR / name
-        if not d.is_dir():
-            _WEIGHT_BYTES[name] = None
-        else:
-            n = 0
-            for dp, _dn, fn in os.walk(d, followlinks=True):
-                for f in fn:
-                    try:
-                        n += os.stat(os.path.join(dp, f)).st_size
-                    except OSError:
-                        pass
-            _WEIGHT_BYTES[name] = n
-    return _WEIGHT_BYTES[name]
 
 
 # ------------------------------------------------------------------ removing a model
@@ -2434,6 +2423,156 @@ def apply_settings(m: dict, p: dict) -> None:
     save_run_settings(m, ctx=p.get("context"), par=p.get("concurrency"), gpus=gpus, host=host, card=card)
     if p.get("vision") and (p["vision"] != vision_mode(m["cfg"]) or p["vision"] == "video"):
         save_vision(m, p["vision"], p.get("video"))
+    if any(k in p for k in ("api_key", "kv", "extra_args")):
+        save_extras(m, api_key=p.get("api_key"), kv=p.get("kv"), extra=p.get("extra_args"))
+
+
+KV_TYPES = ("int8", "fp16", "q4_0", "k8v4")      # the engine's --kv choices
+
+
+def new_api_key() -> str:
+    import secrets
+    return "xpw-" + secrets.token_urlsafe(24)
+
+
+def save_extras(m: dict, api_key: bool | str | None = None, kv: str | None = None, extra: str | None = None) -> None:
+    """A model's API key (a string: that key; True: keep its key or make one; False: none), its KV cache type (--kv) and its custom
+    engine flags (a string such as "--prefill 2048 --no-warmup", kept in xpuway.extra_args; the flags the last one set
+    are put back as they were before the new ones are written).  None leaves a setting as it is."""
+    import shlex
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    if isinstance(api_key, str) and api_key.strip():
+        cfg["api_key"] = api_key.strip()
+    elif api_key is True and not (isinstance(cfg.get("api_key"), (str, list)) and cfg.get("api_key")):
+        cfg["api_key"] = new_api_key()
+    elif api_key is False:
+        cfg.pop("api_key", None)
+    if kv is not None:
+        if kv not in KV_TYPES:
+            raise ValueError(f"the KV cache type is one of {', '.join(KV_TYPES)}")
+        set_arg(cfg, "--kv", kv)
+    if extra is not None:
+        try:
+            toks = shlex.split(extra)
+        except ValueError as e:
+            raise ValueError(f"custom flags: {e}") from None
+        new: list[tuple[str, str | None]] = []
+        i = 0
+        while i < len(toks):
+            if not toks[i].startswith("--"):
+                raise ValueError(f"custom flags: {toks[i]!r} is not a --flag")
+            val = toks[i + 1] if i + 1 < len(toks) and not toks[i + 1].startswith("--") else None
+            new.append((toks[i], val))
+            i += 2 if val is not None else 1
+        xp = cfg.setdefault("xpuway", {})
+        a = cfg.setdefault("args", [])
+        for flag, old in (xp.pop("extra_restore", None) or {}).items():   # undo the last custom flags
+            if old is None:
+                while flag in a:
+                    j = a.index(flag)
+                    del a[j:j + (2 if j + 1 < len(a) and not a[j + 1].startswith("--") else 1)]
+            elif old == "":
+                if flag not in a:
+                    a.append(flag)
+            else:
+                set_arg(cfg, flag, old)
+        restore = {}
+        for flag, val in new:
+            had = flag in a
+            if had:
+                j = a.index(flag)
+                restore[flag] = a[j + 1] if j + 1 < len(a) and not a[j + 1].startswith("--") else ""
+            else:
+                restore[flag] = None
+            if val is None:
+                if not had:
+                    a.append(flag)
+            else:
+                set_arg(cfg, flag, val)
+        if new:
+            xp["extra_args"], xp["extra_restore"] = extra.strip(), restore
+        else:
+            xp.pop("extra_args", None)
+    path.write_text(json.dumps(cfg, indent=2))
+    m["cfg"] = cfg
+
+
+# ---- image generation (Qwen-Image-2.1-Turbo on the release's xestrata-image)
+IMAGE_RESERVE_MIB = 5632      # VRAM kept for the image engine on its card (measured beside Flash-Next and Qwen4)
+IMAGE_QUANTS = ("Q4_K_M", "Q6_K", "Q8_0")
+
+
+def images_supported(cfg: dict | None = None, e: dict | None = None) -> str:
+    """Why image generation cannot be added ("" when it can): the Qwen3.8 Flash-Next and Qwen4 families, on a release
+    with the image engine."""
+    e = e or family_of({"cfg": cfg or {}})
+    if e is None or e.get("arch") != "qwen":
+        return "image generation runs beside Qwen3.8 Flash-Next and Qwen4 models"
+    rel = release_of(cfg) if cfg else (release_for(e) or default_release())
+    if rel is None or not (rel / "engine/xestrata-image").is_file():
+        return "the release has no image engine (xestrata-image): run ./install.sh"
+    return ""
+
+
+def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, say=print, progress=None) -> bool:
+    """Add image generation to model `m`: the engine's installer (engine/tools/image/install.py) downloads and checks
+    Qwen-Image-2.1-Turbo (about 20 GB at Q8_0) and writes the config's "images" section; then the image engine is the
+    release's, and VRAM is kept for it on the card."""
+    why = images_supported(m["cfg"])
+    if why:
+        say(f"! {why}")
+        return False
+    if quant not in IMAGE_QUANTS:
+        say(f"! the image model's size is one of {', '.join(IMAGE_QUANTS)}")
+        return False
+    rel = release_of(m["cfg"])
+    py = rel / ".venv/bin/python"
+    cmd = [str(py if py.exists() else sys.executable), str(HERE / "engine/tools/image/install.py"),
+           "--config", str(m["path"]), "--model", "qwen-image-turbo" + ("-uncensored" if uncensored else ""),
+           "--quant", quant, "--gpu", "same", "--gpu-policy", "keep", "--ssd-offload", "on", "--tools", "no",
+           "--sam3-license", "no", "--yes"]
+    if progress:
+        progress("downloading the image model (Qwen-Image-2.1-Turbo)")
+    pr = subprocess.Popen(cmd, cwd=str(HERE / "engine"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          errors="replace")
+    tail = []
+    for line in pr.stdout:
+        line = line.strip()
+        if line:
+            tail = (tail + [line])[-6:]
+            if progress:
+                progress(line[-100:])
+    if pr.wait() != 0:
+        say(f"! image generation was not added: {' / '.join(tail[-2:])}")
+        return False
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    im = cfg.get("images")
+    if not isinstance(im, dict):
+        say("! the image installer wrote no \"images\" section")
+        return False
+    im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": False, "gpu_policy": "keep"})
+    res = arg_of(cfg, "--vram-reserve-mib")
+    if not (res and res.isdigit() and int(res) >= IMAGE_RESERVE_MIB):
+        set_arg(cfg, "--vram-reserve-mib", str(IMAGE_RESERVE_MIB))
+    cfg["vram_elastic"] = False
+    path.write_text(json.dumps(cfg, indent=2))
+    m["cfg"] = cfg
+    say(f"image generation added to {m['id']} ({im.get('model_name', 'qwen-image')}, {quant})")
+    return True
+
+
+def images_off(m: dict) -> None:
+    """Take image generation out of model `m`'s config (its files stay) and give the card's VRAM back."""
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    cfg.pop("images", None)
+    cfg.pop("image_models", None)
+    if arg_of(cfg, "--vram-reserve-mib") == str(IMAGE_RESERVE_MIB):
+        set_arg(cfg, "--vram-reserve-mib", "512")
+    path.write_text(json.dumps(cfg, indent=2))
+    m["cfg"] = cfg
 
 
 def previewed(m: dict, p: dict) -> dict:
@@ -2753,2383 +2892,13 @@ def xpu_line(c: dict) -> str:
 
 # ------------------------------------------------------------------ the terminal UI
 def tui() -> int:
-    """The terminal UI (standard library curses only: the system python3 and the release venvs have no Textual).
+    """The terminal interface: the xpuway_tui package beside this file (sidebar of sections, the model catalog with
+    fit badges, the setup wizard, live monitoring).  It calls back into this module for everything it does."""
+    sys.path.insert(0, str(HERE))
+    from xpuway_tui import app
+    return app.run(sys.modules[__name__])
 
-    Every screen has the same frame: a tinted header bar (the XPUWAY mark, the views as tabs, the server's state on the
-    right), the content in rounded panels, an info panel about the row under the cursor, a status line (the last
-    message on the left, a running job with a spinner on the right) and a tinted bar of key hints.  ? opens a help
-    pop-up with every key of the current screen.  The full-screen pages (a model's settings, the setup, the sizes on
-    Hugging Face) replace the tabs with a breadcrumb; Esc leaves them.  Pop-ups (confirm, a name) are centred boxes."""
-    import curses
-    import locale
-    import textwrap
 
-    locale.setlocale(locale.LC_ALL, "")
-    uni = os.environ.get("TERM") != "dumb" and "utf" in (locale.getpreferredencoding(False) or "").lower()
-
-    class G:   # the glyphs, with plain fallbacks where the terminal has no Unicode
-        bar, rule, updown, lr = ("▌", "─", "↑↓", "←→") if uni else (">", "-", "Up/Down", "Left/Right")
-        dot, full, empty, run, off, dots = ("·", "█", "░", "●", "○", "…") if uni else ("-", "#", ".", "*", "o", "...")
-        corners = "╭╮╰╯─│" if uni else "++++-|"
-        lt, gt, done, mark = ("‹", "›", "✓", "◆") if uni else ("<", ">", "v", "*")
-        spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if uni else "|/-\\"
-        track, thumb = ("│", "┃") if uni else ("|", "#")
-        plus, models, down, warn = ("+", "≡", "↓", "!") if uni else ("+", "=", "v", "!")
-        spark = "▁▂▃▄▅▆▇█" if uni else "_.-~=+*#"
-
-    LT, GT = G.lt, G.gt
-    VIEWS = (("home", "Home"), ("models", "Models"), ("xpus", "XPUs"), ("log", "Log"))
-
-    # Each view's keys: (key, short label for the hint bar, what it does for the help pop-up).
-    KEYS = {
-        "home": [("↑↓", "move", "Choose a preset."),
-                 ("Enter", "start", "Write the preset's settings into its model's config and start it (a server on "
-                  "the same cards is stopped first; you confirm)."),
-                 ("a", "apply", "Only write the preset's settings into its model's config; nothing starts."),
-                 ("e", "edit", "Change the preset: port, aliases, access, cards, context, concurrency, vision and "
-                  "video, with a recommendation for this host. Its model's config is not touched."),
-                 ("x", "delete", "Delete the preset (the model's config is not touched).")],
-        "models": [("↑↓", "move", "Choose a config (configs/<id>.json); the configs that share downloaded weights "
-                    "are listed together."),
-                   ("Enter", "start", "Start the config under the cursor as it is; a server on the same cards is "
-                    "stopped first, one on another card keeps running (you confirm)."),
-                   ("e", "settings", "Port, aliases, access, cards, context, concurrency, vision and video, with a "
-                    "recommendation for this host."),
-                   ("p", "save preset", "Save the config's settings, as they are, as a preset (it shows on Home)."),
-                   ("d", "download", "The other sizes of its family on Hugging Face, what fits here, and get one."),
-                   ("x", "remove", "Remove the config, and if you choose, its downloaded files (never ones another "
-                    "config uses).")],
-        "xpus": [("↑↓", "move", "Choose a card; the panel below shows its details."),
-                 ("g", "Grafana", f"Open the Grafana dashboards ({GRAFANA_URL}).")],
-        "log": [("l", "next server", "Show the next running server's log."),
-                ("PgUp/PgDn", "scroll", "Scroll the server's log a page at a time."),
-                ("Home", "oldest", "Jump to the oldest line kept."),
-                ("End", "follow", "Follow the newest lines again.")],
-    }
-    GLOBAL_KEYS = [("1-4 Tab ←→", "Switch views."),
-                   ("n", "New setup: family, variation, size (downloaded when it is not here), serving, vision, "
-                    "access; it ends in a preset."),
-                   ("s", "Stop a server (with several, you choose which; the cursor starts on Keep)."),
-                   ("r", "Refresh the server's state and the cards now."),
-                   ("Esc", "Back to Home, or out of a page or pop-up."), ("t", "Change the theme (synthwave / strata)."),
-                   ("?", "This help."), ("q", "Quit (asks first while a job runs; a download resumes next time).")]
-    ABOUT = {
-        "home": "Home: what runs, the cards at a glance, and your presets - a model and how it runs, under a name "
-                f"({PRESETS}/NAME.json). Starting one writes its settings into the model's config first. n makes a "
-                "new one with the setup; p on a config in Models saves one as it is.",
-        "models": "Models: every config in configs/ - downloaded weights and how to run them; the configs that share "
-                  "weights are listed together. Start one as it is, change its settings, save it as a preset, get "
-                  "another size, or remove it.",
-        "xpus": "XPUs: every Intel card - load (all engines), VRAM, temperature, power, clock and the model layers it "
-                "holds. From XPU Manager (xpumd) when it answers, else from sysfs and xpu-smi.",
-        "log": f"Log: each server's output ({STATE}/server-<model>.log), newest at the bottom; l shows the next server's.",
-        "settings": "Settings: how clients reach this model and how much it serves at once - for a config (Models, "
-                    "e) or a preset (Home, e). Nothing is written until Save; a running model takes a config's "
-                    "settings at its next start, a preset's when the preset is started or applied.",
-        "wizard": "Setup: family > variation > size > serving > vision > access > finish. A size that is not on this "
-                  "machine is downloaded from Hugging Face, checked against its sha256, packed and given a config as "
-                  "part of the setup (resumable).",
-        "sizes": "Download: the sizes a variation offers on Hugging Face, how much memory each holds, whether it "
-                 "fits this host, and the recommended context x concurrency. Enter gets one.",
-    }
-    PAGE_KEYS = {
-        "settings": [("↑↓", "move", "Choose a setting."), ("←→", "change", "Change a value with arrows."),
-                     ("Enter", "edit / take", "Type a value, take the recommendation, or press a button."),
-                     ("Esc", "back", "Leave without saving.")],
-        "wizard": [("↑↓", "move", "Choose a row."), ("←→", "change", "Change a value with arrows."),
-                   ("Enter", "take / next", "Take the row, type a value, or go on."),
-                   ("Esc", "step back", "One step back; on the first step it leaves the setup.")],
-        "sizes": [("↑↓", "move", "Choose a size."), ("←→", "family", "The previous or next variation."),
-                  ("Enter", "get", "Download and prepare it (or give downloaded files a config)."),
-                  ("r", "reload", "Ask Hugging Face again."), ("Esc", "back", "Leave this page.")],
-    }
-
-    msgs: list[tuple[float, str]] = []
-    busy = {"on": None}
-    lock = threading.Lock()
-    cache = {"t": 0.0, "snaps": [], "logs": [], "xpu": ("", []),
-             "kick": threading.Event()}
-    hist: dict = {}   # card index -> [(load %, power W)], the last 8 minutes at the 2 s poll
-
-    def say(s: str):
-        with lock:
-            msgs.append((time.monotonic(), s))
-            del msgs[:-50]
-
-    def poll():   # the server's state every 2 s, off the drawing thread (its HTTP calls can take seconds)
-        while True:
-            try:
-                snaps = snapshots()
-                xpu, shown = xpus(stages_of(snaps)), logs()
-                with lock:
-                    cache.update(t=time.monotonic(), snaps=snaps, xpu=xpu, logs=shown)
-                    for c in xpu[1]:
-                        h_ = hist.setdefault(c["idx"], [])
-                        h_.append((c.get("busy"), c.get("power")))
-                        del h_[:-240]
-            except Exception as e:   # noqa: BLE001 - keep polling
-                say(f"! status: {e}")
-            cache["kick"].wait(2.0)
-            cache["kick"].clear()
-
-    threading.Thread(target=poll, daemon=True).start()
-
-    def in_background(label, fn, *a, then=None):
-        """Run `fn(*a, say=…)` in a worker thread with the label shown while it runs.  `then(ok)` runs when it ends -
-        the setup uses it to continue on the model a download created."""
-        if busy["on"]:
-            say(f"! busy: wait until '{busy['on']}' ends")
-            return
-        busy["on"] = label
-
-        def run():
-            ok = False
-            try:
-                ok = bool(fn(*a, say=say))
-            except Exception as e:   # noqa: BLE001 - say why instead of dying silently behind curses
-                say(f"! {label}: {type(e).__name__}: {e}")
-            finally:
-                busy["on"] = None
-                cache["kick"].set()
-                with lock:
-                    last = msgs[-1][1] if msgs else ""
-                notify(last if last else f"{label}: {'done' if ok else 'failed'}", ok)
-            if then:
-                try:
-                    then(ok)
-                except Exception as e:   # noqa: BLE001 - a finished job must not break the UI
-                    say(f"! {label}: {e}")
-        threading.Thread(target=run, daemon=True).start()
-
-    def num(v) -> bool:
-        return isinstance(v, (int, float))
-
-    def main(scr):
-        curses.curs_set(0)
-        curses.use_default_colors()
-        rich = curses.has_colors() and curses.COLORS >= 256
-        # xterm-256 indexes.  synthwave: deep navy panel, icy text, periwinkle muted, neon cyan and hot pink accents,
-        # a sunset warning, a purple selection glow, bars that run cyan -> blue -> violet -> pink.  strata: the Strata
-        # Monitor's colours (panel #161a1d, text #eef1f3, muted #8e979f, accent #34d399).
-        THEMES = {
-            "synthwave": dict(panel=17, fg=195, mute=111, accent=51, accent2=213, warn=215, bad=204, sel=54, rule=61,
-                              grad=(51, 45, 39, 33, 63, 99, 135, 171, 207, 213)),
-            "strata": dict(panel=234, fg=255, mute=246, accent=78, accent2=78, warn=221, bad=210, sel=236, rule=238,
-                           grad=(78,)),
-        }
-        names = ("fg", "mute", "accent", "warn", "bad", "rule", "accent2")
-        pal: dict = {}
-        sel_pal: dict = {}
-        grad: list = []
-        theme_file = STATE / "theme"
-        try:
-            theme = {"name": os.environ.get("XPUWAY_THEME") or theme_file.read_text().strip()}
-        except OSError:
-            theme = {"name": "synthwave"}
-        if theme["name"] not in THEMES:
-            theme["name"] = "synthwave"
-
-        def apply_theme(name: str) -> None:
-            T = THEMES[name]
-            if rich:
-                cols = [T[n] for n in names]
-                panel, sel = T["panel"], T["sel"]
-            else:   # 8 colours
-                cols = [-1, -1, curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_RED, -1, curses.COLOR_MAGENTA]
-                panel = sel = -1
-            for i, c in enumerate(cols):
-                curses.init_pair(1 + i, c, panel)
-                curses.init_pair(11 + i, c, sel)
-            gl = T["grad"] if rich else (curses.COLOR_CYAN, curses.COLOR_BLUE, curses.COLOR_MAGENTA)
-            for i, c in enumerate(gl):
-                curses.init_pair(31 + i, c, panel)
-                curses.init_pair(51 + i, c, sel)
-            pal.clear()
-            pal.update({n: curses.color_pair(1 + i) for i, n in enumerate(names)})
-            sel_pal.clear()
-            sel_pal.update({n: curses.color_pair(11 + i) for i, n in enumerate(names)})
-            grad[:] = [(curses.color_pair(31 + i), curses.color_pair(51 + i)) for i in range(len(gl))]
-            if not rich:   # dim stands for muted, reverse for the selection tint
-                for d in (pal, sel_pal):
-                    d["mute"] |= curses.A_DIM
-                    d["rule"] |= curses.A_DIM
-                for k in sel_pal:
-                    sel_pal[k] |= curses.A_REVERSE
-            scr.bkgd(" ", pal["fg"])
-
-        apply_theme(theme["name"])
-
-        def A(name: str, sel: bool = False, bold: bool = False) -> int:
-            return (sel_pal if sel else pal)[name] | (curses.A_BOLD if bold else 0)
-
-        def next_theme() -> None:
-            order = list(THEMES)
-            theme["name"] = order[(order.index(theme["name"]) + 1) % len(order)]
-            apply_theme(theme["name"])
-            try:
-                STATE.mkdir(parents=True, exist_ok=True)
-                theme_file.write_text(theme["name"])
-            except OSError:
-                pass
-            st["message"] = f"theme: {theme['name']}"
-
-        scr.timeout(250)
-        st = {"view": "home", "sel": 0, "top": 0, "xsel": 0, "log_back": 0, "log_n": 0, "message": "", "modal": None,
-              "settings": None, "sizes": None, "quit": False, "wizard": None, "prompt": None,
-              "hsel": 0, "htop": 0, "help": False}
-
-        # ------------------------------------------------------------ drawing primitives
-        def put(y, x, s, attr=0):
-            h, w = scr.getmaxyx()
-            if 0 <= y < h and 0 <= x < w - 1:
-                try:
-                    scr.addnstr(y, x, s, w - 1 - x, attr)
-                except curses.error:
-                    pass
-
-        def fill(y, x, n, attr):
-            if n > 0:
-                put(y, x, " " * n, attr)
-
-        def clip(text: str, width: int) -> str:
-            """`text` in a column of `width` cells: cut with an ellipsis and a space so it never runs into the next."""
-            if not width:
-                return text
-            return text.ljust(width) if len(text) < width else text[:max(0, width - 2)] + G.dots[0] + " "
-
-        def cut(text: str, width: int) -> str:
-            return text if len(text) <= width else text[:max(0, width - 1)] + G.dots[0]
-
-        def wrap(text: str, width: int) -> list[str]:
-            out = []
-            for para in text.split("\n"):
-                out += textwrap.wrap(para, max(10, width)) if para.strip() else []
-            return out
-
-        def box(y, x, h, w, title="", colour="rule", solid=False, title_style="accent"):
-            """A rounded panel; `solid` blanks its inside (pop-ups)."""
-            if h < 2 or w < 6:
-                return
-            b = G.corners
-            put(y, x, b[0] + b[4] * (w - 2) + b[1], A(colour))
-            for yy in range(y + 1, y + h - 1):
-                put(yy, x, b[5], A(colour))
-                if solid:
-                    fill(yy, x + 1, w - 2, A("fg"))
-                put(yy, x + w - 1, b[5], A(colour))
-            put(y + h - 1, x, b[2] + b[4] * (w - 2) + b[3], A(colour))
-            if title:
-                put(y, x + 2, f" {cut(title, w - 6)} ", A(title_style, bold=True))
-
-        def bar(frac, width) -> str:
-            frac = max(0.0, min(1.0, frac or 0.0))
-            n = int(round(frac * width))
-            return G.full * n + G.empty * (width - n)
-
-        def gradient(y: int, x: int, txt: str, selected: bool = False) -> None:
-            """A bar's text with its filled cells in the theme's gradient, the empty ones in the rule colour and the
-            rest (the figure after it) plain."""
-            cells = [c for c in txt if c in (G.full, G.empty)]
-            n = max(1, len(cells))
-            j = 0
-            for i, c in enumerate(txt):
-                if c == G.full:
-                    attr = grad[min(len(grad) - 1, j * len(grad) // n)][1 if selected else 0] | curses.A_BOLD
-                    j += 1
-                elif c == G.empty:
-                    attr = A("rule", selected)
-                    j += 1
-                else:
-                    attr = A("fg", selected, selected)
-                put(y, x + i, c, attr)
-
-        def gradient_spark(y: int, x: int, line: str) -> None:
-            """A sparkline, each cell in the gradient colour of its height."""
-            for i, c in enumerate(line):
-                lvl = G.spark.find(c)
-                put(y, x + i, c, grad[min(len(grad) - 1, max(0, lvl) * len(grad) // len(G.spark))][0]
-                    if lvl >= 0 else A("rule"))
-
-        def select_row(y, x0, width):
-            fill(y, x0, width, A("fg", True))
-            put(y, x0, G.bar, A("accent", True, True))
-
-        def menu(y0: int, rows: int, cols: list[tuple[str, int]], items: list[list[tuple[str, str]]], index: int,
-                 top: int, x0: int | None = None, width: int | None = None) -> int:
-            """A column list with a cursor: a muted bold header (when any column has a title), then the rows; the
-            selected row is tinted across with a bar at its left edge.  A scroll track appears when the rows do not
-            fit.  Returns the new top row."""
-            _h, w = scr.getmaxyx()
-            x0 = 1 if x0 is None else x0
-            width = (w - 2 - x0) if width is None else width
-            if rows <= 0:
-                return top
-            right = x0 + width - (2 if len(items) > rows - (1 if any(t for t, _ in cols) else 0) else 0)
-            if any(t for t, _ in cols):
-                x = x0 + 2
-                for title, cw in cols:
-                    if x < right:
-                        put(y0, x, cut(clip(title, cw) if cw else title, right - x), A("mute", bold=True))
-                    x += cw
-                y0 += 1
-                rows -= 1
-            win = max(1, rows)
-            if index < top:
-                top = index
-            if index >= top + win:
-                top = index - win + 1
-            top = max(0, min(top, max(0, len(items) - win)))
-            scroll = len(items) > win
-            right = x0 + width - (2 if scroll else 0)
-            for n, it in enumerate(items[top:top + win]):
-                y, selected = y0 + n, top + n == index
-                if selected:
-                    select_row(y, x0, width - (1 if scroll else 0))
-                x = x0 + 2
-                for k, (text, style) in enumerate(it):
-                    cw = cols[k][1] if k < len(cols) else 0
-                    more = any(t for t, _ in it[k + 1:])
-                    txt = clip(text, cw) if more and cw else cut(text, max(0, right - x))
-                    if x + len(txt) > right:          # never past the panel's edge
-                        txt = cut(txt.rstrip(), max(0, right - x))
-                    if style == "grad":
-                        gradient(y, x, txt, selected)
-                    elif selected:
-                        put(y, x, txt, A(style if style not in ("", "mute") else "fg", True, True))
-                    else:
-                        put(y, x, txt, A(style or "fg"))
-                    x += cw
-                    if x >= right:
-                        break
-            if scroll:   # the scroll track
-                th = max(1, win * win // len(items))
-                ty = (win - th) * top // max(1, len(items) - win)
-                for i in range(win):
-                    put(y0 + i, x0 + width - 1, G.thumb if ty <= i < ty + th else G.track,
-                        A("accent" if ty <= i < ty + th else "rule"))
-            return top
-
-        def form(y0: int, rows: int, items: list[tuple], index: int, lw: int, edit: str | None = None):
-            """Labelled settings: items are (section, label, value, style, kind) with kind "" (a value) or "btn" (a
-            button).  A section's heading is drawn before its first row; a blank section separates the buttons.
-            The selected value becomes the input field while `edit` is set; the terminal cursor goes to its end."""
-            _h, w = scr.getmaxyx()
-            y, last, cur = y0, None, None
-            bx = max([lw] + [len(it[1]) + 6 for it in items if it[4] == "btn"])
-            for i, (sec, label, value, style, kind) in enumerate(items):
-                if sec != last:
-                    if last is not None:
-                        y += 1
-                    if sec.strip():
-                        put(y, 3, sec, A("accent2", bold=True))
-                        y += 1
-                    last = sec
-                if y >= y0 + rows:
-                    break
-                selected = i == index
-                if selected:
-                    select_row(y, 1, w - 3)
-                if kind == "btn":
-                    lab = f"[ {label} ]"
-                    put(y, 3, lab, A("accent" if selected else "fg", selected, True))
-                    put(y, 3 + bx, cut(value, w - 6 - bx), A("mute", selected))
-                else:
-                    put(y, 3, clip(label, lw), A("fg", True, True) if selected else A("mute"))
-                    vx = 3 + lw
-                    if selected and edit is not None:
-                        fill(y, vx - 1, min(w - 3 - vx, max(24, len(edit) + 3)), A("fg"))
-                        put(y, vx, edit, A("fg", False, True))
-                        cur = (y, vx + len(edit))
-                    else:
-                        put(y, vx, cut(value, w - 4 - vx),
-                            A(style if style not in ("", "mute") else "fg", True, True) if selected else A(style or "fg"))
-                y += 1
-            if cur:
-                try:
-                    curses.curs_set(1)
-                    scr.move(*cur)
-                except curses.error:
-                    pass
-            return y
-
-        def info_box(y0: int, rows: int, title: str, entries: list[tuple[str, str, str]], max_lines: int = 7) -> int:
-            """The info panel at the bottom of the content: (label, text, style) lines - a label column when any has
-            one.  Returns the rows left above it."""
-            if not entries or rows < 8:
-                return rows
-            _h, w = scr.getmaxyx()
-            iw = w - 2 - 4
-            lw = max((len(lab) for lab, _t, _s in entries), default=0)
-            lw = lw + 2 if lw else 0
-            lines = []
-            for lab, text, style in entries:
-                for j, ln in enumerate(wrap(text, iw - lw) or [""]):
-                    lines.append((lab if j == 0 else "", ln, style))
-            max_lines = min(max_lines, max(1, rows // 2 - 2))
-            if len(lines) > max_lines:
-                lines = lines[:max_lines]
-                lab, ln, style = lines[-1]
-                lines[-1] = (lab, cut(ln, iw - lw - 2) + " " + G.dots[0], style)
-            bh = len(lines) + 2
-            y = y0 + rows - bh
-            box(y, 1, bh, w - 2, title)
-            for i, (lab, ln, style) in enumerate(lines):
-                if lab:
-                    put(y + 1 + i, 3, lab, A("mute"))
-                put(y + 1 + i, 3 + lw, ln, A(style or "fg"))
-            return rows - bh - 1
-
-        def spinner() -> str:
-            return G.spin[int(time.monotonic() * 8) % len(G.spin)]
-
-        def live() -> list[dict]:
-            with lock:
-                return list(cache["snaps"])
-
-        def live_of(id_) -> dict | None:
-            """The snapshot of the server that runs model `id_`."""
-            return next((sn for sn in live() if sn["running"]["id"] == id_), None)
-
-        def ask_restart(m: dict) -> None:
-            """After a save: offer to restart the model when it runs, saying what that would stop."""
-            if live_of(m["id"]) is None:
-                return
-            plan = start_plan(m)
-            if plan["error"]:
-                say(f"! {m['id']} runs with its old settings; it cannot restart: {plan['error']}")
-                return
-            confirm(f"Restart {m['id']}?", "It runs with its old settings until it restarts. " + plan_words(plan),
-                    [("no", "Later"), ("go", "Restart now")],
-                    lambda key, m=m, ok=[sv["pid"] for sv in plan["stop"]]:
-                    key == "go" and in_background(f"restarting {m['id']}", start, m, ok))
-
-        def server_pill(sel: bool = True) -> tuple[str, str]:
-            snaps = live()
-            if not snaps:
-                return f"{G.off} stopped", "mute"
-            if len(snaps) > 1:
-                ok = all(sn["ready"] for sn in snaps)
-                return (f"{G.run} {len(snaps)} servers {G.dot} " + " ".join(f":{sn['running']['port']}" for sn in snaps) +
-                        f" {G.dot} {'ready' if ok else 'loading'}"), "accent" if ok else "warn"
-            snap = snaps[0]
-            r = snap["running"]
-            return (f"{G.run} {r['id']} {G.dot} {'ready' if snap['ready'] else 'loading'} {G.dot} :{r['port']}",
-                    "accent" if snap["ready"] else "warn")
-
-        def frame(crumb: str | None, hints: list[tuple[str, str, str]]) -> tuple[int, int]:
-            """The shared frame: header bar (tabs, or a breadcrumb on a page), status line and key bar.  Returns the
-            body's first row and its height."""
-            h, w = scr.getmaxyx()
-            fill(0, 0, w - 1, A("fg", True))
-            put(0, 1, f"{G.mark} XPUWAY", A("accent2", True, True))
-            x = 12
-            if crumb is None:
-                for i, (vid, label) in enumerate(VIEWS):
-                    on = vid == st["view"]
-                    if w < 90 and not on:
-                        continue
-                    lab = f" {i + 1} {label} "
-                    if on:
-                        put(0, x, lab, A("accent", False, True))
-                    else:
-                        put(0, x, f" {i + 1}", A("mute", True))
-                        put(0, x + 1 + len(str(i + 1)), f" {label} ", A("fg", True))
-                    x += len(lab) + 1
-            else:
-                put(0, x, cut(crumb, max(10, w - x - 30)), A("fg", True, True))
-                x += min(len(crumb), max(10, w - x - 30)) + 2
-            pill, colour = server_pill()
-            room = w - x - 3
-            if room > 8:
-                pill = cut(pill, room)
-                put(0, w - len(pill) - 2, pill, A(colour, True, True))
-            # the status line: the message on the left, a running job on the right
-            with lock:
-                if st["message"]:
-                    msg, age = st["message"], 0.0
-                elif msgs:
-                    msg, age = msgs[-1][1], time.monotonic() - msgs[-1][0]
-                else:
-                    msg, age = "", 0.0
-            job = f"{spinner()} {busy['on']}" if busy["on"] else ""
-            jw = min(len(job), max(0, w // 2))
-            if job:
-                put(h - 2, w - jw - 2, cut(job, jw), A("warn", bold=True))
-            if msg:
-                bad = msg.startswith("!")
-                text = (G.warn + " " + msg.lstrip("! ").strip()) if bad else msg
-                put(h - 2, 1, cut(text, w - 4 - (jw + 2 if job else 0)),
-                    A("warn" if bad else "mute" if age > 20 else "fg", bold=bad))
-            # the key bar
-            fill(h - 1, 0, w - 1, A("fg", True))
-            tail = [("?", "help"), ("q", "quit")]
-            tw = sum(len(k) + len(l) + 4 for k, l in tail)
-            x = 1
-            for k, label, _long in hints:
-                k = k.replace("↑↓", G.updown).replace("←→", G.lr)
-                if x + len(k) + len(label) + 4 > w - tw - 2:
-                    break
-                put(h - 1, x, k, A("accent", True, True))
-                put(h - 1, x + len(k) + 1, label, A("fg", True))
-                x += len(k) + len(label) + 4
-            x = w - tw - 1
-            for k, label in tail:
-                put(h - 1, x, k, A("accent", True, True))
-                put(h - 1, x + len(k) + 1, label, A("mute", True))
-                x += len(k) + len(label) + 4
-            return 2, max(1, h - 5)
-
-        # ------------------------------------------------------------ pieces the views share
-        def preset_model_safe(p: dict) -> dict | None:
-            try:
-                return preset_model(p)
-            except ValueError:
-                return None
-
-        def preset_line_short(p: dict) -> str:
-            return preset_line({**p, "name": ""}).strip()
-
-        def preset_brief(p: dict) -> str:
-            v = p.get("vision") or "off"
-            return (f"{p.get('model')}  {G.dot}  {fmt_ctx(int(p.get('context') or 4096))} x{preset_par(p)}  "
-                    + (f"{G.dot}  {card_name(p['card']) if p.get('card') else '1 card'}  " if p.get("gpus") == 1
-                       else "") +
-                    f"{G.dot}  {'text only' if v == 'off' else 'images' if v == 'images' else 'images + video'}  {G.dot}  "
-                    f":{p.get('port', DEFAULT_PORT)} {'network' if p.get('network', True) else 'local'}")
-
-        def presets_action(p: dict, m: dict, go: bool) -> None:
-            """A preset: its settings into its model's config, and start it when `go`.  (The flag is not called
-            `start`: that would shadow the module's launcher inside this function - it once did, and the preset's
-            Start died in its thread with "'bool' object is not callable" after writing the config.)"""
-            plan = None
-            if go:
-                try:
-                    plan = start_plan(previewed(m, p))
-                except (ValueError, OSError) as e:
-                    plan = {"error": str(e)}
-                if plan["error"]:
-                    say(f"! preset {p['name']}: {plan['error']}")
-                    return
-
-            def do(key):
-                if key != "go":
-                    return
-                if go and busy["on"]:
-                    say(f"! busy: wait until '{busy['on']}' ends")
-                    return
-                try:
-                    apply_settings(m, p)
-                except (ValueError, OSError) as e:
-                    say(f"! preset {p['name']}: {e}")
-                    return
-                say(f"preset {p['name']} applied to {m['id']} ({preset_line_short(p)})")
-                cache["kick"].set()
-                if go:
-                    in_background(f"starting {m['id']} ({p['name']})", start, m, [sv["pid"] for sv in plan["stop"]])
-            if go:
-                confirm(f"Start preset {p['name']}?", plan_words(plan) +
-                        f"configs/{m['id']}.json gets the preset's settings ({preset_line_short(p)}); loading can "
-                        "take minutes.", [("go", "Start"), ("no", "Cancel")], do)
-            else:
-                confirm(f"Apply preset {p['name']}?", f"configs/{m['id']}.json gets its settings; nothing starts" +
-                        (" (the running model takes them at its next start)." if live_of(m["id"]) else "."),
-                        [("go", "Apply"), ("no", "Cancel")], do)
-
-        def preset_key(p: dict, k) -> bool:
-            """The keys a preset row answers to, on Home and in Presets.  Returns whether `k` was one of them."""
-            enter = k in (10, 13, curses.KEY_ENTER)
-            if k not in (ord("x"), ord("e"), ord("a")) and not enter:
-                return False
-            if p.get("error"):
-                st["message"] = f"! presets/{p['name']}.json cannot be read: {p['error']}"
-                if k == ord("x"):
-                    confirm(f"Delete preset {p['name']}?", f"presets/{p['name']}.json cannot be read; it is removed.",
-                            [("go", "Delete"), ("no", "Keep it")],
-                            lambda key, n=p["name"]: key == "go" and (delete_preset(n), say(f"preset {n} deleted")),
-                            index=1)
-                return True
-            if k == ord("x"):
-                confirm(f"Delete preset {p['name']}?", f"presets/{p['name']}.json is removed; the model's config is "
-                        "not touched.", [("go", "Delete"), ("no", "Keep it")],
-                        lambda key, n=p["name"]: key == "go" and (delete_preset(n), say(f"preset {n} deleted")),
-                        index=1)
-                return True
-            m = preset_model_safe(p)
-            if m is None:
-                st["message"] = f"! preset {p['name']}: its model {p.get('model')} is not in configs/"
-                return True
-            if k == ord("e"):
-                open_settings(m, p)
-            else:
-                presets_action(p, m, go=enter)
-            return True
-
-        def preset_entries(p: dict) -> list[tuple[str, str, str]]:
-            if p.get("error"):
-                return [("File", f"presets/{p['name']}.json", ""), ("Problem", f"cannot be read: {p['error']}", "bad")]
-            out = [("Model", str(p.get("model")), ""),
-                   ("Serving", f"{fmt_ctx(int(p.get('context') or 4096))} context x {p.get('concurrency', 1)} "
-                               f"request{'s' if int(p.get('concurrency', 1) or 1) > 1 else ''} together", ""),
-                   ("Vision", vision_words(p.get("vision") or "off", p.get("video")), ""),
-                   ("Access", f"port {p.get('port', DEFAULT_PORT)}, "
-                              f"{'on the network' if p.get('network', True) else 'this machine only'}"
-                              + (f"; aliases {', '.join(p['aliases'])}" if p.get("aliases") else ""), "")]
-            if p.get("note"):
-                out.append(("Note", p["note"], "mute"))
-            m = next((x for x in models() if x["id"] == p.get("model") and not x.get("error")), None)
-            if m is None:
-                out.append(("Problem", f"its model {p.get('model')} is not in configs/", "bad"))
-            elif p.get("vision") == "video":
-                note = vision_note(m["cfg"], "video")
-                if note:
-                    out.append(("Video", note.lstrip("! "), "warn"))
-            return out
-
-        def stop_server() -> None:
-            svs = [sn["running"] for sn in live()]
-            if not svs:
-                st["message"] = "no server runs"
-                return
-            keep = ("no", "Keep it running" if len(svs) == 1 else "Keep them running")
-            q = f"Stop {svs[0]['id']}?" if len(svs) == 1 else "Stop which server?"
-            opts = [("go", "Stop the server")] if len(svs) == 1 else \
-                [(str(i), f"Stop {sv['id']} ({cards_words(sv['cards'])}, :{sv['port']})") for i, sv in enumerate(svs)]
-
-            def do(key):
-                if key != "no":
-                    sv = svs[0 if key == "go" else int(key)]
-                    in_background(f"stopping {sv['id']}", stop, sv)
-            confirm(q, "Its server, engine and picture reader end and its cards are freed." +
-                    ("" if len(svs) == 1 else " The others keep running."), opts + [keep], do,
-                    index=len(opts))   # the cursor starts on "Keep": a stray Enter must not stop production
-
-        def xpu_cells(c: dict, bw: int) -> tuple[str, str]:
-            busy_, used, total = c.get("busy"), c.get("mem_used"), c.get("mem_total")
-            mf = used / total if num(used) and total else None
-            load = f"{bar(busy_ / 100, bw)} {busy_:3.0f}%" if num(busy_) else "-"
-            vram = f"{bar(mf, bw)} {used / 2**30:4.1f}/{total / 2**30:.0f}G" if mf is not None else "-"
-            return load, vram
-
-        def temp_style(t) -> str:
-            return "bad" if num(t) and t >= 90 else "warn" if num(t) and t >= 80 else ""
-
-        # ------------------------------------------------------------ Home
-        def home_rows() -> list[dict]:
-            """Home's list: the presets, in the order drawn and keyed."""
-            return [{"kind": "preset", "p": p} for p in presets()]
-
-        def server_brief(snap: dict) -> list[tuple[str, str, str]]:
-            """One of several servers in three lines: its model, where it runs, and its work."""
-            r, sv = snap["running"], snap["st"]
-            local = r["host"] in ("127.0.0.1", "localhost", "::1")
-            work = "/v1/status needs the API key: set XPUWAY_API_KEY" if snap["code"] == 401 else ""
-            if isinstance(sv, dict):
-                act = sv.get("activity") if isinstance(sv.get("activity"), dict) else {}
-                lt = sv.get("last_timings") if isinstance(sv.get("last_timings"), dict) else {}
-                work = f"{act.get('requests', 0)} {G.dot} {act.get('in_flight', 0)} in flight" + \
-                    (f" {G.dot} wrote at {lt['predicted_per_second']:.1f}/s" if num(lt.get("predicted_per_second")) else "")
-            return [("", f"{G.run} {r['id']}" + ("" if snap["ready"] else f" {G.dot} loading{G.dots}"),
-                     "accent" if snap["ready"] else "warn"),
-                    ("Where", f"{cards_words(r['cards'])} {G.dot} :{r['port']} {'local' if local else 'network'} {G.dot} "
-                              f"up {fmt_dur(time.time() - r['since'])}", ""),
-                    ("Requests", work or "-", "")]
-
-        def server_entries() -> list[tuple[str, str, str]]:
-            snaps = live()
-            if len(snaps) > 1:
-                return [x for sn in snaps for x in server_brief(sn)]
-            snap = snaps[0] if snaps else {"running": None}
-            r = snap["running"]
-            if r is None:
-                return [("", f"{G.off} Stopped", "mute"), ("", "", ""),
-                        ("", "Pick a preset below and press Enter,", "mute"), ("", "or press n for a new setup.", "mute")]
-            local = r["host"] in ("127.0.0.1", "localhost", "::1")
-            out = [("", f"{G.run} {'Ready' if snap['ready'] else 'Loading' + G.dots[0]}",
-                    "accent" if snap["ready"] else "warn"),
-                   ("Model", r["id"], "accent2" if r["ours"] else "warn")]
-            if not r["ours"]:
-                out.append(("", f"not an XPUWay config: {r['config']}", "warn"))
-            out.append(("Endpoint", f"{r['host']}:{r['port']} {G.dot} {'this machine only' if local else 'network'}", ""))
-            out.append(("Cards", cards_words(r["cards"]), ""))
-            out.append(("Uptime", f"{fmt_dur(time.time() - r['since'])} {G.dot} pid {r['pid']}", ""))
-            code, sv = snap["code"], snap["st"]
-            if code == 401:
-                out.append(("Status", "/v1/status needs the API key: set XPUWAY_API_KEY", "warn"))
-            elif isinstance(sv, dict):
-                act = sv.get("activity") if isinstance(sv.get("activity"), dict) else {}
-                if act:
-                    last_at = act.get("last_request_at")
-                    out.append(("Requests", f"{act.get('requests', 0)} {G.dot} {act.get('in_flight', 0)} in flight" +
-                                (f" {G.dot} last {fmt_dur(time.time() - last_at)} ago" if num(last_at) else ""), ""))
-                lt = sv.get("last_timings") or {}
-                if isinstance(lt, dict) and lt:
-                    pp, dg = lt.get("prompt_per_second"), lt.get("predicted_per_second")
-                    out.append(("Last", f" {G.dot} ".join(x for x in (
-                        f"read {lt.get('prompt_n')} tok at {pp:.0f}/s" if num(pp) else "",
-                        f"wrote {lt.get('predicted_n')} at {dg:.1f}/s" if num(dg) else "") if x), ""))
-                mach = sv.get("machine") if isinstance(sv.get("machine"), dict) else {}
-                ram = mach.get("ram") if isinstance(mach.get("ram"), dict) else None
-                if ram:
-                    out.append(("RAM", f"{ram.get('used_gib')}/{ram.get('total_gib')} GiB", ""))
-            return out
-
-        def draw_entries(y, x, w, entries, lw=10, limit=99):
-            n = 0
-            for lab, text, style in entries:
-                if n >= limit:
-                    break
-                if lab:
-                    put(y + n, x, lab, A("mute"))
-                put(y + n, x + (lw if lab else 0), cut(text, w - (lw if lab else 0)),
-                    A(style or "fg", bold=not lab and style in ("accent", "warn")))
-                n += 1
-            return n
-
-        def xpu_mini(y, x, w, limit) -> int:
-            with lock:
-                source, cards = cache["xpu"]
-            if not cards:
-                put(y, x, "No Intel card found." if source else "reading the cards" + G.dots, A("mute"))
-                return 1
-            bw = max(4, min(12, (w - 34) // 2))
-            n = 0
-            for c in cards:
-                if n + 2 > limit:
-                    break
-                load, vram = xpu_cells(c, bw)
-                put(y + n, x, f"xpu{c['idx']}", A("accent2", bold=True))
-                put(y + n, x + 6, "load", A("mute"))
-                gradient(y + n, x + 11, load)
-                vx = x + 11 + len(load) + 2
-                if vx + 5 + len(vram) <= x + w:
-                    put(y + n, vx, "vram", A("mute"))
-                    gradient(y + n, vx + 5, vram)
-                t = c.get("temp")
-                bits = [(f"{t:.0f} C" if num(t) else "- C", temp_style(t)),
-                        (f"{c['power']:.0f} W" if num(c.get("power")) else "- W", ""),
-                        (f"{c['freq']:.0f} MHz" if num(c.get("freq")) else "", ""),
-                        (f"layers {c['layers']}" if c.get("layers") else "", "mute")]
-                xx = x + 6
-                for text, style in bits:
-                    if text and xx + len(text) <= x + w:
-                        put(y + n + 1, xx, text, A(style or "fg"))
-                        xx += len(text) + 3
-                if c.get("throttle") or c.get("health"):
-                    put(y + n + 1, xx, cut(G.warn + " " + (c.get("throttle") or c.get("health")), x + w - xx), A("warn"))
-                n += 2
-            return n
-
-        def home_view() -> None:
-            hints = [h for h in KEYS["home"] if h[0] != "↑↓"]
-            y0, rows = frame(None, hints)
-            h, w = scr.getmaxyx()
-            entries = server_entries()
-            with lock:
-                ncards = len(cache["xpu"][1])
-            side = w >= 110
-            top_h = max(len(entries), 2 * max(1, ncards)) + 2 if side else len(entries) + 2
-            if side:
-                lw_ = (w - 2) // 2 - 1
-                box(y0, 1, top_h, lw_, "Servers" if len(live()) > 1 else "Server")
-                draw_entries(y0 + 1, 3, lw_ - 5, entries, limit=top_h - 2)
-                box(y0, 2 + lw_, top_h, w - 3 - lw_, "XPUs")
-                xpu_mini(y0 + 1, 4 + lw_, w - 8 - lw_, top_h - 2)
-                y = y0 + top_h
-            else:
-                box(y0, 1, top_h, w - 2, "Servers" if len(live()) > 1 else "Server")
-                draw_entries(y0 + 1, 3, w - 6, entries)
-                y = y0 + top_h
-                xh = 2 * max(1, ncards) + 2
-                if rows - (y - y0) - xh > 8:
-                    box(y, 1, xh, w - 2, "XPUs")
-                    xpu_mini(y + 1, 3, w - 6, xh - 2)
-                    y += xh
-            # the presets
-            rows_ = home_rows()
-            st["hsel"] = max(0, min(st["hsel"], len(rows_) - 1))
-            on_ids = {sn["running"]["id"] for sn in live()}
-            nw = max(24, min(max([14] + [len(x["p"]["name"]) + 4 for x in rows_]), 30))
-            items = []
-            for row in rows_:
-                p = row["p"]
-                on = not p.get("error") and p.get("model") in on_ids
-                items.append([((G.run + " " if on else "  ") + p["name"], "bad" if p.get("error") else
-                               "accent" if on else "accent2"),
-                              ("cannot be read" if p.get("error") else preset_brief(p),
-                               "bad" if p.get("error") else "mute")])
-            lh = rows - (y - y0)
-            if lh < 4:
-                return
-            box(y, 1, lh, w - 2, f"Presets  {G.dot}  {len(rows_)}" if rows_ else "Presets")
-            if not rows_:
-                put(y + 1, 4, "No presets yet - n walks through a setup and saves one; p on a config in Models saves "
-                              "it as it is.", A("mute"))
-                return
-            st["htop"] = menu(y + 1, lh - 2, [("", nw), ("", 0)], items, st["hsel"], st["htop"], x0=2, width=w - 4)
-
-        def home_key(k) -> None:
-            rows_ = home_rows()
-            if not rows_:
-                return
-            i = max(0, min(st["hsel"], len(rows_) - 1))
-            if k in (curses.KEY_UP, ord("k")):
-                st["hsel"] = (i - 1) % len(rows_)
-            elif k in (curses.KEY_DOWN, ord("j")):
-                st["hsel"] = (i + 1) % len(rows_)
-            elif k == curses.KEY_HOME:
-                st["hsel"] = 0
-            elif k == curses.KEY_END:
-                st["hsel"] = len(rows_) - 1
-            else:
-                preset_key(rows_[i]["p"], k)
-
-        # ------------------------------------------------------------ Models
-        def model_entries(m: dict) -> list[tuple[str, str, str]]:
-            cfg = m["cfg"]
-            if m.get("error"):
-                return [("Config", f"configs/{m['id']}.json", ""), ("Problem", f"cannot be read: {m['error']}", "bad")]
-            xp = cfg.get("xpuway") or {}
-            rel = release_of(cfg) if cfg.get("exe") else None
-            bi = buildinfo(rel) if rel else {}
-            env = " ".join(f"{k}={v}" for k, v in (xp.get("server_env") or {}).items())
-            out = []
-            if xp.get("description"):
-                out.append(("About", xp["description"], ""))
-            wn = weights_of(cfg)
-            share = sum(1 for x in models() if not x.get("error") and weights_of(x["cfg"]) == wn)
-            wb = weights_bytes(wn) if wn != "?" else None
-            out.append(("Weights", wn + (f" {G.dot} {wb / 1e9:.1f} GB" if wb else f" {G.dot} not on this disk"
-                                          if wn != "?" else "") +
-                        (f" {G.dot} {share} configs run them" if share > 1 else ""), "" if wb or wn == "?" else "warn"))
-            out += [("Model", str(cfg.get("model_name", "?")), ""),
-                    ("Release", f"{rel.name if rel else '?'} {G.dot} engine {bi.get('engine', '?')[:12]}", ""),
-                    ("Serves", f"{host_of(cfg)}:{port_of(cfg)} {G.dot} aliases "
-                               f"{', '.join(cfg.get('aliases') or []) or 'none'}", "")]
-            if env:
-                out.append(("Server env", env, "mute"))
-            return out
-
-        def models_view(ms: list[dict]) -> None:
-            _h, w = scr.getmaxyx()
-            m = ms[st["sel"]] if ms else None
-            y0, rows = frame(None, [h for h in KEYS["models"] if h[0] != "↑↓"])
-            if not ms:
-                box(y0, 1, 5, w - 2, "Models")
-                put(y0 + 2, 4, f"No models yet. n walks through a setup (it downloads one), d lists the sizes on "
-                               f"Hugging Face, or put a config in {CONFIGS}/", A("warn"))
-                return
-            rows = info_box(y0, rows, m["id"], model_entries(m))
-            wns = [weights_of(x["cfg"]) if not x.get("error") else "" for x in ms]
-            ww = min(max(10, max(len(n) for n in wns) + 2), 34 if w >= 150 else 24)
-            idw = min(max(24, max(len(x["id"]) for x in ms) + 2), max(24, w - 64 - ww))
-            cols = [("Weights", ww), ("Config", idw), ("State", 11), ("Cards", 13), ("Context", 11), ("Vision", 9),
-                    ("Access", 0)]
-            items = []
-            for j, x in enumerate(ms):
-                cfg = x["cfg"]
-                wn_ = wns[j] if len(wns[j]) <= ww - 2 else wns[j][:(ww - 3) // 2] + G.dots[0] + wns[j][-((ww - 4) // 2):]
-                wcell = (wn_, "accent2") if j == 0 or wns[j] != wns[j - 1] else ("", "")   # the end keeps the quant
-                if x.get("error"):
-                    items.append([wcell, (x["id"], "bad"), ("broken", "bad"), ("", ""), ("", ""), ("", ""), ("", "")])
-                    continue
-                snap = live_of(x["id"])
-                on = snap is not None
-                state = (f"{G.run} ready" if snap["ready"] else f"{G.run} loading") if on else ""
-                vm = vision_mode(cfg)
-                items.append([wcell, (x["id"], "accent" if on else ""),
-                              (state, "accent" if on and snap["ready"] else "warn" if on else ""),
-                              (cards_words(snap["running"]["cards"] if on else cards_of(cfg)), "" if on else "mute"),
-                              (f"{fmt_ctx(ctx_of(cfg))} x{par_words(cfg)}", "accent2"),
-                              ({"off": "-", "images": "images", "video": "video"}[vm], "mute" if vm == "off" else ""),
-                              (f":{port_of(cfg)} {'network' if network_of(cfg) else 'local'}", "")])
-            nw_ = len({n for n in wns if n})
-            box(y0, 1, rows, w - 2, f"Models  {G.dot}  {len(ms)} configs  {G.dot}  {nw_} weights")
-            st["top"] = menu(y0 + 1, rows - 2, cols, items, st["sel"], st["top"], x0=2, width=w - 4)
-
-        def models_key(k, ms: list[dict]) -> None:
-            if not ms:
-                if k == ord("d"):
-                    open_sizes(0)
-                return
-            m = ms[st["sel"]]
-            if k in (curses.KEY_UP, ord("k")):
-                st["sel"] = (st["sel"] - 1) % len(ms)
-            elif k in (curses.KEY_DOWN, ord("j")):
-                st["sel"] = (st["sel"] + 1) % len(ms)
-            elif k == curses.KEY_HOME:
-                st["sel"] = 0
-            elif k == curses.KEY_END:
-                st["sel"] = len(ms) - 1
-            elif k == ord("d"):
-                fam = family_of(m) if not m.get("error") else None
-                open_sizes(CATALOG.index(fam) if fam in CATALOG else 0)
-            elif m.get("error") and k in (10, 13, curses.KEY_ENTER, ord("e"), ord("p")):
-                st["message"] = f"! {m['id']}: the config cannot be read"
-            elif k in (10, 13, curses.KEY_ENTER):
-                plan = start_plan(m) if live_of(m["id"]) is None else None
-                if plan is None:
-                    st["message"] = f"{m['id']} already runs"
-                elif plan["error"]:
-                    say(f"! {m['id']}: {plan['error']}")
-                else:
-                    detail = plan_words(plan) + \
-                             f"It serves on {host_of(m['cfg'])}:{port_of(m['cfg'])}; loading can take minutes."
-                    confirm(f"Start {m['id']}?", detail, [("go", "Start"), ("no", "Cancel")],
-                            lambda key, m=m, ok=[sv["pid"] for sv in plan["stop"]]:
-                            key == "go" and in_background(f"starting {m['id']}", start, m, ok))
-            elif k == ord("e"):
-                open_settings(m)
-            elif k == ord("p"):
-                def keep(name, m=m):
-                    try:
-                        save_preset(name, preset_of(m))
-                    except (ValueError, OSError) as e:
-                        return str(e)
-                    say(f"preset {name} saved: {preset_line({**preset_of(m), 'name': name})}")
-                    return None
-                ask_text(f"Save {m['id']} as a preset", "Its settings as they are in its config: context, "
-                         "concurrency, vision, port, access, aliases. The name: letters, digits, . _ - (the same name "
-                         "replaces that preset).", "", keep, allowed=lambda c: c.isalnum() or c in "._-")
-            elif k == ord("x"):
-                if live_of(m["id"]) is not None:
-                    st["message"] = f"! {m['id']} is running: stop it first (s)"
-                    return
-                plan = removal_plan(m)
-                opts = ([("files", f"Remove it and delete its files ({plan['bytes'] / 1e9:.1f} GB)")]
-                        if plan["files"] else []) + [("config", "Remove it, keep the files"), ("no", "Cancel")]
-
-                def gone(key, m=m):
-                    if key in ("files", "config"):
-                        in_background(f"removing {m['id']}", remove_model, m, key == "files",
-                                      then=lambda ok: st.update(sel=0))
-                confirm(f"Remove {m['id']}?", plan_text(m, plan), opts, gone, index=len(opts) - 1)
-
-        # ------------------------------------------------------------ XPUs
-        def xpus_view() -> None:
-            with lock:
-                source, cards = cache["xpu"]
-            st["xsel"] = max(0, min(st["xsel"], len(cards) - 1))
-            c = cards[st["xsel"]] if cards else None
-            _h, w = scr.getmaxyx()
-            y0, rows = frame(None, [h for h in KEYS["xpus"] if h[0] != "↑↓"])
-            if not cards:
-                box(y0, 1, 5, w - 2, "XPUs")
-                put(y0 + 2, 4, "No Intel card found (xe or i915 driver)." if source else "reading the cards" + G.dots,
-                    A("mute"))
-                return
-
-            def pct(k):
-                return f"{c[k]:.0f}%" if num(c.get(k)) else None
-            ent = [("Device", f"{c.get('name', '?')} at {c['pci']}", "")]
-            if c.get("link"):
-                ent.append(("PCIe", c["link"], ""))
-            eng = [f"{k} {pct(k)}" for k in ("compute", "copy", "media") if pct(k)]
-            if eng:
-                ent.append(("Engines", f" {G.dot} ".join(eng), ""))
-            vb = [x for x in (pct("mem_bw") and f"bandwidth {pct('mem_bw')}",
-                              num(c.get("mem_temp")) and f"{c['mem_temp']:.0f} C") if x]
-            if vb:
-                ent.append(("VRAM", f" {G.dot} ".join(vb), ""))
-            names = [sn["running"]["id"] for sn in live() if c["pci"] in sn["running"]["cards"]]
-            if names:
-                ent.append(("Model", ", ".join(names), "accent2"))
-            if c.get("procs"):
-                ent.append(("Used by", ", ".join(c["procs"]), ""))
-            if c.get("throttle"):
-                ent.append(("Throttled", c["throttle"], "warn"))
-            if c.get("health"):
-                ent.append(("Health", c["health"], "warn"))
-            ent.append(("Source", "XPU Manager (xpumd)" if source == "xpumd" else
-                        f"sysfs + xpu-smi (no xpumd at {XPUMD_URL})", "mute"))
-            rows = info_box(y0, rows, f"xpu{c['idx']}", ent)
-            bw = 10 if w >= 116 else 6 if w >= 100 else 4
-            cols = [("Card", 18), ("Load", bw + 7), ("VRAM", bw + 13), ("Temp", 7), ("Power", 7), ("Clock MHz", 12),
-                    ("Layers", 0)]
-            items = []
-            for x in cards:
-                load, vram = xpu_cells(x, bw)
-                t = x.get("temp")
-                items.append([
-                    (f"xpu{x['idx']} {x.get('name', '?')}", "warn" if x.get("throttle") or x.get("health") else ""),
-                    (load, "grad"), (vram, "grad"),
-                    (f"{t:.0f} C" if num(t) else "-", temp_style(t)),
-                    (f"{x['power']:.0f} W" if num(x.get("power")) else "-", ""),
-                    (f"{x['freq']:.0f}/{x['freq_max']:.0f}" if num(x.get("freq")) and num(x.get("freq_max")) else "-",
-                     ""),
-                    (x.get("layers") or "-", "" if x.get("layers") else "mute")])
-            title = f"XPUs  {G.dot}  {len(cards)} card{'s' if len(cards) != 1 else ''}"
-            if len(cards) > 1:
-                tot_p = sum(x["power"] for x in cards if num(x.get("power")))
-                tot_u = sum(x["mem_used"] for x in cards if num(x.get("mem_used")))
-                tot_t = sum(x["mem_total"] for x in cards if num(x.get("mem_total")))
-                title += f"  {G.dot}  VRAM {tot_u / 2**30:.1f}/{tot_t / 2**30:.0f} GiB  {G.dot}  {tot_p:.0f} W"
-            bh = min(rows, len(items) + 3)
-            box(y0, 1, bh, w - 2, title)
-            menu(y0 + 1, bh - 2, cols, items, st["xsel"], 0, x0=2, width=w - 4)
-            # the history: load and power per card, the newest sample on the right
-            hh = 2 * len(cards) + 2
-            if rows - bh - 1 >= hh:
-                with lock:
-                    hs = {i: list(v) for i, v in hist.items()}
-                sw = max(10, w - 2 - 4 - 22)
-                n = max((len(v) for v in hs.values()), default=0)
-                span = min(n, sw) * 2
-                box(y0 + bh + 1, 1, hh, w - 2, f"History  {G.dot}  last {fmt_dur(span)}" if n else "History")
-                for j, x in enumerate(cards):
-                    v = hs.get(x["idx"], [])[-sw:]
-                    loads = [a for a, _p in v]
-                    pows = [p_ for _a, p_ in v]
-                    pmax = max([p_ for p_ in pows if num(p_)] + [150.0])   # a 150 W floor: idle stays low
-                    for r_, (lab, vals, top_, unit) in enumerate((("load", loads, 100.0, "%"),
-                                                                   ("power", pows, pmax, " W"))):
-                        y = y0 + bh + 2 + 2 * j + r_
-                        put(y, 3, f"xpu{x['idx']}" if r_ == 0 else "", A("accent2", bold=True))
-                        put(y, 9, lab, A("mute"))
-                        line = "".join(G.spark[min(len(G.spark) - 1, int(max(0.0, a) / top_ * len(G.spark)))]
-                                       if num(a) else " " for a in vals)
-                        gradient_spark(y, 16 + sw - len(line), line)
-                        last_ = next((a for a in reversed(vals) if num(a)), None)
-                        if last_ is not None:
-                            put(y, 17 + sw, f"{last_:.0f}{unit}", A("fg"))
-
-        def xpus_key(k) -> None:
-            n = max(1, len(cache["xpu"][1]))
-            if k in (curses.KEY_UP, ord("k")):
-                st["xsel"] = (st["xsel"] - 1) % n
-            elif k in (curses.KEY_DOWN, ord("j")):
-                st["xsel"] = (st["xsel"] + 1) % n
-            elif k == ord("g"):
-                try:
-                    subprocess.Popen(["xdg-open", GRAFANA_URL], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     start_new_session=True)
-                    st["message"] = f"opening {GRAFANA_URL}"
-                except OSError:
-                    st["message"] = f"! Grafana: open {GRAFANA_URL} in a browser"
-
-        # ------------------------------------------------------------ Log
-        def log_view() -> None:
-            _h, w = scr.getmaxyx()
-            y0, rows = frame(None, KEYS["log"])
-            inner = rows - 2
-            with lock:
-                shown_logs = list(cache["logs"])
-            name, path = shown_logs[st["log_n"] % len(shown_logs)] if shown_logs else ("", LOG)
-            lines = log_tail(inner + st["log_back"], path)
-            st["log_back"] = max(0, min(st["log_back"], len(lines) - inner))
-            where = "following" if st["log_back"] == 0 else f"{st['log_back']} lines back {G.dot} End follows"
-            box(y0, 1, rows, w - 2, (f"{name} ({st['log_n'] % len(shown_logs) + 1} of {len(shown_logs)})"
-                                    if len(shown_logs) > 1 else name or "Log") + f"  {G.dot}  {where}")
-            shown = lines[max(0, len(lines) - inner - st["log_back"]):len(lines) - st["log_back"]]
-            for i, line in enumerate(shown):
-                low = line.lower()
-                put(y0 + 1 + i, 3, cut(line, w - 7), A("bad" if "error" in low or "traceback" in low else
-                                                       "accent" if line.startswith("[xpuway]") else "mute"))
-            if not lines:
-                put(y0 + 2, 4, f"No log yet ({STATE}/server-<model>.log).", A("mute"))
-
-        def log_key(k) -> None:
-            h, _w = scr.getmaxyx()
-            if k == ord("l"):
-                st["log_n"], st["log_back"] = st["log_n"] + 1, 0
-            elif k == curses.KEY_PPAGE:
-                st["log_back"] += max(1, h - 8)
-            elif k == curses.KEY_NPAGE:
-                st["log_back"] = max(0, st["log_back"] - max(1, h - 8))
-            elif k == curses.KEY_END:
-                st["log_back"] = 0
-            elif k == curses.KEY_HOME:
-                st["log_back"] = 10 ** 6
-
-        # ------------------------------------------------------------ a model's settings (page)
-        ROWS = ("Port", "Aliases", "Access", "GPUs", "Card", "Context", "Concurrency", "Recommended", "Vision", "Save",
-                "Back")
-        VIDEO_ROWS = ("Frame rate", "Max frames", "Frame size")
-        VIDEO_FIELD = {"Frame rate": ("fps", VIDEO_FPS), "Max frames": ("max_frames", VIDEO_FRAMES),
-                       "Frame size": ("frame_tokens", VIDEO_TOKENS)}
-        SECTION = {"Port": "Connection", "Aliases": "Connection", "Access": "Connection", "GPUs": "Capacity", "Card": "Capacity",
-                   "Context": "Capacity",
-                   "Concurrency": "Capacity", "Recommended": "Capacity", "Vision": "Input", "Frame rate": "Input",
-                   "Max frames": "Input", "Frame size": "Input", "Save": " ", "Back": " "}
-
-        def rows_of(s: dict) -> tuple:
-            """The settings page's rows: the video's three only while vision is video."""
-            if s["fields"]["vision"] != "video":
-                return ROWS
-            i = ROWS.index("Vision") + 1
-            return ROWS[:i] + VIDEO_ROWS + ROWS[i:]
-
-        def settings_body(s: dict) -> dict:
-            """The page's fields as a preset."""
-            f, p0 = s["fields"], s["preset"] or {}
-            cards = {} if s["fixed"] else {
-                **({"gpus": f["gpus"]} if "gpus" in p0 or f["gpus"] != s["gpus0"] else {}),
-                **({"card": f["card"]} if f["gpus"] == 1 and f["card"] and ("card" in p0 or "gpus" in p0 or
-                                                                            f["gpus"] != s["gpus0"] or
-                                                                            f["card"] != s["card0"]) else {})}
-            return {"model": s["base"]["id"], "context": f["ctx"], "concurrency": f["par"], **cards,
-                    "vision": f["vision"],
-                    "video": dict(f["video"]), "port": int(f["port"]), "network": f["network"],
-                    "aliases": [a.strip() for a in f["aliases"].split(",") if a.strip()],
-                    **({"note": s["preset"]["note"]} if s["preset"] and s["preset"].get("note") else {})}
-
-        def vision_note(cfg: dict, mode: str) -> str:
-            """What the vision setting means for this model: why a mode is not offered, and whether this release
-            reads video."""
-            allowed, why = vision_modes(cfg)
-            out = []
-            if why:
-                out.append(why[0].upper() + why[1:] + ".")
-            if mode == "video" and not release_reads_video(cfg):
-                out.append(f"! The release {release_of(cfg).name}'s server reads no video yet: the setting is saved and "
-                           "takes effect with a release that has the video patch.")
-            return " ".join(out)
-
-        def frame_tokens_real(cfg: dict, tokens: int) -> int:
-            """A frame's image tokens: the GPU reader reads every picture at its floor (1024) or more."""
-            v = vision_section(cfg) or {}
-            floor = v.get("min_tokens") if isinstance(v.get("min_tokens"), int) else (1024 if v.get("gpu") else 0)
-            return max(tokens, floor)
-
-        def settings_fit(s: dict) -> dict | None:
-            if s["need"] is None:
-                return None
-            return fit_mem(s["need"], host_for(s["host"], s["fields"]["gpus"]), s["fields"]["ctx"], s["fields"]["par"])
-
-        def rec_for(need: dict | None, host: dict, f: dict) -> tuple[int, int]:
-            return recommend(need, host_for(host, f["gpus"])) if need else (f["ctx"], f["par"])
-
-        def gpus_row(cfg: dict, need: dict | None, host: dict, f: dict) -> tuple[str, str]:
-            """The GPUs row's value and style: the cards, and whether one would do."""
-            choices, _why = gpu_choices(cfg, need, host)
-            n = gpus_words(f["gpus"])
-            if f["gpus"] not in choices:
-                return f"{LT} {n} {GT}   does not fit any more", "bad"
-            if len(choices) == 1:
-                return n + ("" if choices == [1] else "   (1 card is not offered: see below)"), "mute"
-            err = gpus_error(cfg, need, host, 1, f["ctx"], f["par"])
-            if f["gpus"] == 1:
-                return f"{LT} {n} {GT}   " + ("the first card; the others stay free" if not err else
-                                               "too big for one card: lower these"), "bad" if err else ""
-            return f"{LT} {n} {GT}   " + ("1 card would fit too" if not err else
-                                           "1 card would fit with less context or concurrency"), ""
-
-        def gpus_step(cfg: dict, need: dict | None, host: dict, f: dict) -> None:
-            choices = gpu_choices(cfg, need, host)[0]
-            f["gpus"] = next((c for c in choices if c != f["gpus"]), f["gpus"])
-
-        def card_row(m: dict | None, f: dict) -> tuple[str, str]:
-            """The Card row's value and style: the card, its link, its free VRAM and who uses it."""
-            if f["gpus"] != 1:
-                return "every card its layer split names", "mute"
-            with lock:
-                c = next((x for x in cache["xpu"][1] if x["pci"] == f["card"]), None)
-            if c is None:
-                return f"{LT} {card_name(f['card'] or '?')} {GT}", "" if f["card"] and not card_error(f["card"]) else "bad"
-            free = f"{(c['mem_total'] - c['mem_used']) / GiB:.1f} GiB free" \
-                if num(c.get("mem_total")) and num(c.get("mem_used")) else ""
-            by = [sn["running"]["id"] for sn in live() if f["card"] in sn["running"]["cards"]]
-            other = [x for x in by if m is None or x != m["id"]]
-            bits = [f["card"][5:], (c.get("link") or "").split(" (")[0], free,
-                    f"used by {', '.join(other)}" if other else "it runs here now" if by else ""]
-            return f"{LT} {card_name(f['card'])} {GT}   " + f" {G.dot} ".join(x for x in bits if x), \
-                "warn" if other else ""
-
-        def card_step(f: dict, d: int) -> None:
-            have = [p for p, _ in _intel_cards()]
-            if f["gpus"] == 1 and have:
-                f["card"] = have[(have.index(f["card"]) + d) % len(have)] if f["card"] in have else have[0]
-
-        def fixed_cards(cfg: dict) -> bool:
-            """Whether the config itself names its cards (replicas, card groups) though it has no layer split: the
-            GPUs and Card settings do not apply, and a save must never pin it to one card."""
-            return gpus_of(cfg) == 1 and len(cards_of(cfg)) > 1 and \
-                any(cfg.get(k) for k in ("split_pci", "gpu", "replicas", "images", "split_serve"))
-
-        def first_card(cfg: dict) -> str | None:
-            """The card a config is on, or its first when it is on several."""
-            return one_card_of(cfg) or next(iter(cards_of(cfg)), None)
-
-        CARD_HELP = ("Which card a one-card model runs on. Left/Right change it. It is kept by PCI address, so the engine "
-                     "starts on that card or not at all. Starting it stops a server that uses the same card; one on "
-                     "another card keeps running, on a port of its own. A model bigger than its card reads prompts "
-                     "faster on the wider PCIe link.")
-
-        def gpus_explain(cfg: dict, need: dict | None, host: dict, f: dict) -> str:
-            choices, why = gpu_choices(cfg, need, host)
-            if len(choices) == 1:
-                return why[0].upper() + why[1:] + "."
-            err = gpus_error(cfg, need, host, 1, f["ctx"], f["par"])
-            return (("! " + err + ". " if err else "") +
-                    "Left/Right change it. One card: the experts it cannot hold are page-locked in RAM, and the "
-                    f"conversation cache is at most {ONE_CONV_MIB // 1024} GiB; going back restores the settings for "
-                    "all cards. The fit is an estimate: only Swift 1.5 IQ3_XXS was measured on one card (1 request, "
-                    "64K and 128K, text only).")
-
-        def host_words(host: dict, need: dict | None) -> str:
-            return (f"{'One card' if host.get('one_card') else 'This host: ' + str(host['cards']) + ' XPUs'}, {host['vram'] / GiB:.0f} GiB VRAM + {host['ram'] / GiB:.0f} GiB "
-                    f"RAM; the model holds {need['resident'] / GiB:.1f} GiB (its per-layer table stays on the SSD)."
-                    if need else "")
-
-        def kv_gauge(y: int, ft: dict | None) -> None:
-            if not ft:
-                return
-            _h, w = scr.getmaxyx()
-            bw = max(10, min(40, w - 50))
-            put(y, 3, "KV / VRAM", A("mute"))
-            gradient(y, 17, bar(ft["share"], bw))
-            put(y, 18 + bw, f"{ft['share'] * 100:.0f}%  of VRAM  (up to {KV_SHARE_OK * 100:.0f}% recommended)",
-                A("bad" if ft["tier"] == 3 else "warn" if not ft["ok"] else "mute"))
-
-        def settings_view() -> None:
-            s = st["settings"]
-            m = s["m"]
-            f = s["fields"]
-            ft = settings_fit(s)
-            rc, rp = s["rec"]
-            kvs = (f"KV {ft['kv'] / GiB:.1f} GiB {G.dot} {ft['words']}" + (f" {G.dot} {ft['note']}" if ft["note"] else "")
-                   ) if ft else ""
-            vals = {"Port": f["port"], "Aliases": f["aliases"] or "(none)",
-                    "Access": f"{LT} {'network' if f['network'] else 'local'} {GT}   " +
-                              ("every interface (0.0.0.0)" if f["network"] else "this machine only (127.0.0.1)"),
-                    "GPUs": (cards_words(cards_of(m["cfg"])) + "   set by the config (its replicas or card groups)"
-                             if s["fixed"] else gpus_row(m["cfg"], s["need"], s["host"], f)[0]),
-                    "Card": "every card the config names" if s["fixed"] else card_row(m, f)[0],
-                    "Context": f"{LT} {fmt_ctx(f['ctx']):>5} {GT}   {f['ctx']:,} tokens per request",
-                    "Concurrency": f"{LT} {f['par']:>5} {GT}   "
-                                   f"{'request at a time' if f['par'] == 1 else 'requests together'}   {kvs}",
-                    "Recommended": f"{fmt_ctx(rc)} x {rp} for this host  (Enter takes it)" if s["need"] else
-                                   "(not a family XPUWay knows)",
-                    "Vision": f"{LT} {f['vision']:>6} {GT}   " +
-                              {"off": "text only", "images": "pictures (image_url parts)",
-                               "video": "pictures and " + vision_words("video", video_opts(m["cfg"]))[9:]}[f["vision"]],
-                    "Save": f"write presets/{s['preset']['name']}.json" if s["preset"] else
-                            f"write configs/{m['id']}.json",
-                    "Back": "leave without saving"}
-            vo = f["video"]
-            per = frame_tokens_real(m["cfg"], vo["frame_tokens"])
-            vals.update({"Frame rate": f"{LT} {vo['fps']:>5g} {GT}   frames a second of video",
-                         "Max frames": f"{LT} {vo['max_frames']:>5} {GT}   a longer video is sampled evenly "
-                                       f"({vo['max_frames'] / vo['fps']:.0f} s at this rate)",
-                         "Frame size": f"{LT} {vo['frame_tokens']:>5} {GT}   image tokens a frame" +
-                                       (f" (the GPU reader reads {per})" if per != vo["frame_tokens"] else "") +
-                                       f"; a video: up to {vo['max_frames'] * per:,} tokens"})
-            ROWS_ = rows_of(s)
-            s["index"] = min(s["index"], len(ROWS_) - 1)
-            row = ROWS_[s["index"]]
-            fam = s["need"]["family"] if s["need"] else {}
-            budget = host_words(host_for(s["host"], f["gpus"]), s["need"])
-            explain = {
-                "Port": "The port clients connect to, 1024-65535 (default 32123). Enter types it.",
-                "Aliases": "Other names clients may use for this model, comma-separated; the server answers to them "
-                           "too. Enter types them.",
-                "Access": "Network: every interface - any computer that can reach this one. Local: 127.0.0.1, programs "
-                          "on this computer only. Enter or Left/Right switch.",
-                "GPUs": ("This config names its cards itself (two copies of the model, or its own card groups); "
-                         "it always runs on all of them." if s["fixed"] else
-                         gpus_explain(m["cfg"], s["need"], s["host"], f)),
-                "Card": "Set by the config, like GPUs." if s["fixed"] else CARD_HELP,
-                "Context": "The most tokens one request may hold (the engine's --max-context). Left/Right step, Enter "
-                           "types (128k works). Its KV cache lives in VRAM beside the expert cache. " + budget,
-                "Concurrency": "How many requests decode together (the server's \"parallel\": the engine's batch "
-                               "slots); more wait their turn. Each has its own context's KV. " + budget +
-                               (" Strata offers no batch slots for Hy4-Flash: more than 1 is untested." if
-                                fam.get("max_par") == 1 else ""),
-                "Recommended": "The most requests together whose KV stays within "
-                               f"{KV_SHARE_OK * 100:.0f}% of the VRAM at 128K or more, then the largest context. "
-                               "An estimate from the model's layers, not a measurement. " + budget,
-                "Vision": "Pictures (OpenAI image_url, Anthropic image blocks) through the model's picture reader, and "
-                          "for Qwen3.8-Flash-Next also video (video_url parts, sampled into timestamped frames). "
-                          "Left/Right change it; with video, the frame rate, count and size are the rows below. "
-                          + vision_note(m["cfg"], f["vision"]),
-                "Frame rate": "How many frames a second of video becomes (a longer video is sampled evenly down to "
-                              "the max frames). Left/Right change it.",
-                "Max frames": "The most frames one video becomes: every frame is a picture in the prompt. "
-                              "Left/Right change it.",
-                "Frame size": "A frame is scaled down to about this many image tokens (32 x 32 pixels each). Smaller "
-                              "frames: more of them fit, less detail. Left/Right change it.",
-                "Save": (f"Saves the preset {s['preset']['name']}; its model's config is not touched until the preset "
-                         "is started or applied on Home." if s["preset"] else
-                         "Saves every setting here (a backup of the first version stays beside the config); a running "
-                         "model takes them at its next start."),
-                "Back": "Leaves this page; nothing is written."}[row]
-            ent = [("", explain, "")]
-            if s["err"]:
-                ent.append(("", G.warn + " " + s["err"], "warn"))
-            hints = ([("Enter", "keep", ""), ("Esc", "cancel", "")] if s["edit"] is not None else
-                     [h for h in PAGE_KEYS["settings"] if h[0] != "↑↓"])
-            y0, rows = frame(f"Home {GT} preset {s['preset']['name']} {GT} Settings" if s["preset"] else
-                             f"Models {GT} {m['id']} {GT} Settings", hints)
-            rows = info_box(y0, rows, row, ent)
-            items = []
-            for k in ROWS_:
-                style = ""
-                if k == "Concurrency" and ft:
-                    style = "bad" if ft["tier"] == 3 else "warn" if not ft["ok"] else ""
-                if k == "GPUs":
-                    style = "mute" if s["fixed"] else gpus_row(m["cfg"], s["need"], s["host"], f)[1]
-                if k == "Card":
-                    style = "mute" if s["fixed"] else card_row(m, f)[1]
-                if k == "Recommended":
-                    style = "accent2"
-                if k == "Vision" and len(f["vmodes"]) == 1:
-                    style = "mute"
-                items.append((SECTION[k], k, vals[k], style, "btn" if k in ("Save", "Back") else ""))
-            y = form(y0 + 1, rows - 1, items, s["index"], 15, s["edit"])
-            if rows > y - y0 + 2:
-                kv_gauge(y + 1, ft)
-
-        def open_settings(m: dict, preset: dict | None = None) -> None:
-            """A config's settings, or with `preset` the preset's: the page shows the config as the preset would
-            leave it (unwritten) and Save writes the preset."""
-            base = m
-            if preset is not None:
-                try:
-                    m = previewed(m, preset)
-                except (ValueError, OSError) as e:
-                    st["message"] = f"! preset {preset['name']}: {e}"
-                    return
-            cfg = m["cfg"]
-            port = (cfg.get("xpuway") or {}).get("port", DEFAULT_PORT) if PORT_OVERRIDE else port_of(cfg)
-            if preset is not None:
-                port = preset.get("port", port)
-            with lock:
-                cards = cache["xpu"][1]
-            host = host_memory(cards or None)
-            need = model_need(m)
-            rec = recommend(need, host_for(host, gpus_of(cfg))) if need else (ctx_of(cfg), par_of(cfg))
-            vid = dict(VIDEO_DEFAULT, **((preset or {}).get("video") or video_opts(cfg)))
-            fixed = fixed_cards(cfg)
-            gpus0, card0 = gpus_of(cfg), None if fixed else first_card(cfg)
-            st["settings"] = {"m": m, "base": base, "preset": preset, "fixed": fixed, "gpus0": gpus0, "card0": card0, "index": 0, "edit": None,
-                              "err": "",
-                              "host": host, "need": need, "rec": rec,
-                              "fields": {"port": str(port), "aliases": ", ".join(cfg.get("aliases") or []),
-                                         "network": network_of(cfg), "ctx": ctx_of(cfg), "par": par_of(cfg),
-                                         "gpus": gpus_of(cfg), "card": None if fixed else first_card(cfg),
-                                         "vision": vision_mode(cfg), "vmodes": vision_modes(cfg)[0],
-                                         "video": vid}}
-
-        def step_in(values: list[int], cur: int, d: int) -> int:
-            if cur not in values:
-                values = sorted(set(values + [cur]))
-            return values[max(0, min(len(values) - 1, values.index(cur) + d))]
-
-        def typed_number(v: str, key: str) -> tuple[int | None, str]:
-            """A typed context (128k or a plain number) or concurrency; (value, error)."""
-            n = int(v[:-1]) * 1024 if v.lower().endswith("k") and v[:-1].isdigit() else int(v) if v.isdigit() else None
-            lo, hi = (4096, 1048576) if key == "ctx" else (1, 16)
-            if n is None or not lo <= n <= hi:
-                return None, f"a number {lo}..{hi}" + (" (or 128k)" if key == "ctx" else "")
-            return n, ""
-
-        def edit_key(holder: dict, k, key: str, commit) -> None:
-            """The input field's keys; `commit(text)` stores a value and returns an error or ""."""
-            if k == 27:
-                holder["edit"] = None
-            elif k in (10, 13, curses.KEY_ENTER):
-                err = commit(holder["edit"].strip())
-                holder["err"] = err
-                if not err:
-                    holder["edit"] = None
-            elif k in (curses.KEY_BACKSPACE, 127, 8):
-                holder["edit"] = holder["edit"][:-1]
-            elif isinstance(k, int) and 32 <= k < 127 and (key == "aliases" or chr(k).isdigit() or
-                                                            (key == "ctx" and chr(k) in "kK")):
-                holder["edit"] += chr(k)
-
-        def settings_key(k) -> None:
-            s = st["settings"]
-            f = s["fields"]
-            ROWS_ = rows_of(s)
-            s["index"] = min(s["index"], len(ROWS_) - 1)
-            row = ROWS_[s["index"]]
-            if s["edit"] is not None:                       # the input field in the row
-                key = {"Port": "port", "Aliases": "aliases", "Context": "ctx", "Concurrency": "par"}[row]
-
-                def commit(v, key=key):
-                    if key in ("ctx", "par"):
-                        n, err = typed_number(v, key)
-                        if err:
-                            return f"{row.lower()}: {err}"
-                        f[key] = n
-                    else:
-                        f[key] = v
-                    return ""
-                edit_key(s, k, key, commit)
-                return
-            enter = k in (10, 13, curses.KEY_ENTER)
-            cap = s["need"]["family"]["max_ctx"] if s["need"] else 1048576
-            if k == 27 or (enter and row == "Back"):
-                st["settings"] = None
-                say(f"{'preset ' + s['preset']['name'] if s['preset'] else s['m']['id']}: not saved")
-            elif k in (curses.KEY_UP, ord("k")):
-                s["index"] = (s["index"] - 1) % len(ROWS_)
-            elif k in (curses.KEY_DOWN, ord("j")):
-                s["index"] = (s["index"] + 1) % len(ROWS_)
-            elif row in VIDEO_FIELD and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
-                fld, vals_ = VIDEO_FIELD[row]
-                f["video"][fld] = step_in(list(vals_), f["video"][fld], 1 if k == curses.KEY_RIGHT else -1)
-            elif row == "Access" and (k in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT) or enter):
-                f["network"] = not f["network"]
-            elif row in ("GPUs", "Card") and s["fixed"]:
-                pass
-            elif row == "GPUs" and (k in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT) or enter):
-                gpus_step(s["m"]["cfg"], s["need"], s["host"], f)
-                s["rec"], s["err"] = rec_for(s["need"], s["host"], f), ""
-            elif row == "Card" and (k in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT) or enter):
-                card_step(f, -1 if k == curses.KEY_LEFT else 1)
-            elif row == "Context" and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
-                f["ctx"] = step_in([c for c in CONTEXTS if c <= cap], f["ctx"], 1 if k == curses.KEY_RIGHT else -1)
-            elif row == "Concurrency" and k in (curses.KEY_LEFT, curses.KEY_RIGHT):
-                f["par"] = step_in(list(CONCURRENCY), f["par"], 1 if k == curses.KEY_RIGHT else -1)
-            elif row == "Recommended" and enter and s["need"]:
-                f["ctx"], f["par"] = s["rec"]
-                s["err"] = ""
-                st["message"] = f"recommended settings taken: {fmt_ctx(f['ctx'])} x {f['par']} (Save writes them)"
-            elif row == "Vision" and (k in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT) or enter):
-                if len(f["vmodes"]) > 1:            # one mode: the explanation says why
-                    f["vision"] = f["vmodes"][(f["vmodes"].index(f["vision"]) + (-1 if k == curses.KEY_LEFT else 1))
-                                              % len(f["vmodes"])] if f["vision"] in f["vmodes"] else f["vmodes"][0]
-            elif row in ("Port", "Aliases", "Context", "Concurrency") and enter:
-                s["edit"] = {"Port": f["port"], "Aliases": f["aliases"], "Context": str(f["ctx"]),
-                             "Concurrency": str(f["par"])}[row]
-            elif row == "Save" and enter and s["preset"]:
-                name = s["preset"]["name"]
-                try:
-                    if not f["port"].isdigit():
-                        raise ValueError("the port must be a number 1024..65535")
-                    body = settings_body(s)
-                    previewed(s["base"], body)          # the same checks a start makes, nothing written
-                    save_preset(name, body)
-                except (ValueError, OSError) as e:
-                    s["err"] = str(e)
-                    return
-                st["settings"] = None
-                say(f"preset {name} saved: {preset_line({**body, 'name': name})}")
-            elif row == "Save" and enter:
-                m = s["m"]
-                try:
-                    if not f["port"].isdigit():
-                        raise ValueError("the port must be a number 1024..65535")
-                    if f["gpus"] != gpus_of(m["cfg"]) or f["gpus"] == 1:      # before anything is written
-                        err = gpus_error(m["cfg"], s["need"], s["host"], f["gpus"], f["ctx"], f["par"])
-                        if err:
-                            raise ValueError(err)
-                    card = f["card"] if f["gpus"] == 1 and not s["fixed"] else None
-                    if card_error(card):
-                        raise ValueError(card_error(card))
-                    save_settings(m, port=int(f["port"]), aliases=f["aliases"].split(","), network=f["network"])
-                    save_run_settings(m, ctx=f["ctx"], par=f["par"], gpus=f["gpus"], host=s["host"], card=card)
-                    if f["vision"] != vision_mode(m["cfg"]) or \
-                            (f["vision"] == "video" and f["video"] != video_opts(m["cfg"])):
-                        save_vision(m, f["vision"], f["video"] if f["vision"] == "video" else None)
-                except (ValueError, OSError) as e:
-                    s["err"] = str(e)
-                    return
-                st["settings"] = None
-                say(f"{m['id']}: saved (port {port_of(m['cfg'])}, {'network' if network_of(m['cfg']) else 'this machine only'}, "
-                    f"aliases {', '.join(m['cfg'].get('aliases') or []) or 'none'}, context {fmt_ctx(ctx_of(m['cfg']))}, "
-                    f"concurrency {par_of(m['cfg'])}, {cards_words(cards_of(m['cfg']))}, vision {vision_mode(m['cfg'])})")
-                ask_restart(m)
-                cache["kick"].set()
-
-        # ------------------------------------------------------------ the sizes on Hugging Face (page)
-        def open_sizes(fam_index: int) -> None:
-            sz = {"fam": fam_index, "index": 0, "data": None, "err": "", "host": None}
-            st["sizes"] = sz
-
-            def load():
-                e = CATALOG[sz["fam"]]
-                try:
-                    data = hf_sizes(e)
-                    with lock:
-                        cards = cache["xpu"][1]
-                    host = host_memory(cards or None)
-                    rows = []
-                    for t in data:
-                        need = {"family": e, "resident": t["resident"], "conv_cache": 0}
-                        c, p_ = recommend(need, host)
-                        rows.append((t, fit_mem(need, host, 32768, 1), (c, p_)))
-                    if st["sizes"] is sz:
-                        sz.update(data=rows, host=host, err="")
-                except (OSError, ValueError) as ex:
-                    if st["sizes"] is sz:
-                        sz.update(data=[], err=f"cannot list {e['repo']}: {ex}")
-            threading.Thread(target=load, daemon=True).start()
-
-        def sizes_view() -> None:
-            sz = st["sizes"]
-            e = CATALOG[sz["fam"]]
-            rows_ = sz["data"]
-            t = rows_[sz["index"]][0] if rows_ else None
-            if sz["err"]:
-                ent = [("", sz["err"], "warn")]
-            elif t is not None:
-                tf, (rc, rp) = rows_[sz["index"]][1], rows_[sz["index"]][2]
-                ent = [("Download", f"{t['download'] / 1e9:.1f} GB in {len(t['files'])} file(s) from {e['repo']}", ""),
-                       ("Memory", f"holds {t['resident'] / GiB:.1f} GiB (its per-layer table stays on the SSD)", ""),
-                       ("Here", f"{tf['words']} {G.dot} recommended {fmt_ctx(rc)} x {rp}",
-                        {0: "", 1: "warn"}.get(tf["tier"], "bad")),
-                       ("Into", str(t["dir"]), "mute")]
-            else:
-                ent = [("", f"Reading {e['repo']}{G.dots}", "mute")]
-            y0, nrows = frame(f"Download {GT} {e['title']}", [h for h in PAGE_KEYS["sizes"] if h[0] != "↑↓"])
-            nrows = info_box(y0, nrows, t["label"] if t else e["title"], ent)
-            # the family tabs scroll so the chosen one is always on screen (there are more than fit in one row)
-            _h, w = scr.getmaxyx()
-            labs = [f" {f['title']} " for f in CATALOG]
-            room = max(10, w - 2 - 4)
-            first = sz["fam"]
-            used = len(labs[first]) + 1
-            while first > 0 and used + len(labs[first - 1]) + 1 <= room // 2 + len(labs[sz["fam"]]):
-                first -= 1
-                used += len(labs[first]) + 1
-            x = 2
-            if first > 0:
-                put(y0, x, LT, A("accent2"))
-            x += 2
-            last = first
-            for i in range(first, len(CATALOG)):
-                if x + len(labs[i]) > w - 3 and i > sz["fam"]:
-                    break
-                put(y0, x, labs[i], A("accent", True, True) if i == sz["fam"] else A("mute"))
-                x += len(labs[i]) + 1
-                last = i
-            if last < len(CATALOG) - 1:
-                put(y0, w - 3, GT, A("accent2"))
-            host = sz["host"]
-            if host:
-                put(y0 + 1, 3, f"This host: {host['cards']} XPUs {G.dot} {host['vram'] / GiB:.0f} GiB VRAM + "
-                               f"{host['ram'] / GiB:.0f} GiB RAM {G.dot} {disk_free(MODELS_DIR) / 1e9:.0f} GB free disk",
-                    A("mute"))
-            bh = nrows - 2
-            box(y0 + 2, 1, bh, w - 2, f"{e['repo']}")
-            if rows_ is None:
-                put(y0 + 4, 4, f"{spinner()} asking Hugging Face{G.dots}", A("mute"))
-                return
-            if not rows_:
-                put(y0 + 4, 4, "Nothing listed. r asks again.", A("mute"))
-                return
-            items = []
-            for t_, f_, (rc, rp) in rows_:
-                state = (f"configured: {t_['config']}" if t_["config"] else "downloaded" if t_["installed"] else "")
-                verdict = {0: "", 1: "warn", 2: "bad", 3: "bad"}[f_["tier"]]
-                items.append([(t_["label"], "accent2" if t_["config"] else ""), (f"{t_['download'] / 1e9:.0f} GB", ""),
-                              (f"{t_['resident'] / GiB:.0f} GiB", ""), (f_["words"], verdict),
-                              (f"{fmt_ctx(rc)} x{rp}", "mute"), (state, "accent" if state else "")])
-            sz["top"] = menu(y0 + 3, bh - 2, [("Size", 19), ("Download", 10), ("Holds", 9), ("Fits", 22),
-                                              ("Recommended", 13), ("State", 0)], items, sz["index"], sz.get("top", 0),
-                             x0=2, width=w - 4)
-
-        def sizes_key(k) -> None:
-            sz = st["sizes"]
-            rows = sz["data"] or []
-            if k == 27:
-                st["sizes"] = None
-            elif k in (curses.KEY_LEFT, curses.KEY_RIGHT):
-                open_sizes((sz["fam"] + (1 if k == curses.KEY_RIGHT else -1)) % len(CATALOG))
-            elif k == ord("r"):
-                _HF_CACHE.pop(CATALOG[sz["fam"]]["repo"], None)
-                open_sizes(sz["fam"])
-            elif rows and k in (curses.KEY_UP, ord("k")):
-                sz["index"] = (sz["index"] - 1) % len(rows)
-            elif rows and k in (curses.KEY_DOWN, ord("j")):
-                sz["index"] = (sz["index"] + 1) % len(rows)
-            elif rows and k in (10, 13, curses.KEY_ENTER):
-                e = CATALOG[sz["fam"]]
-                t, f, _rec = rows[sz["index"]]
-                if t["config"]:
-                    st["message"] = f"{t['label']} is configured as {t['config']} (see Models)"
-                elif t["installed"]:
-                    confirm(f"Create a config for {t['label']}?",
-                            f"The files are here. configs/{t['id']}.json is written from the family's installed "
-                            "model's settings" + (" (and its pack is built first)" if t["pack"] and not
-                                                  (t["pack"] / "native_experts.txt").exists() else "") + ".",
-                            [("go", "Create it"), ("no", "Cancel")],
-                            lambda key, e=e, t=t: key == "go" and in_background(
-                                f"preparing {t['label']}", lambda say: fetch(e, t, say=say,
-                                                                            progress=lambda m_: busy.update(on=m_))))
-                else:
-                    plan = fetch_plan(e, t)
-                    free = disk_free(t["dir"])
-                    detail = (f"{plan['bytes'] / 1e9:.1f} GB to download" +
-                              (f", {len(plan['link'])} file(s) reused from sizes already here" if plan["link"] else "") +
-                              f"; {free / 1e9:.0f} GB free. Here it is {f['words']}. Then " +
-                              ("its pack is built and " if t["pack"] else "") +
-                              f"configs/{t['id']}.json is written. Resumable: quitting stops it, getting it again goes on.")
-                    if free < plan["bytes"] + 4 * GiB:
-                        st["message"] = f"! not enough disk for {t['label']}: {plan['bytes'] / 1e9:.0f} GB, {free / 1e9:.0f} GB free"
-                        return
-                    confirm(f"Download {t['label']}?", detail, [("no", "Cancel"), ("go", "Download")],
-                            lambda key, e=e, t=t: key == "go" and in_background(
-                                f"getting {t['label']}", lambda say: fetch(e, t, say=say,
-                                                                          progress=lambda m_: busy.update(on=m_))))
-
-        # ------------------------------------------------------------ the setup (page)
-        WIZ_STEPS = ("Family", "Variant", "Quant", "Serving", "Vision", "Access", "Finish")
-        STEP_NAME = {"Quant": "Size"}
-
-        def wiz_steps(wz: dict) -> list[str]:
-            """The steps this setup walks: Vision is only there when the variation can read pictures."""
-            e = wz.get("e")
-            return [s for s in WIZ_STEPS if s != "Vision" or (e is not None and e.get("vision"))]
-
-        def wiz_goto(wz: dict, step: str) -> None:
-            wz["step"], wz["index"] = wiz_steps(wz).index(step), 0
-
-        def wiz_sizes(wz: dict, refresh: bool = False) -> None:
-            """Ask Hugging Face what the variation offers, in its own thread: the Hub call takes a second and the
-            redraw must not wait for it."""
-            e = wz["e"]
-            wz["sizes"], wz["sizes_err"] = None, ""
-
-            def got(say, e=e, refresh=refresh):
-                try:
-                    wz["sizes"] = hf_sizes(e, refresh)
-                except (OSError, ValueError, KeyError) as ex:
-                    wz["sizes_err"] = f"Hugging Face: {ex}"
-                    say(f"! Hugging Face: {ex}")
-                return bool(wz["sizes"])
-            in_background(f"listing {e['title']}", got)
-
-        def wiz_size(wz: dict) -> dict | None:
-            s = wz.get("sizes") or []
-            return s[wz["ti"]] if s and 0 <= wz["ti"] < len(s) else None
-
-        def wiz_need_for(wz: dict, t: dict) -> dict | None:
-            """What size `t` would need on this host: the variation's KV figures and the size's own bytes."""
-            e = wz.get("e")
-            return None if e is None else {"family": e, "resident": t["resident"], "download": t["download"],
-                                           "conv_cache": 0}
-
-        def wiz_need(wz: dict) -> dict | None:
-            """What the setup serves: an installed model's own figures (its conversation cache counted), else the
-            figures of the size under the cursor."""
-            t, e = wiz_size(wz), wz.get("e")
-            if wz.get("m") is not None and (t is None or t.get("config") == wz["m"]["id"]):
-                return model_need(wz["m"])
-            if e is None or t is None:
-                return wz.get("need")
-            return wiz_need_for(wz, t)
-
-        def wiz_take_model(wz: dict, m: dict, p: dict | None = None) -> None:
-            """The setup's fields from model `m`'s config, or from preset `p` (its model)."""
-            cfg = m["cfg"]
-            p = p or preset_of(m)
-            with lock:
-                cards = cache["xpu"][1]
-            wz["host"] = host_memory(cards or None)
-            wz["m"] = m
-            e = family_of(m)
-            if e is not None:
-                wz["gi"] = next((i for i, (g, _t, _n) in enumerate(GROUPS) if g == e.get("group")), wz.get("gi", 0))
-                wz["vi"] = next((i for i, v in enumerate(variants(e.get("group"))) if v["family"] == e["family"]), 0)
-                wz["e"] = e
-            wz["need"] = model_need(m)
-            modes = vision_modes(cfg)[0]
-            vo = dict(VIDEO_DEFAULT)
-            vo.update({k: v for k, v in (p.get("video") or {}).items() if k in VIDEO_DEFAULT})
-            wz["f"] = {"ctx": int(p.get("context") or ctx_of(cfg)), "par": int(p.get("concurrency") or par_of(cfg)),
-                       "gpus": p.get("gpus") or gpus_of(all_cards_cfg(cfg)), "card": p.get("card") or first_card(cfg),
-                       "vision": p.get("vision") if p.get("vision") in modes else modes[-1 if vision_mode(cfg) != "off"
-                                                                                         and len(modes) > 1 else 0],
-                       "video": vo, "port": str(p.get("port", DEFAULT_PORT)),
-                       "aliases": ", ".join(p.get("aliases") or []), "network": p.get("network", True) is not False}
-            wz["rec"] = rec_for(wz["need"], wz["host"], wz["f"])
-            if not p.get("vision"):
-                wz["f"]["vision"] = vision_mode(cfg) if vision_mode(cfg) in modes else "off"
-            if wz.get("sizes"):
-                wz["ti"] = next((i for i, x in enumerate(wz["sizes"]) if x.get("config") == m["id"]),
-                                next((i for i, x in enumerate(wz["sizes"]) if x["installed"]), wz.get("ti", 0)))
-
-        def open_wizard(m: dict | None = None, preset: dict | None = None) -> None:
-            """The setup. With a model or a preset it opens on that model's Serving step (its family, variation and
-            quant stay in the steps, so Back reaches them); with nothing it opens on the family."""
-            if m is not None and m.get("error"):
-                m = None
-            if m is None and preset is not None:
-                m = preset_model_safe(preset)
-            if preset is not None and m is None:
-                st["message"] = f"! preset {preset['name']}: its model {preset.get('model')} is not in configs/"
-                return
-            with lock:
-                cards = cache["xpu"][1]
-            wz = {"step": 0, "index": 0, "edit": None, "err": "", "preset": preset["name"] if preset else None,
-                  "note": (preset or {}).get("note", ""), "gi": 0, "vi": 0, "ti": 0, "sizes": None,
-                  "sizes_err": "", "e": None, "m": None, "need": None, "host": host_memory(cards or None),
-                  "f": {"ctx": 131072, "par": 2, "gpus": 0, "card": None, "vision": "off", "video": dict(VIDEO_DEFAULT),
-                        "port": str(DEFAULT_PORT), "aliases": "", "network": False}}
-            st["wizard"] = wz
-            if m is not None:
-                wiz_take_model(wz, m, preset)
-                wiz_goto(wz, "Finish" if preset else "Serving")
-
-        def wiz_preset(wz: dict) -> dict:
-            f = wz["f"]
-            return {"model": wz["m"]["id"], "context": f["ctx"], "concurrency": f["par"],
-                    "gpus": f["gpus"], **({"card": f["card"]} if f["gpus"] == 1 and f["card"] else {}),
-                    "vision": f["vision"], "video": dict(f["video"]), "port": int(f["port"]) if f["port"].isdigit() else f["port"],
-                    "network": f["network"], "aliases": [a.strip() for a in f["aliases"].split(",") if a.strip()],
-                    **({"note": wz["note"]} if wz.get("note") else {})}
-
-        def wiz_where(wz: dict) -> str:
-            """The choices so far: family, variation, size, config."""
-            g = GROUPS[wz["gi"]][1] if 0 <= wz["gi"] < len(GROUPS) else "?"
-            e, t = wz.get("e"), wiz_size(wz)
-            return (g + (f" {GT} {e['title']}" if e else "") + (f" {GT} {t['label']}" if t else "") +
-                    (f"   configs/{wz['m']['id']}.json" if wz.get("m") else "   (not on this host yet)"))
-
-        def wiz_rows(wz: dict) -> list[tuple[str, str, str, str]]:
-            """The current step's rows: (key, label, value, value style)."""
-            f, steps = wz["f"], wiz_steps(wz)
-            step = steps[wz["step"]]
-            nxt_name = STEP_NAME.get(steps[wz["step"] + 1], steps[wz["step"] + 1]) if wz["step"] + 1 < len(steps) \
-                else ""
-            nxt = ("next", f"Next: {nxt_name}" if nxt_name else "Finish", "", "mute")
-            back = ("back", "Back", STEP_NAME.get(steps[wz["step"] - 1], steps[wz["step"] - 1]) if wz["step"]
-                    else "leave the setup", "mute")
-            if step == "Family":
-                return [("group", title, f"{note}   {sum(1 for m in models() if not m.get('error') and (family_of(m) or {}).get('group') == g)} on this machine", "mute")
-                        for g, title, note in GROUPS]
-            if step == "Variant":
-                out = [("variant", v["title"],
-                        f"{v.get('by', '')}   {sum(1 for m in models() if not m.get('error') and family_of(m) is v)} installed   " +
-                        ("reads pictures" + (" and video" if v.get("arch") == "qwen" else "") if v.get("vision")
-                         else "text only"), "mute") for v in variants(GROUPS[wz["gi"]][0])]
-                out.append(("back", f"{LT} Back", "Family", "mute"))
-                return out
-            if step == "Quant":
-                bk = ("back", f"{LT} Back", "Variant", "mute")
-                if wz.get("sizes_err"):
-                    return [("retry", "Ask Hugging Face again", wz["sizes_err"], "bad"), bk]
-                if wz.get("sizes") is None:
-                    return [("reload", "The sizes", f"asking Hugging Face{G.dots}", "mute"), bk]
-                host, out = wz["host"], []
-                for t in wz["sizes"]:
-                    need = wiz_need_for(wz, t)
-                    ft = fit_mem(need, host, f["ctx"], f["par"]) if need else None
-                    here = (f"{G.done} here" + (f" (configs/{t['config']}.json)" if t.get("config") else ", no config yet")
-                            ) if t["installed"] else f"{t['download'] / 1e9:.0f} GB to download"
-                    out.append(("size", t["label"],
-                                f"{here}   {t['resident'] / GiB:.0f} GiB in memory" +
-                                (f"   {G.dot} {ft['words']}" + (f" {G.dot} {ft['note']}" if ft["note"] else "") if ft else ""),
-                                "" if not ft else "bad" if ft["tier"] == 3 else "warn" if not ft["ok"] else ""))
-                out.append(("reload", "Ask Hugging Face again", wz["e"]["repo"], "mute"))
-                out.append(bk)
-                return out
-            if step == "Serving":
-                need = wiz_need(wz)
-                ft = fit_mem(need, host_for(wz["host"], f["gpus"]), f["ctx"], f["par"]) if need else None
-                kvs = (f"KV {ft['kv'] / GiB:.1f} GiB {G.dot} {ft['words']}"
-                       + (f" {G.dot} {ft['note']}" if ft["note"] else "")) if ft else ""
-                rc, rp = wz.get("rec") or (f["ctx"], f["par"])
-                cap = wz["e"]["max_ctx"] if wz.get("e") else 1048576
-                gv, gs = gpus_row(wz["m"]["cfg"], need, wz["host"], f) if wz.get("m") else ("", "mute")
-                cv, cs = card_row(wz.get("m"), f)
-                return [("gpus", "GPUs", gv, gs), ("card", "Card", cv, cs),
-                        ("ctx", "Context", f"{LT} {fmt_ctx(f['ctx']):>5} {GT}   {f['ctx']:,} tokens per request "
-                                          f"(at most {fmt_ctx(cap)})", ""),
-                        ("par", "Concurrency", f"{LT} {f['par']:>5} {GT}   {kvs}",
-                         "" if not ft else "bad" if ft["tier"] == 3 else "warn" if not ft["ok"] else ""),
-                        ("rec", "Recommended", f"{fmt_ctx(rc)} x {rp} for this host  (Enter takes it)" if need else
-                         "(no figures for this family here)", "accent2"), nxt, back]
-            if step == "Vision":
-                cfg = (wz.get("m") or {"cfg": {}})["cfg"]
-                modes = vision_modes(cfg)[0]
-                rows = [("vision", "Vision", f"{LT} {f['vision']:>6} {GT}   " + {
-                    "off": "text only", "images": "pictures (image_url parts)",
-                    "video": "pictures and video (video_url parts, as timestamped frames)"}[f["vision"]],
-                    "mute" if len(modes) == 1 else "")]
-                if f["vision"] == "video":
-                    vo = f["video"]
-                    per = frame_tokens_real(cfg, vo["frame_tokens"])
-                    rows += [("fps", "Frame rate", f"{LT} {vo['fps']:>5g} {GT}   frames a second of video", ""),
-                             ("frames", "Max frames", f"{LT} {vo['max_frames']:>5} {GT}   a longer video is sampled "
-                              f"evenly ({vo['max_frames'] / vo['fps']:.0f} s at this rate)", ""),
-                             ("ftok", "Frame size", f"{LT} {vo['frame_tokens']:>5} {GT}   image tokens a frame"
-                              + (f" (the GPU reader reads {per})" if per != vo["frame_tokens"] else ""), ""),
-                             ("vcost", "A video", f"up to {vo['max_frames'] * per:,} tokens of the "
-                              f"{f['ctx']:,}-token context", "warn" if vo["max_frames"] * per > f["ctx"] // 4 else "mute")]
-                return rows + [nxt, back]
-            if step == "Access":
-                return [("port", "Port", f["port"], ""), ("aliases", "Aliases", f["aliases"] or "(none)", ""),
-                        ("network", "Access", f"{LT} {'network' if f['network'] else 'local'} {GT}   " +
-                         ("every interface (0.0.0.0)" if f["network"] else "this machine only (127.0.0.1)"), ""),
-                        nxt, back]
-            who = f" ({wz['preset']})" if wz["preset"] else ""
-            none = "no model yet: pick a size first"
-            return [("savestart", "Save preset and start",
-                     f"presets/NAME.json{who}, settings into configs/{wz['m']['id']}.json, then start"
-                     if wz.get("m") else none, "mute"),
-                    ("save", "Save preset only",
-                     f"presets/NAME.json{who}; start it later from Home" if wz.get("m") else none, "mute"),
-                    ("start", "Start without a preset",
-                     f"settings into configs/{wz['m']['id']}.json, then start" if wz.get("m") else none, "mute"),
-                    back]
-
-        def wiz_check(wz: dict) -> str:
-            f = wz["f"]
-            if wz.get("m") is None:
-                return "no model yet: take a size first (one that is not here is downloaded as part of the setup)"
-            if not f["port"].isdigit() or not 1024 <= int(f["port"]) <= 65535:
-                return "the port must be a number 1024..65535"
-            for a in f["aliases"].split(","):
-                if a.strip() and (any(c.isspace() for c in a.strip()) or "/" in a):
-                    return f"alias {a.strip()!r}: no spaces or slashes"
-            if wz["e"] is not None and f["ctx"] > wz["e"]["max_ctx"]:
-                return f"{wz['e']['title']} runs at most {wz['e']['max_ctx']:,} tokens"
-            if f["gpus"] != gpus_of(wz["m"]["cfg"]) or f["gpus"] == 1:
-                err = gpus_error(wz["m"]["cfg"], model_need(wz["m"]), wz["host"], f["gpus"], f["ctx"], f["par"])
-                if err:
-                    return err
-            if f["gpus"] == 1 and card_error(f["card"]):
-                return card_error(f["card"])
-            allowed, why = vision_modes(wz["m"]["cfg"])
-            if f["vision"] not in allowed:
-                return f"vision {f['vision']}: {why}"
-            return ""
-
-        def wiz_take_size(wz: dict, t: dict) -> None:
-            """A size is taken: one already on this machine with a config goes on at once; files with no config get a
-            config; a size that is not here is downloaded, checked, packed and given a config, and the setup continues
-            when that ends."""
-            e = wz["e"]
-            wz["ti"] = next((i for i, x in enumerate(wz["sizes"]) if x["label"] == t["label"]), wz["ti"])
-            m = next((x for x in models() if x["id"] == t["config"] and not x.get("error")), None) if t.get("config") \
-                else None
-            if m is not None:
-                wiz_take_model(wz, m)
-                wz["m"] = m
-                wiz_goto(wz, "Serving")
-                return
-            if t["installed"]:
-                wiz_prepare(wz, t, "preparing")
-                return
-            free = disk_free(t["dir"]) / 1e9
-            detail = (f"{t['download'] / 1e9:.0f} GB from {e['repo']}, each file checked against the Hub's sha256, then "
-                      f"packed and given a config as configs/{t['id']}.json. {free:.0f} GB free on that disk. "
-                      + (e.get("license") or "Its license: https://huggingface.co/" + e["repo"]) +
-                      ". It can take a long time; quitting stops a download, and starting it again resumes it.")
-            confirm(f"Download {t['label']}?", detail, [("go", "Download and prepare it"), ("no", "Pick another size")],
-                    lambda key, t=t: key == "go" and wiz_prepare(wz, t, "downloading"))
-
-        def wiz_prepare(wz: dict, t: dict, what: str) -> None:
-            """Fetch (download, check, pack, tokenizer, config), then land the setup on the model it created."""
-            e = wz["e"]
-
-            def run(say):
-                return fetch(e, t, say=say, progress=lambda m_: busy.update(on=m_))
-
-            def landed(ok):
-                if not ok:
-                    wz["err"] = f"{t['label']} was not prepared: pick another size, or fetch it again to resume"
-                    return
-                m = next((x for x in models() if x["id"] == t["id"] and not x.get("error")), None)
-                if m is None:
-                    wz["err"] = f"configs/{t['id']}.json was not written"
-                    return
-                wz["sizes"] = None
-                wiz_take_model(wz, m)
-                wiz_goto(wz, "Serving")
-                say(f"setup: {m['id']} is set up - its context and concurrency are next, then access")
-            in_background(f"{what} {e['title']} {t['label']}", run, then=landed)
-
-        def wiz_plan(wz: dict) -> dict:
-            try:
-                return start_plan(previewed(wz["m"], wiz_preset(wz)))
-            except (ValueError, OSError) as e:
-                return {"error": str(e)}
-
-        def wiz_finish(wz: dict, action: str, name: str | None = None, plan: dict | None = None) -> str | None:
-            """Save the preset and/or apply and start; returns an error to show, or None when done."""
-            err = wiz_check(wz)
-            if err:
-                return err
-            p = wiz_preset(wz)
-            if action in ("start", "savestart") and busy["on"]:
-                return f"busy: wait until '{busy['on']}' ends"
-            try:
-                if name is not None:
-                    save_preset(name, p)              # under a new name, the old preset stays
-                if action in ("start", "savestart"):
-                    apply_settings(wz["m"], p)
-            except (ValueError, OSError) as e:
-                return str(e)
-            m = wz["m"]
-            st["wizard"] = None
-            cache["kick"].set()
-            done = (f"preset {name} saved" if name else "") + (" and " if name and action != "save" else "") + \
-                ("applied to " + m["id"] if action != "save" else "")
-            say(done + f" ({preset_line({**p, 'name': name or m['id']})})")
-            if action in ("start", "savestart"):
-                in_background(f"starting {m['id']}", start, m, [sv["pid"] for sv in (plan or {}).get("stop", [])])
-            return None
-
-        def wizard_view() -> None:
-            wz = st["wizard"]
-            f, steps = wz["f"], wiz_steps(wz)
-            step = steps[wz["step"]]
-            rows_ = wiz_rows(wz)
-            wz["index"] = max(0, min(wz["index"], len(rows_) - 1))
-            key = rows_[wz["index"]][0] if rows_ else ""
-            need = wiz_need(wz)
-            budget = host_words(host_for(wz["host"], f["gpus"]), need)
-            cfg = (wz.get("m") or {"cfg": {}})["cfg"]
-            explain = {
-                "group": "The family: the architecture the engine runs. Enter takes it and lists the variations of it "
-                         "XPUWay can fetch, pack and serve.",
-                "variant": "The same model in other hands: the makers, their quantizations, the abliterated copies. "
-                           "Enter takes one and asks Hugging Face what that repository offers.",
-                "size": "A size of that variation. Enter takes it: one already on this machine goes on at once; one "
-                        "that is not here is downloaded, checked against the Hub's sha256, packed for the engine and "
-                        "given a config - as part of this setup.",
-                "reload": "Ask the Hub again (its file list is kept 10 minutes).",
-                "retry": "The Hub call failed; Enter asks again.",
-                "gpus": gpus_explain(cfg, need, wz["host"], f),
-                "card": CARD_HELP,
-                "ctx": "The most tokens one request may hold (--max-context). Left/Right step, Enter types (128k "
-                       "works). " + budget,
-                "par": "How many requests decode together (the server's \"parallel\"); each has its own context's KV. "
-                       + budget + (" Strata offers no batch slots for Hy4-Flash: more than 1 is untested."
-                                   if need and need["family"].get("max_par") == 1 else ""),
-                "rec": "Enter takes it: the most requests whose KV stays within "
-                       f"{KV_SHARE_OK * 100:.0f}% of the VRAM at 128K or more, then the largest context. " + budget,
-                "vision": "Off: text only. Images: OpenAI image_url parts and Anthropic image blocks through the "
-                          "model's picture reader. Video (Qwen3.8-Flash-Next): video_url parts, sampled with ffmpeg "
-                          "into frames the model reads with their times. Left/Right change it. " + vision_note(cfg,
-                          f["vision"]),
-                "fps": "How many frames a second of video becomes (a longer video is sampled evenly down to the max "
-                       "frames).",
-                "frames": "The most frames one video becomes: every frame is a picture in the prompt.",
-                "ftok": "A frame is scaled down to about this many image tokens (32 x 32 pixels each). Smaller frames: "
-                        "more of them fit, less detail.",
-                "vcost": "What one video can cost of a request's context, at most. The frames are read by the picture "
-                         "reader one by one before the answer starts (the CPU reader is slower).",
-                "port": "The port clients connect to, 1024-65535 (default 32123). Enter types it.",
-                "aliases": "Other names clients may use for this model, comma-separated. Enter types them.",
-                "network": "Network: every interface. Local: 127.0.0.1 only. Enter or Left/Right switch.",
-                "savestart": "Saves presets/NAME.json (you name it), writes its settings into the model's config (a "
-                             "backup of the first version stays beside it) and starts the model (it says first which servers that stops).",
-                "save": "Writes presets/NAME.json (you name it). Nothing starts, and the model's config is unchanged "
-                        "until the preset is started or applied.",
-                "start": "Writes these settings into the model's config and starts it (it says first which servers that stops). No "
-                         "preset is saved.",
-                "next": "On to the next step.", "back": "Back to the step before (Esc too)."}.get(key, "")
-            ent = [("", explain, "")]
-            if wz["err"]:
-                ent.append(("", G.warn + " " + wz["err"], "warn"))
-            hints = ([("Enter", "keep", ""), ("Esc", "cancel", "")] if wz["edit"] is not None else
-                     [h for h in PAGE_KEYS["wizard"] if h[0] != "↑↓"])
-            crumb = "Setup " + GT + " " + (f"preset {wz['preset']}" if wz["preset"] else "new")
-            y0, nrows = frame(crumb, hints)
-            nrows = info_box(y0, nrows, rows_[wz["index"]][1] if rows_ else step, ent)
-            _h, w = scr.getmaxyx()
-            # the stepper: done steps ticked, the current one lit (only the current one named when it is narrow)
-            x = 3
-            full = sum(len(STEP_NAME.get(n, n)) + 8 for n in steps) <= w - 6
-            for i, name in enumerate(steps):
-                name = STEP_NAME.get(name, name) if full or i == wz["step"] else ""
-                lab = ((f"{G.done} " if i < wz["step"] else f"{i + 1} ") + name).strip()
-                if i == wz["step"]:
-                    put(y0, x - 1, f" {lab} ", A("accent", True, True))
-                else:
-                    put(y0, x, lab, A("fg") if i < wz["step"] else A("mute"))
-                x += len(lab) + 2
-                if i + 1 < len(steps):
-                    put(y0, x, G.rule * 2, A("rule"))
-                    x += 4
-            put(y0 + 1, 3, cut(wiz_where(wz), w - 6), A("mute"))
-            q = {"Family": "Which model family should this run?",
-                 "Variant": "Whose files of it? (the makers and their quantizations)",
-                 "Quant": "Which size? One that is not on this machine is downloaded and packed for you.",
-                 "Serving": "How much should it serve at once?", "Vision": "What should it read besides text?",
-                 "Access": "How do clients reach it?",
-                 "Finish": "Save it as a preset, start it, or both."}[step]
-            put(y0 + 3, 3, cut(q, w - 6), A("fg", bold=True))
-            y = y0 + 5
-            room = max(2, nrows - (y - y0))
-            if step in ("Family", "Variant", "Quant"):
-                lw = min(max(24, max(len(r[1]) for r in rows_) + 2), 50) if rows_ else 24
-                cols = [("", lw), ("", 0)]
-                items = [[(label, "mute" if k in ("back", "reload", "retry") else ""), (val, vs)]
-                         for k, label, val, vs in rows_]
-                if step == "Quant" and wz.get("sizes") and not wz.get("sizes_err"):
-                    # the sizes in columns: where it is, what it holds in memory, whether it fits
-                    cols = [("Size", lw), ("Where", max(22, min(44, w - lw - 40))), ("Memory", 10), ("Fits here", 0)]
-                    items = []
-                    for k, label, val, vs in rows_:
-                        if k != "size":
-                            items.append([(label, "mute"), (val, "mute")])
-                            continue
-                        t = next(x for x in wz["sizes"] if x["label"] == label)
-                        need = wiz_need_for(wz, t)
-                        ft = fit_mem(need, wz["host"], f["ctx"], f["par"]) if need else None
-                        items.append([
-                            (label, "accent2" if t.get("config") else ""),
-                            ((f"{G.done} here" + (f": {t['config']}" if t.get("config") else ", no config yet"))
-                             if t["installed"] else f"{G.down} {t['download'] / 1e9:.0f} GB to download",
-                             "accent" if t["installed"] else ""),
-                            (f"{t['resident'] / GiB:.0f} GiB", ""),
-                            ((ft["words"] + (f" {G.dot} {ft['note']}" if ft["note"] else "")) if ft else "", vs)])
-                bh = min(room, len(items) + 1 + (1 if any(c[0] for c in cols) else 0))
-                box(y - 1, 1, bh + 1, w - 2)
-                wz["top"] = menu(y, bh, cols, items, wz["index"], wz.get("top", 0), x0=2, width=w - 4)
-            else:
-                btn = {"next", "back", "savestart", "save", "start"}
-                items = [(" " if k in btn else "", label, val, vs, "btn" if k in btn else "")
-                         for k, label, val, vs in rows_]
-                lw = 26 if step == "Finish" else 15
-                yy = form(y, room, items, wz["index"], lw, wz["edit"])
-                if step == "Serving" and need and room > yy - y + 2:
-                    kv_gauge(yy + 1, fit_mem(need, host_for(wz["host"], f["gpus"]), f["ctx"], f["par"]))
-
-        def wizard_key(k) -> None:
-            wz = st["wizard"]
-            steps = wiz_steps(wz)
-            f = wz["f"]
-            rows_ = wiz_rows(wz)
-            key = rows_[wz["index"]][0] if rows_ else ""
-            enter = k in (10, 13, curses.KEY_ENTER)
-            lr = k in (curses.KEY_LEFT, curses.KEY_RIGHT)
-            d = 1 if k == curses.KEY_RIGHT else -1
-            if wz["edit"] is not None:
-                def commit(v, key=key):
-                    if key in ("ctx", "par"):        # the family's ceiling is checked at the end (wiz_check)
-                        n, err = typed_number(v, key)
-                        if err:
-                            return err
-                        f[key] = n
-                    else:
-                        f[key] = v
-                    return ""
-                edit_key(wz, k, key, commit)
-                return
-            wz["err"] = ""
-            if k == 27 or (enter and key == "back"):
-                if wz["step"] == 0:
-                    st["wizard"] = None
-                    say("setup left: nothing saved")
-                else:
-                    wz["step"], wz["index"], wz["top"] = wz["step"] - 1, 0, 0
-            elif enter and key == "next":
-                if wz["step"] + 1 < len(steps):
-                    wz["step"], wz["index"], wz["top"] = wz["step"] + 1, 0, 0
-            elif k in (curses.KEY_UP, ord("k")):
-                wz["index"] = (wz["index"] - 1) % max(1, len(rows_))
-            elif k in (curses.KEY_DOWN, ord("j")):
-                wz["index"] = (wz["index"] + 1) % max(1, len(rows_))
-            elif key == "group" and enter:
-                wz["gi"], wz["vi"], wz["sizes"], wz["e"], wz["m"], wz["need"] = wz["index"], 0, None, None, None, None
-                wiz_goto(wz, "Variant")
-            elif key == "variant" and enter:
-                wz["vi"], wz["e"], wz["m"], wz["ti"], wz["need"] = wz["index"], \
-                    variants(GROUPS[wz["gi"]][0])[wz["index"]], None, 0, None
-                wz["f"]["vision"] = "off"
-                wz["sizes"] = None
-                wiz_goto(wz, "Quant")
-                wiz_sizes(wz)
-            elif key == "size" and enter:
-                wz["ti"] = wz["index"]        # the row under the cursor (the size rows come first), not the last taken
-                t = wiz_size(wz)
-                if t is not None:
-                    wiz_take_size(wz, t)
-            elif key in ("reload", "retry") and enter:
-                wiz_sizes(wz, refresh=True)
-            elif key == "gpus" and wz.get("m") and (lr or enter or k == ord(" ")):
-                gpus_step(wz["m"]["cfg"], wiz_need(wz), wz["host"], f)
-                wz["rec"] = rec_for(wiz_need(wz), wz["host"], f)
-            elif key == "card" and (lr or enter or k == ord(" ")):
-                card_step(f, d if lr else 1)
-            elif key == "ctx" and lr:
-                cap = wz["e"]["max_ctx"] if wz["e"] else 1048576
-                f["ctx"] = step_in([c for c in CONTEXTS if c <= cap], f["ctx"], d)
-            elif key == "par" and lr:
-                pars = [p for p in CONCURRENCY if p <= (wz["e"].get("max_par", 8) if wz["e"] else 8)] or [1]
-                f["par"] = step_in(pars, f["par"], d)
-            elif key == "rec" and enter and wz.get("rec"):
-                f["ctx"], f["par"] = wz["rec"]
-                st["message"] = f"recommended settings taken: {fmt_ctx(f['ctx'])} x {f['par']}"
-            elif key in ("ctx", "par", "port", "aliases") and enter:
-                wz["edit"] = {"ctx": str(f["ctx"]), "par": str(f["par"]), "port": f["port"],
-                              "aliases": f["aliases"]}[key]
-            elif key == "vision" and (lr or enter or k == ord(" ")):
-                modes = vision_modes((wz.get("m") or {"cfg": {}})["cfg"])[0]
-                if len(modes) > 1:                  # one mode: the explanation says why
-                    i = modes.index(f["vision"]) if f["vision"] in modes else 0
-                    f["vision"] = modes[(i + (d if lr else 1)) % len(modes)]
-            elif key in ("fps", "frames", "ftok") and lr:
-                fld, vals = {"fps": ("fps", VIDEO_FPS), "frames": ("max_frames", VIDEO_FRAMES),
-                             "ftok": ("frame_tokens", VIDEO_TOKENS)}[key]
-                cur = f["video"][fld]
-                vals = sorted(set(vals + [cur]))
-                f["video"][fld] = vals[max(0, min(len(vals) - 1, vals.index(cur) + d))]
-            elif key == "network" and (lr or enter or k == ord(" ")):
-                f["network"] = not f["network"]
-            elif enter and key in ("savestart", "save"):
-                err = wiz_check(wz)
-                if err:
-                    wz["err"] = err
-                    return
-                plan = wiz_plan(wz) if key == "savestart" else None
-                if plan and plan["error"]:
-                    wz["err"] = plan["error"]
-                    return
-                ask_text("Save as preset and start" if plan else "Save as preset", (plan_words(plan) if plan else "") +
-                         "Its name: letters, digits, . _ - (the same name replaces that preset).",
-                         wz["preset"] or "", lambda name, act=key, plan=plan: wiz_finish(wz, act, name, plan),
-                         allowed=lambda c: c.isalnum() or c in "._-")
-            elif enter and key == "start":
-                err = wiz_check(wz)
-                if err:
-                    wz["err"] = err
-                    return
-                plan = wiz_plan(wz)
-                if plan["error"]:
-                    wz["err"] = plan["error"]
-                    return
-                detail = plan_words(plan) + \
-                         f"configs/{wz['m']['id']}.json gets these settings; loading can take minutes."
-                confirm(f"Start {wz['m']['id']}?", detail, [("go", "Start"), ("no", "Cancel")],
-                        lambda kk: kk == "go" and (lambda e: e and wz.update(err=e))(wiz_finish(wz, "start", plan=plan)))
-
-        # ------------------------------------------------------------ pop-ups: help, a name, confirm
-        def popup(bw: int, bh: int, title: str, colour: str = "accent") -> tuple[int, int]:
-            h, w = scr.getmaxyx()
-            bw, bh = min(bw, w - 4), min(bh, h - 2)
-            y0, x0 = max(0, (h - bh) // 2), max(1, (w - bw) // 2)
-            box(y0, x0, bh, bw, title, colour=colour, solid=True, title_style=colour)
-            return y0, x0
-
-        def help_view() -> None:
-            h, w = scr.getmaxyx()
-            page = "settings" if st["settings"] else "wizard" if st["wizard"] else "sizes" if st["sizes"] else None
-            keys = PAGE_KEYS[page] if page else KEYS[st["view"]]
-            bw = min(88, w - 4)
-            inner = bw - 6
-            kw = 13
-            lines: list[tuple[str, str, str]] = [("", ln, "fg") for ln in wrap(ABOUT[page or st["view"]], inner)]
-            lines.append(("", "", ""))
-            for k, _s, long in keys:
-                for j, ln in enumerate(wrap(long, inner - kw)):
-                    lines.append((k.replace("↑↓", G.updown).replace("←→", G.lr) if j == 0 else "", ln, "fg"))
-            lines += [("", "", ""), ("", "Everywhere", "accent2")]
-            for k, long in GLOBAL_KEYS if not page else GLOBAL_KEYS[4:]:
-                for j, ln in enumerate(wrap(long, inner - kw)):
-                    lines.append((k.replace("←→", G.lr) if j == 0 else "", ln, "fg"))
-            bh = min(h - 2, len(lines) + 5)
-            title = "Help " + G.dot + " " + ({"settings": "Settings", "wizard": "Setup", "sizes": "Download"}.get(page)
-                                              or dict(VIEWS)[st["view"]])
-            y0, x0 = popup(bw, bh, title)
-            for i, (k, ln, style) in enumerate(lines[:bh - 5]):
-                y = y0 + 2 + i
-                if k:
-                    put(y, x0 + 3, k, A("accent", bold=True))
-                    put(y, x0 + 3 + kw, ln, A("fg"))
-                elif style == "accent2":
-                    put(y, x0 + 3, ln, A("accent2", bold=True))
-                else:
-                    put(y, x0 + 3, ln, A("fg"))
-            put(y0 + bh - 2, x0 + 3, "any key closes", A("mute"))
-
-        def ask_text(question: str, detail: str, value: str, then, allowed=lambda c: True) -> None:
-            """`then(text)` returns an error to show (the pop-up stays) or None (it closes)."""
-            st["prompt"] = {"q": question, "detail": detail, "value": value, "then": then, "allowed": allowed, "err": ""}
-
-        def prompt_view() -> None:
-            pr = st["prompt"]
-            _h, w = scr.getmaxyx()
-            bw = min(72, w - 4)
-            inner = bw - 6
-            detail = wrap(pr["detail"], inner) if pr["detail"] else []
-            err = wrap(G.warn + " " + pr["err"], inner) if pr["err"] else []
-            bh = 2 + len(detail) + 1 + 1 + len(err) + 1 + 1 + 2
-            y0, x0 = popup(bw, bh, pr["q"])
-            y = y0 + 2
-            for line in detail:
-                put(y, x0 + 3, line, A("mute"))
-                y += 1
-            y += 1
-            fill(y, x0 + 2, bw - 4, A("fg", True))
-            val = pr["value"][-(inner - 3):]
-            put(y, x0 + 3, G.gt, A("accent", True, True))
-            put(y, x0 + 5, val, A("fg", True, True))
-            cy, cx = y, x0 + 5 + len(val)
-            for line in err:
-                y += 1
-                put(y, x0 + 3, line, A("warn"))
-            put(y0 + bh - 2, x0 + 3, "Enter save   Esc cancel", A("mute"))
-            try:
-                curses.curs_set(1)
-                scr.move(cy, cx)
-            except curses.error:
-                pass
-
-        def prompt_key(k) -> None:
-            pr = st["prompt"]
-            if k == 27:
-                st["prompt"] = None
-            elif k in (10, 13, curses.KEY_ENTER):
-                err = pr["then"](pr["value"].strip())
-                if err:
-                    pr["err"] = err
-                elif st["prompt"] is pr:
-                    st["prompt"] = None
-            elif k in (curses.KEY_BACKSPACE, 127, 8):
-                pr["value"] = pr["value"][:-1]
-            elif isinstance(k, int) and 32 <= k < 127 and pr["allowed"](chr(k)) and len(pr["value"]) < 48:
-                pr["value"] += chr(k)
-
-        def confirm(question: str, detail: str, options: list[tuple[str, str]], then, index: int = 0) -> None:
-            st["modal"] = {"q": question, "detail": detail, "opts": options, "index": index, "then": then}
-
-        def modal_view() -> None:
-            md = st["modal"]
-            _h, w = scr.getmaxyx()
-            bw = min(72, w - 4)
-            inner = bw - 6
-            detail = wrap(md["detail"], inner) if md["detail"] else []
-            bh = 2 + len(detail) + 1 + len(md["opts"]) + 1 + 1 + 1
-            danger = any(k in ("go", "files", "config") for k, _l in md["opts"]) and \
-                any(w_ in md["q"].lower() for w_ in ("stop", "remove", "delete", "quit"))
-            y0, x0 = popup(bw, bh, md["q"], colour="warn" if danger else "accent")
-            y = y0 + 2
-            for line in detail:
-                put(y, x0 + 3, line, A("fg"))
-                y += 1
-            y += 1
-            for i, (_key, label) in enumerate(md["opts"]):
-                if i == md["index"]:
-                    select_row(y, x0 + 1, bw - 2)
-                    put(y, x0 + 3, label, A("accent", True, True))
-                else:
-                    put(y, x0 + 3, label, A("fg"))
-                y += 1
-            put(y0 + bh - 2, x0 + 3, f"{G.updown} choose   Enter confirm   Esc cancel", A("mute"))
-
-        def modal_key(k) -> None:
-            md = st["modal"]
-            if k in (curses.KEY_UP, ord("k")):
-                md["index"] = (md["index"] - 1) % len(md["opts"])
-            elif k in (curses.KEY_DOWN, ord("j")):
-                md["index"] = (md["index"] + 1) % len(md["opts"])
-            elif k == 27:
-                st["modal"] = None
-            elif k in (10, 13, curses.KEY_ENTER):
-                st["modal"] = None
-                md["then"](md["opts"][md["index"]][0])
-
-        def want_quit() -> bool:
-            """q: quit now, or ask first while a job runs (quitting stops it)."""
-            if not busy["on"]:
-                return True
-            confirm("Quit now?", f"'{busy['on']}' is running. Quitting stops it" +
-                    (" (a download goes on from where it stopped when you get it again)." if FETCH_PROCS else "."),
-                    [("no", "Stay"), ("go", "Quit")], lambda key: key == "go" and st.update(quit=True))
-            return False
-
-        # ------------------------------------------------------------ the loop
-        order = [v for v, _ in VIEWS]
-        while True:
-            if st["quit"]:
-                return 0
-            ms = by_weights(models())
-            st["sel"] = max(0, min(st["sel"], len(ms) - 1))
-            curses.curs_set(0)
-            scr.erase()
-            h, w = scr.getmaxyx()
-            if h < 16 or w < 60:
-                put(0, 0, f"XPUWay needs at least 60 x 16 (this is {w} x {h}). q quits.", A("warn"))
-            elif st["settings"] is not None:
-                settings_view()
-            elif st["wizard"] is not None:
-                wizard_view()
-            elif st["sizes"] is not None:
-                sizes_view()
-            elif st["view"] == "home":
-                home_view()
-            elif st["view"] == "models":
-                models_view(ms)
-            elif st["view"] == "xpus":
-                xpus_view()
-            else:
-                log_view()
-            if st["help"]:
-                curses.curs_set(0)
-                help_view()
-            if st["prompt"] is not None and st["modal"] is None:
-                prompt_view()
-            if st["modal"] is not None:
-                curses.curs_set(0)
-                modal_view()
-            scr.refresh()
-            k = scr.getch()
-            if k == -1 or k == curses.KEY_RESIZE:
-                continue
-            st["message"] = ""
-            if st["modal"] is not None:
-                modal_key(k)
-                continue
-            if st["prompt"] is not None:
-                prompt_key(k)
-                continue
-            if st["help"]:
-                st["help"] = False
-                continue
-            editing = (st["settings"] and st["settings"]["edit"] is not None) or \
-                (st["wizard"] and st["wizard"]["edit"] is not None)
-            if not editing:
-                if k in (ord("q"), ord("Q")):
-                    if want_quit():
-                        return 0
-                    continue
-                if k == ord("t"):
-                    next_theme()
-                    continue
-                if k == ord("?") or k == curses.KEY_F1:
-                    st["help"] = True
-                    continue
-            if st["wizard"] is not None and st["settings"] is None:
-                wizard_key(k)
-                continue
-            if st["settings"] is not None:
-                settings_key(k)
-                continue
-            if st["sizes"] is not None:
-                sizes_key(k)
-                continue
-            # the views
-            if ord("1") <= k < ord("1") + len(order):
-                st["view"] = order[k - ord("1")]
-            elif k in (curses.KEY_RIGHT, 9):
-                st["view"] = order[(order.index(st["view"]) + 1) % len(order)]
-            elif k in (curses.KEY_LEFT, curses.KEY_BTAB):
-                st["view"] = order[(order.index(st["view"]) - 1) % len(order)]
-            elif k == 27:
-                st["view"] = "home"
-            elif k == ord("r"):
-                cache["kick"].set()
-                st["message"] = "refreshing"
-            elif k == ord("s"):
-                stop_server()
-            elif k == ord("n"):
-                open_wizard()
-            elif st["view"] == "home":
-                home_key(k)
-            elif st["view"] == "models":
-                models_key(k, ms)
-            elif st["view"] == "xpus":
-                xpus_key(k)
-            elif st["view"] == "log":
-                log_key(k)
-
-    rc = curses.wrapper(main)
-    for pr in FETCH_PROCS:            # a download stops with the TUI (getting it again resumes)
-        if pr.poll() is None:
-            pr.terminate()
-    return rc or 0
-
-
-# ------------------------------------------------------------------ the commands
 def main(argv: list[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else ("tui" if sys.stdout.isatty() else "status")
     if cmd in ("version", "--version", "-V"):
@@ -5294,9 +3063,10 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "set":
         if len(argv) < 5 or argv[3] not in ("port", "alias", "access", "context", "concurrency", "gpus", "card",
-                                             "vision"):
+                                             "vision", "apikey", "images", "kv", "flags"):
             print("usage: xpuway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
-                  "concurrency N | gpus N | card xpuN | vision off|images|video")
+                  "concurrency N | gpus N | card xpuN | vision off|images|video | apikey on|off | "
+                  "images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | flags \"--flag value ...\"|-")
             return 2
         m = next((m for m in models() if m["id"] == argv[2]), None)
         if m is None:
@@ -5319,6 +3089,25 @@ def main(argv: list[str]) -> int:
                 if val == "video" and not release_reads_video(m["cfg"]):
                     print(f"note: the release {release_of(m['cfg']).name}'s server reads no video yet; the setting "
                           "takes effect with a release that has the video patch")
+            elif what == "apikey":
+                if val not in ("on", "off"):
+                    raise ValueError("apikey is on or off")
+                save_extras(m, api_key=val == "on")
+                if val == "on":
+                    print(f"API key: {config_key(m['cfg'])}  (clients send it as: Authorization: Bearer <key>)")
+            elif what == "images":
+                if val not in ("on", "off"):
+                    raise ValueError("images is on or off")
+                if val == "off":
+                    images_off(m)
+                elif not images_on(m, argv[5] if len(argv) > 5 else "Q8_0",
+                                   progress=lambda s: print("\r" + s[:110].ljust(110), end="", flush=True)):
+                    return 1
+                print()
+            elif what == "kv":
+                save_extras(m, kv=val)
+            elif what == "flags":
+                save_extras(m, extra="" if val == "-" else " ".join(argv[4:]))
             elif what == "port":
                 save_settings(m, port=int(val))
             elif what == "alias":

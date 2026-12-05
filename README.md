@@ -77,10 +77,36 @@ Open the terminal UI:
 xpuway
 ```
 
-Choose **Home → New setup**, then a family, a variation, a size (sizes that fit your machine are marked), a context
-length and the number of parallel chats. Choose **save preset and start**. XPUWay downloads the files (resumable,
-checked against Hugging Face's SHA-256), prepares them for the engine, writes a config and starts the server. The
-first download takes a while; later starts take seconds to a few minutes.
+Press **n** for a new setup. It walks you through each choice, one step at a time:
+
+1. **Family**: the architecture (Qwen4, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, Inkling, SenseNova).
+2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...).
+3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM) or
+   **✗ too big** for your machine.
+4. **Cards**: one card, or all of them with the layers split between them.
+5. **Parameters**: context length, chats at once, KV cache type, custom engine flags, with a live memory gauge.
+6. **Vision**: pictures and video, when the model reads them.
+7. **Image gen**: Qwen-Image-2.1-Turbo beside the chat model, when the model supports it.
+8. **Access**: this machine only or your local network, the port, and an API key (on or off).
+9. **Finish**: save it as a preset, start it now, or both.
+
+Steps that don't apply to a model are skipped. Nothing is written until **Finish**: then XPUWay downloads the files
+(resumable, checked against Hugging Face's SHA-256), prepares them for the engine, writes the config and starts the
+server. The first download takes a while; later starts take seconds to a few minutes.
+
+### The terminal UI
+
+| Section | What it shows | Keys |
+| --- | --- | --- |
+| **1 Running** | each server: state, speed, slots, last request, cache reuse; each card: load, VRAM, power, temperature, clock, PCIe link, history | `s` stop, `r` restart, `e` settings, `l` log |
+| **2 Presets** | saved model + settings combinations | `Enter` start, `e` edit, `x` delete |
+| **3 Models** | the catalog as columns: Families › Models › Quants, with fit badges and install state | `←→` columns, `Enter` set up, `i` install, `r` refresh |
+| **4 Installed** | your configs, running or not | `Enter` start, `s` stop, `e` settings, `p` save as preset, `x` remove |
+| **5 Log** | this session's activity and each server's log | `←→` switch, `↑↓` scroll, `G` end |
+
+Everywhere: `1`-`5` jump to a section, `Tab` moves between the sidebar and the content, `n` starts a setup, `?` lists
+every key, `q` quits (servers keep running). Starting, stopping and removing always ask first. The UI needs at least
+80 x 24; it follows `NO_COLOR` and falls back to plain symbols on terminals without UTF-8.
 
 Or do the same from the command line:
 
@@ -129,7 +155,7 @@ Any OpenAI- or Anthropic-compatible app works the same way: point its base URL a
 
 | Command | What it does |
 | --- | --- |
-| `xpuway` | the terminal UI (Home, Models, Presets, XPUs, Log; press `?` for the keys) |
+| `xpuway` | the terminal UI (Running, Presets, Models, Installed, Log; press `?` for the keys) |
 | `xpuway status` | what is running, each server's state and every GPU |
 | `xpuway start ID` / `xpuway stop [ID]` | start a model / stop one (or every server, without ID) |
 | `xpuway log [ID] [N]` | the last N lines of a server's log |
@@ -143,7 +169,8 @@ Any OpenAI- or Anthropic-compatible app works the same way: point its base URL a
 
 ## Settings
 
-Change how a model runs with `xpuway set` (or **e** on a model in the UI). Restart the model for changes to apply.
+Change how a model runs with `xpuway set` (or **e** on a model in the UI, which reopens the setup on it). Restart the
+model for changes to apply.
 
 ```bash
 xpuway set ID context 128k          # tokens of context per chat
@@ -154,13 +181,18 @@ xpuway set ID port 32125            # each running server needs its own port
 xpuway set ID access network        # listen on every interface (default: local)
 xpuway set ID alias my-model        # extra names the server answers to
 xpuway set ID vision images         # off | images | video
+xpuway set ID apikey on             # make an API key (printed) and require it; off removes it
+xpuway set ID kv int8               # KV cache type: int8 | fp16 | q4_0 | k8v4 (Qwen families)
+xpuway set ID flags "--prefill 2048" # custom engine flags; "-" removes them again
+xpuway set ID images on Q8_0        # add Qwen-Image-2.1-Turbo image generation (off removes it)
 ```
 
-Before opening a server to your network, set an API key: add `"api_key": "your-secret"` to `configs/ID.json`.
-Clients then send it as `Authorization: Bearer your-secret` (or `x-api-key`).
+Before opening a server to your network, turn on an API key (`xpuway set ID apikey on`, or the setup's Access step).
+Clients then send it as `Authorization: Bearer <key>` (or `x-api-key`). The key lives in `configs/ID.json`
+(`"api_key"`); presets only remember whether one is required.
 
 A model's full config is `configs/ID.json`: the engine flags (`args`), the server settings, and an `xpuway` block
-(description, port, network, environment knobs). The UI's settings editor changes the common ones safely.
+(description, port, network, custom flags, environment knobs). The UI's setup changes the common ones safely.
 
 ## How XPUWay works
 
@@ -210,11 +242,13 @@ model.
 
 ```text
 XPUWay/
-├── xpuway            the control program (terminal UI + CLI)
+├── xpuway            the control program (CLI; starts the terminal UI)
+├── xpuway_tui/       the terminal UI (stdlib curses: theme, canvas, state, views, app)
+├── tests/            the UI's headless tests (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xpuway
 ├── VERSION           1.0
 ├── LICENSE           MIT (XPUWay's own files)
-├── MODELS.md         model families, requirements, benchmarks
+├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XPUWay changes; LGPL-3.0-or-later)
 ├── templates/        built-in launch settings for new models
 ├── tools/            make_release.sh (used by install.sh)
@@ -235,7 +269,7 @@ Every server has a **Monitor** tab in its web page (`http://127.0.0.1:<port>/#mo
 - **XPUs:** each card's load, VRAM, power and temperature, with what it holds (layers, replica, images) and a timeline.
 - **Requests:** recent requests, with each one's prompt and answer.
 
-`xpuway xpu` and the terminal UI's XPUs view show the same per-card figures. All of this works without anything
+`xpuway xpu` and the terminal UI's Running section show the same per-card figures. All of this works without anything
 extra: the cards are read from sysfs and `xpu-smi`.
 
 For more accurate per-card power, temperatures and engine load, plus Grafana dashboards, add Intel's monitoring

@@ -1,17 +1,30 @@
 # XPUWay model families
 
-What XPUWay 1.0 can run, what each model needs, and how fast it ran on the reference machine.
+Everything XPUWay 1.0 can run: each family, each model (whose build of it) and every quant on Hugging Face, with what
+it needs and whether it fits, plus how fast the models ran on the reference machine.
 
-`xpuway families` prints this list with what is installed on your machine. `xpuway sizes FAMILY` lists the sizes
-on Hugging Face and marks the ones that fit your machine. `xpuway recommend ID` suggests a context length and a
-number of parallel chats for your VRAM and RAM.
+In the terminal UI the same catalog is **3 Models** (Families › Models › Quants, each quant marked for *your*
+machine). From the command line: `xpuway families`, `xpuway sizes FAMILY` and `xpuway recommend ID`.
 
 ## How to read the numbers
+
+**The quant tables** list what each repository offered when this file was written (`xpuway sizes` asks again).
+
+- **Download** is the files' size; **In memory** is what the model holds while it runs (its per-layer table, where it
+  has one, stays on the SSD), before the context's KV cache.
+- **1 card / 2 cards** say whether the quant fits the reference machine (32 GB cards, 96 GB of RAM) that way, and
+  the suggested start: context × chats at once. **✓** everything in VRAM; **~** it runs, with part of the experts in
+  RAM (slower); **✗** it does not fit, and why. The suggestion is conservative (the KV cache kept to a small share of
+  VRAM); the setup's Parameters step shows what more context or more chats would cost.
+- A dash means the model does not run that way (Hy4 always splits across two cards; the plain-engine families run on
+  one).
+
+**The benchmark tables:**
 
 - **Decode** is how fast the answer is written, in tokens per second (tok/s), for one chat unless the row says
   otherwise. **Prefill** is how fast the prompt is read.
 - **Reference machine:** 2× Intel Arc Pro B70 (32 GB each), Intel Core i7-14700K, Ubuntu 26.04 (kernel 7.0).
-  Most runs had 48 GB of DDR5 RAM; the Qwen4 runs had 96 GB.
+  Most runs had 48 GB of DDR5 RAM; the Qwen4 runs and the quant tables' fit had 96 GB.
 - The runs used made-up prompts (random words, needle-in-a-haystack tests), mostly one run per row. Treat the
   numbers as a guide, not as guarantees. Decode moves by about ±5% between runs.
 - **Quality** is the score on a private set of 24 hard reasoning questions (12 × 2 variants), with the same probe
@@ -44,14 +57,57 @@ model then sits in RAM and it runs slower. Use `xpuway sizes` to see what fits.
 32 GB card. It has its own MTP draft layer, reads pictures and video, and supports up to 1M tokens of context. It
 needs the second engine build (`release/xpuway-1.0-qwen4`), which `./install.sh` builds by default.
 
-| Variation | Size | Download | Notes |
-| --- | --- | --- | --- |
-| **Unsloth UD** (`qwen4-35b-unsloth`) | UD-IQ3_XXS | 16.0 GiB + 10.7 GiB n-gram table | recommended start; every expert fits in VRAM |
-| | UD-IQ4_XS | 19.1 + 10.7 GiB | |
-| | UD-Q4_K_XL | 23.0 + 10.7 GiB | about 15% slower than IQ3_XXS, slightly better quality |
-| | UD-Q5_K_XL / UD-Q6_K_XL | 25.9 + 14.3 / 28.4 + 20.3 GiB | |
-| | Q8_0 | 35.6 + 20.3 GiB | two cards |
-| **AtomicChat Uncensored** (`qwen4-35b-atomicchat`) | AD-IQ3_S … Q8_0 | 29.0–55.9 GiB including the token table | refusals removed; check what it writes |
+### Qwen4-35B-A3B (Unsloth UD)
+
+`qwen4-35b-unsloth` · by Qwen; Unsloth's quantizations · [huggingface.co/unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · Apache-2.0
+
+35B, 3B active, on one card; Flash-Next's design at a smaller size; up to 1M context; its own MTP drafts; pictures and video.
+
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | Notes |
+| --- | ---: | ---: | --- | --- |
+| UD-IQ1_S | 21.3 GB | 9.1 GiB | ✓ 256K × 1 | untested size |
+| UD-IQ1_M | 22.3 GB | 10.1 GiB | ✓ 256K × 1 | untested size |
+| UD-IQ2_XXS | 23.4 GB | 11.1 GiB | ✓ 256K × 1 | untested size |
+| UD-IQ2_XS | 24.5 GB | 12.1 GiB | ✓ 256K × 1 | untested size |
+| UD-IQ2_S | 25.5 GB | 13.1 GiB | ✓ 256K × 1 | untested size |
+| UD-IQ2_M | 26.6 GB | 14.1 GiB | ✓ 256K × 1 | untested size |
+| UD-Q2_K_XL | 27.7 GB | 15.1 GiB | ✓ 256K × 1 | untested size |
+| UD-IQ3_XXS | 28.7 GB | 16.0 GiB | ✓ 256K × 1 | 3-bit i-quant, the bring-up size: 16.0 + 10.7 GiB (n-gram table) |
+| UD-IQ3_S | 29.8 GB | 17.0 GiB | ✓ 256K × 1 | untested size |
+| UD-Q3_K_XL | 30.9 GB | 18.0 GiB | ✓ 256K × 1 | untested size |
+| UD-IQ4_XS | 32.0 GB | 19.1 GiB | ✓ 256K × 1 | ~4-bit i-quant: 19.1 + 10.7 GiB |
+| UD-IQ4_NL | 33.1 GB | 20.1 GiB | ✓ 256K × 1 | untested size |
+| UD-Q4_K_S | 34.2 GB | 21.1 GiB | ✓ 256K × 1 | untested size |
+| UD-Q4_K_M | 35.2 GB | 22.0 GiB | ✓ 256K × 1 | untested size |
+| UD-Q4_K_XL | 36.2 GB | 23.0 GiB | ✓ 256K × 1 | 4-bit: 23.0 + 10.7 GiB |
+| UD-Q5_K_S | 41.3 GB | 24.1 GiB | ✓ 256K × 1 | untested size |
+| UD-Q5_K_M | 42.4 GB | 25.2 GiB | ✓ 256K × 1 | untested size |
+| UD-Q5_K_XL | 43.2 GB | 25.9 GiB | ✓ 256K × 1 | 5-bit: 25.9 + 14.3 GiB |
+| UD-Q6_K | 50.9 GB | 27.2 GiB | ✓ 256K × 1 | untested size |
+| UD-Q6_K_XL | 52.2 GB | 28.4 GiB | ✓ 256K × 1 | 6-bit: 28.4 + 20.3 GiB |
+| Q8_0 | 60.0 GB | 35.6 GiB | ~ 256K × 1 | 8-bit: 35.6 + 20.3 GiB, two cards |
+| UD-Q8_K_XL | 62.3 GB | 37.7 GiB | ~ 256K × 1 | untested size |
+
+### Qwen4-35B-A3B Uncensored (AtomicChat)
+
+`qwen4-35b-atomicchat` · by Qwen; AtomicChat's abliterated quantizations · [huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · Apache-2.0
+
+Qwen4-35B-A3B with the refusal direction removed (AtomicChat 'AD' builds: 3/20 refusals vs 19/20); same engine build as Unsloth's; pictures and video.
+
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | Notes |
+| --- | ---: | ---: | --- | --- |
+| AD-IQ2_XXS | 23.1 GB | 10.9 GiB | ✓ 256K × 1 | untested size |
+| AD-IQ2_XS | 24.2 GB | 11.9 GiB | ✓ 256K × 1 | untested size |
+| AD-IQ3_S | 31.1 GB | 18.3 GiB | ✓ 256K × 1 | 3-bit i-quant: 29.0 GiB with the token table |
+| AD-IQ4_XS | 35.4 GB | 22.3 GiB | ✓ 256K × 1 | ~4-bit: 33.0 GiB |
+| AD-Q4_K_M | 38.6 GB | 25.2 GiB | ✓ 256K × 1 | 4-bit: 35.9 GiB |
+| AD-Q5_K_M | 43.7 GB | 30.0 GiB | ~ 256K × 1 | 5-bit: 40.7 GiB |
+| AD-Q6_K | 54.1 GB | 39.7 GiB | ~ 256K × 1 | 6-bit: 50.4 GiB |
+| Q8_0 | 60.0 GB | 45.2 GiB | ~ 256K × 1 | 8-bit: 55.9 GiB |
 
 **Needs:** one 32 GB card and 32 GB of RAM (48 GB or more if you also generate images or use long contexts).
 
@@ -74,11 +130,54 @@ room for context.
 35B parameters with 3B active per token, on XeStrata's plain engine path, on one card. It uses the GGUF's own MTP
 layer for drafts. Most variations are uncensored ("heretic").
 
-| Variation | Sizes |
-| --- | --- |
-| **heretic** by llmfan46 (`qwen36-heretic`) | Q4_K_M 20.3 GiB · Q5_K_M 23.6 GiB · Q6_K 27.3 GiB |
-| **Unsloth** (`qwen36`) | UD-Q4_K_XL 21.3 GiB · UD-Q6_K_XL 30.4 GiB · Q8_0 35.2 GiB (two cards) |
-| **heretic APEX** by SC117 (`qwen36-apex`) | MINI 13.3 · Compact 15.9 · Quality 21.9 · Balanced 24.2 GiB |
+### Qwen3.6-35B-A3B heretic (llmfan46)
+
+`qwen36-heretic` · by llmfan46, MTP layer kept · [huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF](https://huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF) · Apache-2.0
+
+35B, 3B active; refusals reduced (Heretic + MPOA), so check what it writes; MTP drafts.
+
+✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | Notes |
+| --- | ---: | ---: | --- | --- |
+| Q3_K_M | 17.3 GB | 16.1 GiB | ✓ 200K × 1 | untested size |
+| Q3_K_L | 18.7 GB | 17.4 GiB | ✓ 200K × 1 | untested size |
+| Q4_K_S | 20.4 GB | 19.0 GiB | ✓ 200K × 1 | untested size |
+| Q4_K_M | 21.8 GB | 20.3 GiB | ✓ 200K × 1 | 4-bit: 20.3 GiB, room for longer contexts |
+| Q5_K_S | 24.6 GB | 22.9 GiB | ✓ 200K × 1 | untested size |
+| Q5_K_M | 25.4 GB | 23.6 GiB | ✓ 200K × 1 | 5-bit: 23.6 GiB |
+| Q6_K | 29.3 GB | 27.3 GiB | ✓ 32K × 1 | 6-bit: 27.3 GiB, little room left on one 32 GB card |
+| Q8_0 | 37.8 GB | 35.2 GiB | ✗ 7.1 GiB too big for one card | untested size |
+| BF16 | 71.1 GB | 66.2 GiB | ✗ 38.0 GiB too big for one card | untested size |
+
+### Qwen3.6-35B-A3B (Unsloth)
+
+`qwen36` · by Qwen; GGUFs with the MTP layer by Unsloth · [huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) · Apache-2.0
+
+35B, 3B active, the original model; MTP drafts.
+
+✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | Notes |
+| --- | ---: | ---: | --- | --- |
+| UD-Q4_K_XL | 22.9 GB | 21.3 GiB | ✓ 200K × 1 | 4-bit (Unsloth Dynamic), the engine's tested size: 21.3 GiB |
+| UD-Q6_K_XL | 32.6 GB | 30.4 GiB | ✗ 2.2 GiB too big for one card | 6-bit: 30.4 GiB |
+| Q8_0 | 37.8 GB | 35.2 GiB | ✗ 7.1 GiB too big for one card | 8-bit: 35.2 GiB |
+
+### Qwen3.6-35B-A3B heretic (APEX by SC117)
+
+`qwen36-apex` · by llmfan46; APEX GGUFs by SC117 · [huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF) · Apache-2.0
+
+Llmfan46's heretic model in APEX mixed precision; check what it writes; MTP drafts.
+
+✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | Notes |
+| --- | ---: | ---: | --- | --- |
+| MINI | 14.3 GB | 13.3 GiB | ✓ 200K × 1 | 2 and 3 bits: 13.3 GiB |
+| Compact | 17.0 GB | 15.8 GiB | ✓ 200K × 1 | 3 and 4 bits: 15.9 GiB |
+| Quality | 23.5 GB | 21.9 GiB | ✓ 200K × 1 | mixed 4 to 6 bits, the best by its authors' numbers: 21.9 GiB |
+| Balanced | 26.0 GB | 24.2 GiB | ✓ 128K × 1 | 5 and 6 bits: 24.2 GiB |
 
 **Needs:** one 32 GB card. The experts stay in VRAM and are read from the file (`--mmap-experts`), so RAM use is
 small: 16 GB works and 32 GB is comfortable.
@@ -102,13 +201,100 @@ engine keeps the most used ones on the card (an expert cache that learns from yo
 starts). It runs on one card with a lot of RAM, or split across two cards. Its MTP draft layer (about 5 GB, from the
 original checkpoint) is downloaded and prepared on the first setup.
 
-| Variation | Sizes (download, RAM needed) |
-| --- | --- |
-| **Swift 1.5** by UkisAI (`swift`): about 63% fewer thinking tokens; reads pictures | Q2_0 66.4 GB, 48 GB · IQ2_XS 68.0 GB, 48 GB · **IQ3_XXS 75.8 GB, 60 GB** · IQ3_S 83.6 GB, 62 GB |
-| **ISTA-DASLab GSQ-RCO** (`qwen-gsq`): reads pictures | the same four sizes as Swift |
-| **Unsloth UD** (`unsloth`): text only | UD-IQ1_M 68.0 · UD-Q2_0 70.5 · UD-IQ2_XS 75.8 · UD-Q2_K_XL 79.6 · **UD-IQ3_XXS 83.6** · UD-Q3_K_XL 89.5 · UD-IQ4_XS 93.7 GB |
-| **DavidAU Turbo Brilliance** (`davidau-turbo`): abliterated; reads pictures | IQ3_S 83.9 GB, needs 64 GB RAM |
-| **huihui-ai abliterated** (`huihui-unsloth`, `huihui-swift`) | UD-IQ4_XS, UD-Q4_K_XL, Q8_0, BF16 · Swift IQ2_XS / IQ3_XXS |
+### Swift 1.5 (UkisAI, GSQ-RCO)
+
+`swift` · by UkisAI's fine-tune of Qwen3.8-Flash-Next · [huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
+
+Thinks much shorter (-63% thinking tokens, 1.8x sooner answers by its authors' numbers); reads pictures.
+
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| Q2_0 | 66.5 GB | 35.2 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-bit, the fastest: 66.4 GB, 48 GB of RAM |
+| IQ2_XS | 68.2 GB | 36.7 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-bit i-quant: 68.0 GB, 48 GB |
+| IQ3_XXS | 76.0 GB | 43.9 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3-bit i-quant: 75.8 GB, 60 GB |
+| IQ3_S | 83.7 GB | 51.2 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3.5-bit, matches the full model: 83.6 GB, 62 GB |
+| IQ3_S_G8 | 84.4 GB | 51.8 GiB | ~ 256K × 1 | ✓ 128K × 4 | untested size |
+
+### Qwen3.8-Flash-Next (DavidAU Turbo Brilliance, abliterated GSQ-RCO)
+
+`davidau-turbo` · by SC117's abliterated GSQ-RCO quant, with DavidAU's Turbo Brilliance model card · [huggingface.co/DavidAU/Qwen3.8-Flash-Next-Abliterated-Uncensored-Turbo-Brilliance-50x-Reasoning-Instruct-GSQ-RCO-GGUF](https://huggingface.co/DavidAU/Qwen3.8-Flash-Next-Abliterated-Uncensored-Turbo-Brilliance-50x-Reasoning-Instruct-GSQ-RCO-GGUF) · Apache-2.0
+
+Refusals removed (abliteration): far fewer refusals and reduced safety filtering, so check what it writes. Its reasoning/instruct modes and AI constructs are prompt text from its model card; reads pictures.
+
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| IQ3_S | 83.9 GB | 51.3 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3.5-bit, matches the full model, needs a 64 GB PC: 83.9 GB, 62 GB |
+
+### Qwen3.8-Flash-Next (ISTA-DASLab GSQ-RCO)
+
+`qwen-gsq` · by Qwen; GSQ-RCO quants by ISTA-DASLab · [huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
+
+The original model, the four GSQ-RCO sizes; reads pictures.
+
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| Q2_0 | 66.4 GB | 35.1 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-bit, the fastest: 66.4 GB, 48 GB of RAM |
+| IQ2_XS | 68.0 GB | 36.6 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-bit i-quant: 68.0 GB, 48 GB |
+| IQ3_XXS | 75.8 GB | 43.8 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3-bit i-quant, better quality, slower: 75.8 GB, 60 GB |
+| IQ3_S | 83.6 GB | 51.1 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3.5-bit, matches the full model, needs a 64 GB PC: 83.6 GB, 62 GB |
+
+### Qwen3.8-Flash-Next (Unsloth UD)
+
+`unsloth` · by Unsloth's 1- to 8-bit quantizations · [huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)
+
+1 to 4 bits (UD-IQ1_M to UD-Q4_K_XL) and 5 to 8 bits; with too little RAM part of the experts is read from the SSD.
+
+– Vision · – Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| UD-IQ1_S | 66.4 GB | 35.0 GiB | ~ 256K × 1 | ✓ 128K × 4 | untested size |
+| UD-IQ1_M | 68.0 GB | 36.5 GiB | ~ 256K × 1 | ✓ 128K × 4 | ~1-bit: 68.0 GB |
+| UD-Q2_0 | 70.5 GB | 38.9 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-bit: 70.5 GB |
+| UD-IQ2_XS | 75.8 GB | 43.8 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-bit i-quant: 75.8 GB |
+| UD-Q2_K_XL | 79.6 GB | 47.3 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-3-bit: 79.6 GB |
+| UD-IQ3_XXS | 83.6 GB | 51.1 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3-bit i-quant: 83.6 GB |
+| UD-Q3_K_XL | 89.5 GB | 56.5 GiB | ~ 256K × 1 | ~ 128K × 4 | 3-bit: 89.5 GB |
+| UD-IQ4_XS | 93.7 GB | 60.4 GiB | ~ 256K × 1 | ~ 128K × 4 | ~4-bit i-quant: 93.7 GB |
+| UD-Q4_K_XL | 111.3 GB | 76.9 GiB | ~ 256K × 1 | ~ 128K × 4 | 4-bit, EXPERIMENTAL: 77 GB of experts |
+| UD-Q5_K_XL | 158.3 GB | 120.6 GiB | ✗ needs 104.5 GiB of RAM, 83.7 usable | ~ 128K × 4 | untested size |
+| UD-Q6_K_XL | 169.2 GB | 130.7 GiB | ✗ needs 114.6 GiB of RAM, 83.7 usable | ~ 128K × 4 | untested size |
+| Q8_0 | 188.2 GB | 148.5 GiB | ✗ needs 132.4 GiB of RAM, 83.7 usable | ✗ streams from the SSD | 8-bit |
+| BF16 | 354.0 GB | 302.9 GiB | ✗ needs 286.8 GiB of RAM, 83.7 usable | ✗ streams from the SSD | untested size |
+
+### Qwen3.8-Flash-Next (huihui-ai, abliterated)
+
+`huihui-unsloth` · by huihui-ai's uncensored copy, Unsloth's sizes · [huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF)
+
+Refusals removed (abliteration): far fewer refusals and reduced safety filtering, so check what it writes. Unsloth's 4- and 8-bit files.
+
+– Vision · – Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| UD-IQ4_XS | 93.7 GB | 60.4 GiB | ~ 256K × 1 | ~ 128K × 4 | ~4-bit i-quant (Unsloth v3.0's three shards): 93.7 GB |
+| UD-Q4_K_XL | 111.3 GB | 76.9 GiB | ~ 256K × 1 | ~ 128K × 4 | 4-bit: 77 GB |
+| Q8_0 | 188.2 GB | 148.5 GiB | ✗ needs 132.4 GiB of RAM, 83.7 usable | ✗ streams from the SSD | 8-bit |
+| BF16 | 354.0 GB | 302.9 GiB | ✗ needs 286.8 GiB of RAM, 83.7 usable | ✗ streams from the SSD | the unquantized weights |
+
+### Swift 1.5 (huihui-ai, abliterated)
+
+`huihui-swift` · by huihui-ai's uncensored version of Swift 1.5 · [huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF)
+
+Swift 1.5 with its refusals removed: far fewer refusals and reduced safety filtering, so check what it writes.
+
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| IQ2_XS | 68.2 GB | 36.7 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-bit i-quant: 68.1 GB, 48 GB of RAM |
+| IQ3_XXS | 76.0 GB | 43.9 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3-bit i-quant: 75.8 GB, 60 GB |
 
 **Needs:** one or two 32 GB cards and 48–64 GB of RAM (see the size list). With one card, 18–31 GiB of RAM is held
 for the experts, depending on context and the number of chats. Fast NVMe storage helps the first start.
@@ -131,9 +317,20 @@ A follow-up message in a long chat reuses the conversation cache: on a 124K-toke
 A large MoE on XeStrata's plain path, quantized by peasantsmith (Project Maya). It answers one chat at a time: its
 weights do not fit in VRAM, so the engine runs it with no parallel slots.
 
-| Variation | Sizes (model + MTP/side files) |
-| --- | --- |
-| **Hy4-Flash Maya** (`hy4-maya`) | Maya-XS (IQ2_XXS) 44.8 + 63.4 GB · Maya-S (IQ2_S) 53.0 + 63.4 GB · **Maya-M (IQ3_XXS) 68.4 + 63.4 GB** · Maya-L (IQ4_XS) 89.5 + 63.4 GB |
+### Hy4-Flash Maya (peasantsmith)
+
+`hy4-maya` · by peasantsmith's Maya quantizations of Hy4-Flash · [huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)
+
+Text only (no vision tower); its MTP drafter is the sub-variant's file; Strata offers no batch slots for it, so concurrency above 1 is untested.
+
+– Vision · – Video · – Image gen · ✓ MTP drafts · – Batching
+
+| Quant | Download | In memory | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- |
+| Maya-XS IQ2_XXS | 108.1 GB | 41.7 GiB | ✓ 512K × 1 | IQ2_XXS, 44.8 + 63.4 GB |
+| Maya-S IQ2_S | 116.3 GB | 49.3 GiB | ✓ 512K × 1 | IQ2_S, 53.0 + 63.4 GB |
+| Maya-M IQ3_XXS | 131.8 GB | 63.7 GiB | ~ 512K × 1 | IQ3_XXS, 68.4 + 63.4 GB |
+| Maya-L IQ4_XS | 152.9 GB | 83.4 GiB | ~ 512K × 1 | IQ4_XS, 89.5 + 63.4 GB |
 
 **Needs:** two 32 GB cards and 64 GB or more of RAM.
 
@@ -145,9 +342,33 @@ weights do not fit in VRAM, so the engine runs it with no parallel slots.
 1.8B active parameters out of 128 experts, with a 3-pass loop and a 32K context. A thinking model: give it enough
 `max_tokens`, or the answer ends up in `reasoning_content`.
 
-| Variation | Sizes (download, VRAM) |
-| --- | --- |
-| **Inkling-2-Mini** (`inkling`) and the **QSA** build (`inkling-qsa`) | SQ-20 19.3 GB, 22.5 GiB · SQ-15 14.3 GB, 17.9 GiB · SQ-10 10.5 GB, 14.3 GiB |
+### Inkling-2-Mini (QSA)
+
+`inkling-qsa` · by Thinking Machines; .strata by strata-engine; QSA indexer by tamanekokoro · [huggingface.co/strata-engine/Inkling-2-Mini-Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · Apache-2.0
+
+1.8B active of 128 experts, a 3-pass loop, hybrid attention; the block-sparse QSA indexer makes long chats faster, though it may miss details far back. Text only, 32K context.
+
+– Vision · – Video · – Image gen · – MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | Notes |
+| --- | ---: | ---: | --- | --- |
+| SQ-10 | 10.5 GB | 9.8 GiB | ✓ 32K × 8 | 2- and 3-bit experts, the smallest: 10.5 GB, 14.3 GiB of card |
+| SQ-15 | 14.3 GB | 13.4 GiB | ✓ 32K × 8 | 4- and 5-bit experts, the middle: 14.3 GB, 17.9 GiB of card |
+| SQ-20 | 19.3 GB | 18.0 GiB | ✓ 32K × 8 | NVFP4 and MXFP8 experts as published, the largest: 19.3 GB, 22.5 GiB of card |
+
+### Inkling-2-Mini
+
+`inkling` · by Thinking Machines; .strata by strata-engine · [huggingface.co/strata-engine/Inkling-2-Mini-Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · Apache-2.0
+
+The same model without the QSA indexer: exact recall of many facts at once is better here than with it. Text only, 32K context.
+
+– Vision · – Video · – Image gen · – MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | Notes |
+| --- | ---: | ---: | --- | --- |
+| SQ-10 | 10.5 GB | 9.8 GiB | ✓ 32K × 3 | 2- and 3-bit experts: 10.5 GB, 14.3 GiB of card |
+| SQ-15 | 14.3 GB | 13.4 GiB | ✓ 32K × 3 | 4- and 5-bit experts: 14.3 GB, 17.9 GiB of card |
+| SQ-20 | 19.3 GB | 18.0 GiB | ✓ 32K × 3 | NVFP4 and MXFP8 experts as published: 19.3 GB, 22.5 GiB of card |
 
 **Needs:** one card with enough VRAM for the size (all of it stays on the card); RAM use is under 1 GB.
 
@@ -159,9 +380,20 @@ weights do not fit in VRAM, so the engine runs it with no parallel slots.
 A 9B dense model whose 32-layer block runs in a loop 56 times, with QSA sparse attention, 512K context, text and
 pictures.
 
-| Variation | Sizes |
-| --- | --- |
-| **SenseNova-Loop-9B QSA** by MistVVK (`sensenova-loop-qsa`) | Q4_K_M 6.0 GB · Q5_K_M 6.8 GB · Q8_0 9.9 GB · BF16 18.6 GB |
+### SenseNova-Loop-9B (QSA)
+
+`sensenova-loop-qsa` · by SenseNova (Apache-2.0); the QSA GGUFs by MistVVK · [huggingface.co/MistVVK/SenseNova-Loop-9B-QSA-GGUF](https://huggingface.co/MistVVK/SenseNova-Loop-9B-QSA-GGUF) · Apache License 2.0
+
+9B dense, 32 layers run 56 times with two-stream mHC; block-sparse QSA attention; text and images, up to 512K context. The plain serve path: one request at a time is what is proven.
+
+✓ Vision · – Video · – Image gen · – MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | Notes |
+| --- | ---: | ---: | --- | --- |
+| Q4_K_M | 6.0 GB | 5.6 GiB | ✓ 32K × 2 | 4-bit, with QSA indexers: 6.0 GB |
+| Q5_K_M | 6.8 GB | 6.3 GiB | ✓ 32K × 2 | 5-bit: 6.8 GB |
+| Q8_0 | 9.9 GB | 9.3 GiB | ✓ 32K × 2 | 8-bit: 9.9 GB |
+| BF16 | 18.6 GB | 17.3 GiB | ✓ 32K × 2 | the unquantized weights: 18.6 GB |
 
 **Needs:** one card with 16 GB or more. Not benchmarked on the reference machine.
 
