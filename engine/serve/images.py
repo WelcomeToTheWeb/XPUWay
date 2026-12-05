@@ -5963,6 +5963,10 @@ def ledger_fit(gen: ImageGen, need: dict, job: dict | None = None) -> int:
     owner = gen._owner()
     if held > 0:          # what it holds now, before the room is read: its own MiB are not room for it
         led.hold("image", held, owner, whole=True)
+    if free > 0 and held > 0:
+        # the text engine answers nothing now (the turn waited for its requests): the free VRAM is what it leaves
+        # for good, so the base is read again here rather than kept from a moment it held more (Ledger.rebase)
+        led.rebase(free, owner)
     room = led.room(free)
     extra = max(0, free - gen.reserve - room) if room is not None else 0
     budget = gen.fit(extra)

@@ -347,6 +347,31 @@ class Ledger:
                 state["base_mib"], state["base_ready"] = None, 0.0   # nothing was just released: read it again at once
             return eid
 
+    def rebase(self, device_free_mib: int, pid: int) -> bool:
+        """The device is quiet now (the caller holds the GPU's turn and the text engine answers no request: an image
+        job's start): the base is read from `device_free_mib` at once, though process `pid`'s own entries were just
+        set (their MiB are what it holds, exact), when every other entry is exact, allocated and settled.  Without
+        this, a base read while the text engine (no entry: its VRAM is the base's) held a prefill's or a verify's
+        buffers for a moment stays too low, and every image job after it gets a smaller budget (observed with
+        Qwen4-35B-A3B and Qwen-Image beside it on one card, 2026-12-04: 4242, 3614, 3174, 2947 MiB, then too small
+        for a 1024x1536 image) -> whether the base was read."""
+        now = time.time()
+        with self._locked() as state:
+            self._purge(state, now)
+            if now < float(state.get("base_ready", 0.0)) or now - float(state.get("last_removed", 0.0)) < self.settle_s:
+                return False
+            own = [e for e in state["entries"] if int(e["pid"]) == pid]
+            others = [e for e in state["entries"] if int(e["pid"]) != pid]
+            if not all(e.get("exact") and e["state"] == ALLOCATED for e in own):
+                return False
+            if not all(e.get("exact") and e["state"] == ALLOCATED and now - float(e.get("time", 0.0)) >= self.settle_s
+                       for e in others):
+                return False
+            state["base_mib"] = int(device_free_mib)
+            for e in state["entries"]:
+                e["base"] = int(e["mib"])
+            return True
+
     def find(self, purpose: str, pid: int) -> str | None:
         """Process `pid`'s entry for `purpose`, its id; None when there is none."""
         for e in self.entries():

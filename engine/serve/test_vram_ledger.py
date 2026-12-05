@@ -174,6 +174,27 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(self.ledger.room(5000), 4900)          # the base read again: 5000, with it in it
         self.assertEqual(self.ledger.room(None), 4900)
 
+    def test_rebase_at_a_quiet_moment(self):
+        # the base read while the text engine (no entry) held a prefill's buffers: 1955 MiB free; it let them go
+        # (3588 free), and each image job touched its own entry first, so the base was never read again
+        image = self.other()
+        self.ledger.hold("image", 1198, image)
+        time.sleep(0.6)
+        self.assertEqual(self.ledger.room(1955), 1855)
+        self.ledger.hold("image", 1300, image)                  # the job's start: its entry changes
+        self.assertEqual(self.ledger.room(3588), 1855 - 102)    # the stale base binds: 1955 - (1300 - 1198) - 100
+        self.assertTrue(self.ledger.rebase(3588, image))        # quiet: read again, with its 1300 in it
+        self.assertEqual(self.ledger.room(3588), 3488)
+
+    def test_rebase_waits_for_another_engine(self):
+        image, translation = self.other(), self.other()
+        self.ledger.hold("image", 1000, image)
+        self.ledger.hold("translation", 2000, translation, exact=False)   # a budget, not yet in the report
+        self.assertFalse(self.ledger.rebase(9000, image))
+        rid = self.ledger.reserve(500, "vision", 9000, pid=translation)
+        self.assertIsNotNone(rid)
+        self.assertFalse(self.ledger.rebase(9000, image))       # a reservation is not in the report either
+
     def test_base_read_with_a_new_holder(self):
         # an old base (another model's day), then an image engine started and entered with what it holds: the first
         # report reads the base again with it in it, as an empty ledger's would
