@@ -100,6 +100,30 @@ SPDX-License-Identifier: LGPL-3.0-or-later
                        font: 12px/1.6 var(--st-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; min-height: 120px; }
 /* the state card: the model's name beside the title */
 .state-model { font-weight: var(--st-fw-medium); color: var(--st-accent-text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Overview's model list (XPUWay's router): one row per running model, as the terminal UI's Servers list */
+.dash .mrows { display: flex; flex-direction: column; gap: 2px; }
+.dash .mrow { display: grid; grid-template-columns: 12px minmax(0, 2.4fr) minmax(0, 1.1fr) repeat(3, minmax(0, .8fr)) minmax(0, .9fr) 84px;
+              align-items: center; gap: 12px; padding: 8px 10px; border-radius: var(--st-r-md); font-size: 13px; }
+.dash .mrow.cur { background: var(--st-accent-tint); }
+.dash .mrow__dot { width: 8px; height: 8px; border-radius: 50%; background: var(--xw-ok, var(--st-accent)); }
+.dash .mrow__dot[data-s="generating"], .dash .mrow__dot[data-s="reading"] { background: var(--st-accent); }
+.dash .mrow__dot[data-s="loading"], .dash .mrow__dot[data-s="queued"] { background: var(--st-warn); }
+.dash .mrow__dot[data-s="error"], .dash .mrow__dot[data-s="unknown"] { background: var(--st-danger); }
+.dash .mrow__name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dash .mrow__state { color: var(--st-ink-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dash .mrow__state[data-s="generating"], .dash .mrow__state[data-s="reading"] { color: var(--st-accent-text); }
+.dash .mrow__f { color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.dash .mrow__f.mono { font-family: var(--st-font-mono); font-size: 12px; }
+.dash .mrow__cur { font-size: 11px; color: var(--st-accent-text); text-align: right; white-space: nowrap; }
+@media (max-width: 1100px) {
+  .dash .mrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; }
+  .dash .mrow__name { flex: 1 1 calc(100% - 140px); }
+  .dash .mrow__f { padding-left: 20px; }
+  .dash .mrow__f + .mrow__f { padding-left: 0; }
+  .dash .mrow > span:empty { display: none; }
+  .dash .mrow__cur { margin-left: auto; }
+}
+
 /* Overview's XPU rows: a head line, three meters (label, bar, value, last two minutes), a foot line */
 .dash .xrows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 14px 28px; }
 .dash .xrow { display: flex; flex-direction: column; gap: 5px; min-width: 0; }

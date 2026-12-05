@@ -118,6 +118,10 @@ function spark(values, max, c) {
 // ------------------------------------------------------------------ state
 
 let xpu = null, met = null, lastOk = 0, xpuErr = "";
+// XPUWay's router: every running model (GET api/router) and each one's /metrics (X-XPUWay-Model picks it); empty when
+// the page is served by a model's own port
+let routed = [], routedAt = 0;
+const others = new Map();   // model id -> {met, err}
 const slotHist = new Map();   // slot -> {rate: [...], prev: {gen, t}, ema}
 const totalHist = [];
 
@@ -166,6 +170,7 @@ async function tick() {
   if (!partOpen("requests")) {
     try { xpu = await get("api/xpu"); xpuErr = ""; } catch (e) { xpuErr = e.message; }
   }
+  if (partOpen("overview")) await readModels();
   $("error").hidden = !xpuErr;
   if (xpuErr) text("error", `XPU figures unavailable: ${xpuErr}`);
   redraw();
@@ -175,7 +180,7 @@ function loop() { tick().catch(() => {}).finally(() => setTimeout(loop, 1000)); 
 function redraw() {
   if (!open()) return;
   if (met && partOpen("overview")) { renderKpis(); renderLanes(); renderThroughput(); }
-  if (partOpen("overview")) { renderModel(); renderXpuRows(); }
+  if (partOpen("overview")) { renderModels(); renderModel(); renderXpuRows(); }
   if (met && partOpen("xpus")) renderSystem();
   if (xpu && partOpen("xpus")) { renderCards(); renderTimeline(); }
   if (partOpen("overview")) renderPowerVram();
@@ -224,6 +229,68 @@ function renderPowerVram() {
   }
 }
 
+// ------------------------------------------------------------------ Overview's model list (the router's models)
+async function readModels() {
+  if (Date.now() - routedAt > 10000) {
+    routedAt = Date.now();
+    try {
+      const r = await fetch("api/router", {cache: "no-store"});
+      routed = r.ok ? ((await r.json()).models || []) : [];
+    } catch (e) { routed = []; }
+  }
+  if (routed.length < 2) return;
+  await Promise.all(routed.filter((m) => !m.current).map(async (m) => {
+    try {
+      const r = await fetch("metrics", {headers: {...headers(), "X-XPUWay-Model": m.id}, cache: "no-store"});
+      others.set(m.id, r.ok ? {met: await r.json(), err: ""}
+                            : {met: null, err: r.status === 401 ? "needs its API key (About > Settings)" : `HTTP ${r.status}`});
+    } catch (e) { others.set(m.id, {met: null, err: e.message}); }
+  }));
+}
+// each model's metrics: the page's own from app.js, the others' from readModels
+function metricsOf(m) { return m.current ? {met, err: ""} : (others.get(m.id) || {met: null, err: "reading…"}); }
+function renderModels() {
+  const panel = document.getElementById("d-models-panel");
+  panel.hidden = routed.length < 2;
+  if (panel.hidden) return;
+  let busyAll = 0, rateAll = 0;
+  html("models", routed.map((m) => {
+    const {met: mm, err} = metricsOf(m);
+    const live = (mm && mm.live) || {}, eng = (mm && mm.engine) || {}, t = (mm && mm.totals) || {};
+    const slots = slotsOf(live), par = live.parallel || slots.length || eng.batch_slots || 0;
+    const busy = slots.filter((s) => s.state !== "idle").length;
+    const st = mm ? (live.loading ? "loading" : live.state || "idle") : "unknown";
+    const rate = num(live.tok_s) && st !== "idle" ? live.tok_s : 0;
+    busyAll += busy; rateAll += rate;
+    const cards = ((mm && mm.hardware && mm.hardware.gpus) || []).map((g) => {
+      const c = ((xpu && xpu.cards) || []).find((x) => x.pci === g.pci);
+      return c ? `xpu${c.index}` : g.pci;
+    });
+    const word = {idle: "idle", generating: "generating", reading: "reading", queued: "queued", loading: "loading",
+                  error: "error", unloaded: "unloaded", unknown: "–"}[st] || st;
+    return `<div class="mrow${m.current ? " cur" : ""}" title="${m.current ? "This page talks to this model; the parts below are its" : ""}">
+      <span class="mrow__dot" data-s="${esc(st)}"></span>
+      <span class="mrow__name" title="${esc(m.label || m.id)}">${esc(m.label || m.id)}</span>
+      <span class="mrow__state" data-s="${esc(st)}">${esc(word)}${rate ? ` ${fmt(rate, 1)} t/s` : ""}</span>
+      <span class="mrow__f">${mm ? `${busy}/${par} busy` : esc(err)}</span>
+      <span class="mrow__f">${mm ? `${kfmt(eng.max_context || eng.context)} context` : ""}</span>
+      <span class="mrow__f">${mm ? `${fmt(t.requests || 0)} requests` : ""}</span>
+      <span class="mrow__f mono">${esc(cards.join(" + "))} :${esc(m.port)}</span>
+      ${m.current ? `<span class="mrow__cur">shown below</span>` : `<span></span>`}
+    </div>`;
+  }).join(""));
+  text("models-sum", `${routed.length} running · ${busyAll} busy${rateAll ? ` · ${fmt(rateAll, 1)} t/s` : ""}`);
+}
+// the model on each card, from every model's /metrics (the router's list), else this server's alone
+function cardModels() {
+  const out = new Map();
+  for (const m of routed.length > 1 ? routed : []) {
+    const mm = metricsOf(m).met;
+    for (const g of (mm && mm.hardware && mm.hardware.gpus) || []) out.set(g.pci, [...(out.get(g.pci) || []), m]);
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------ Overview's XPU rows (the terminal UI's Running view)
 // the model's name over the state (XPUWay's label: alias · model quant), when the server was started by xpuway
 function renderModel() {
@@ -241,6 +308,7 @@ function renderXpuRows() {
   const cards = (xpu && xpu.cards) || [];
   text("xrows-src", cards.length ? (xpu.source === "xpumd" ? "from xpumd" : `from ${xpu.source}`) : "");
   if (!xpu) return;
+  const byCard = cardModels();
   if (!cards.length) { html("xrows", `<div class="muted">No Intel GPU found.</div>`); }
   else {
     html("xrows", cards.map((c) => {
@@ -248,7 +316,11 @@ function renderXpuRows() {
       const g = gpuOf(c);
       const roles = ((g && g.roles) || []).map((r) => ROLE[r] || r);
       if (!roles.length && c.role) roles.push(c.layers && c.layers !== "all" ? `layers ${c.layers}` : "text model");
-      const use = roles.length ? `this server: ${roles.join(", ")}` : "another server, or free";
+      // with the router: the model(s) on the card by name; else whether this server uses it
+      const on = byCard.get(c.pci) || [];
+      const use = on.length ? on.map((m) => m.label || m.id).join(", ")
+        : roles.length ? `this server: ${roles.join(", ")}` : byCard.size ? "free" : "another server, or free";
+      if (on.length && !roles.length) roles.push("model");
       const below = c.link_max_gen && (c.link_gen < c.link_max_gen || c.link_width < c.link_max_width);
       const link = c.link_gen ? `Gen${c.link_gen} x${c.link_width}${below ? ` of Gen${c.link_max_gen} x${c.link_max_width}` : ""}` : "";
       const load = num(c.compute) ? c.compute : c.busy;

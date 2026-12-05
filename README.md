@@ -154,8 +154,9 @@ Any OpenAI- or Anthropic-compatible app works the same way: point its base URL a
 
 **One address for every model.** `xpuway router on` (or `o` on the UI's Running screen) puts a router on port 32123
 (`xpuway router on PORT local|network` picks another). A request goes to the running model its `"model"` field names:
-the model's id, one of its aliases, or the name the UI shows. `GET /v1/models` lists every running model, and the chat
-page gets a model picker. The server set to the router's port moves to a port of its own on this machine (1000 higher)
+the model's id, one of its aliases, or the name the UI shows. `GET /v1/models` lists every running model, the chat
+page gets a model picker, and its Monitor lists every running model (state, speed, busy chats, cards) and names the model
+on each card. The server set to the router's port moves to a port of its own on this machine (1000 higher)
 at its next start; servers on other ports keep answering there too. The router holds no key: an API key goes to the
 model's server, which checks it as before. `xpuway router off` turns it off.
 

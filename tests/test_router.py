@@ -148,6 +148,16 @@ class RouterTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in models], ["xpuway-unsloth", "xpuway-atomic"])
         self.assertEqual([m["current"] for m in models], [False, True])
 
+    def test_header_picks_the_model_over_the_cookie(self):
+        # the Monitor reads every model's figures with X-XPUWay-Model, whatever the page's picker says
+        _, body = self.req("GET", "/metrics", headers={"Cookie": "xpuway_model=xpuway-unsloth",
+                                                       "X-XPUWay-Model": "xpuway-atomic", "Authorization": "Bearer k1"})
+        self.assertEqual(json.loads(body)["server"], "xpuway-atomic")
+        # a body's model still wins over the header
+        _, body = self.req("POST", "/v1/chat/completions", {"model": "WebAI-Max", "messages": []},
+                           {"X-XPUWay-Model": "xpuway-atomic"})
+        self.assertEqual(json.loads(body)["server"], "xpuway-unsloth")
+
     def test_models_merged_with_the_clients_key(self):
         _, body = self.req("GET", "/v1/models")
         self.assertEqual([m["id"] for m in json.loads(body)["data"]], ["xpuway-unsloth", "WebAI-Max"])

@@ -732,6 +732,12 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
       <div class="notice dash-error" id="d-error" role="status" hidden></div>
 
       <div class="mon-part dash" id="mon-overview" role="tabpanel">
+      <!-- XPUWay: every running model when the router serves them on one address (as the terminal UI's Servers list);
+           the parts below are the one this page talks to (dashboard.js renderModels) -->
+      <section class="panel models-panel" id="d-models-panel" aria-label="Models" hidden>
+        <div class="ph"><h2>Models</h2><span class="muted" id="d-models-sum"></span></div>
+        <div class="mrows" id="d-models"></div>
+      </section>
       <div class="st-card state-card">
         <div class="state-card__head">
           <span class="card-title" data-i18n="mon.state">Model state</span>

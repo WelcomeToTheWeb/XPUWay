@@ -2,8 +2,9 @@
 
 A request goes to the server whose model it names: the "model" field of its JSON body (OpenAI and Anthropic requests),
 matched against each server's model names and aliases (its /v1/models) and the name XPUWay shows for it (its label).
-A request that names none (the web page's own traffic: its status, Monitor, About, pictures) goes to the model chosen in
-the page's picker (the cookie xpuway_model), else to the oldest running server.  GET /v1/models lists every running
+A request that names none (the web page's own traffic: its status, Monitor, About, pictures) goes to the model its
+X-XPUWay-Model header names (the Monitor reads every model's figures so), else to the one chosen in the page's picker
+(the cookie xpuway_model), else to the oldest running server.  GET /v1/models lists every running
 model; GET /api/router lists them for the web page's picker.
 
 It holds no key of its own: a request's Authorization goes to the server, which checks it as it does on its own port.
@@ -16,6 +17,7 @@ import time
 import urllib.parse
 
 COOKIE = "xpuway_model"
+HEADER = "X-XPUWay-Model"
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding",
        "upgrade", "host", "content-length"}
 REFRESH_S = 3.0              # how often the list of servers and their model names is read again
@@ -99,7 +101,7 @@ def make_handler(table: Table, fetch_models):
 
         def _pick(self, body: bytes) -> tuple[dict | None, str | None]:
             """The server for this request, and the name it asked for (None: the page's choice or the first)."""
-            asked = model_of(body, self.headers.get("Content-Type", ""))
+            asked = model_of(body, self.headers.get("Content-Type", "")) or self.headers.get(HEADER) or None
             if asked:
                 return table.find(asked), asked
             chosen = table.find(cookie_model(self.headers.get("Cookie")))
