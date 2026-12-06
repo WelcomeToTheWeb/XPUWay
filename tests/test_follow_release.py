@@ -91,6 +91,19 @@ class FollowRelease(unittest.TestCase):
         new = self.rel("r13")
         self.assertIsNone(X.newer_release(self.cfg(new)["cfg"]))
 
+    def test_gone_release_moves_to_newest_of_its_shape(self):
+        # a deb/rpm upgrade replaced xpuway-1.0.3-qwen4 by 1.0.4's: the config follows, its engine differs or not
+        old = self.root / "release" / "xpuway-1.0.3-qwen4"
+        self.rel("xpuway-1.0.4", engine=b"F")
+        q = self.rel("xpuway-1.0.4-qwen4", engine=b"Q", geometry="qwen4_35b_a3b")
+        said = []
+        m = X.follow_release(self.cfg(old), say=said.append)
+        self.assertEqual(m["cfg"]["exe"], str(q / "engine/strata"))
+        self.assertIn("no longer installed", said[0])
+        self.assertIsNone(X.newer_release(self.cfg(old, release_pin=True)["cfg"]))
+        f = self.root / "release" / "xpuway-1.0.3"
+        self.assertEqual(X.newer_release(self.cfg(f)["cfg"]), self.root / "release" / "xpuway-1.0.4")
+
 
 if __name__ == "__main__":
     unittest.main()

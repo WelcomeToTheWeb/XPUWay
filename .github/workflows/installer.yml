@@ -9,7 +9,9 @@
 # touches the machine's working XPUWay folder, its configs or its running models, and it uses no GPU.
 #
 # Output: a release named after the tag with
-#   xpuway-VERSION-linux-x86_64.run   the installer for Linux and for Linux in WSL2 (sh FILE --help)
+#   xpuway-VERSION-linux-x86_64.run   the installer for Linux and for Linux in WSL2, per user (sh FILE --help)
+#   xpuway_VERSION-1_amd64.deb        Ubuntu/Debian, system-wide into /opt/xpuway
+#   xpuway-VERSION-1.x86_64.rpm       Fedora/RHEL, system-wide into /opt/xpuway (the runner needs rpmbuild: apt install rpm)
 #   Install-XPUWay.ps1                the Windows installer (sets up WSL2, then runs the .run inside it)
 #   SHA256SUMS
 name: Installer
@@ -72,7 +74,11 @@ jobs:
             echo "$notes"
             echo
             echo "## Install"
-            echo "- **Linux** (Ubuntu 26.04 or newer, an Intel Arc GPU): \`sh xpuway-$(cat VERSION)-linux-x86_64.run --deps\`"
+            v="$(cat VERSION)"
+            echo "Linux needs glibc 2.43 or newer (Ubuntu 26.04, Fedora 44) and an Intel Arc GPU."
+            echo "- **Ubuntu / Debian**: \`sudo apt install ./xpuway_${v}-1_amd64.deb\`"
+            echo "- **Fedora / RHEL**: \`sudo dnf install ./xpuway-${v}-1.x86_64.rpm\`"
+            echo "- **Any Linux, no root** (into ~/.local): \`sh xpuway-${v}-linux-x86_64.run --deps\`"
             echo "- **Windows** (10 22H2 or 11, an Intel Arc GPU): put both files in one folder, then in PowerShell:"
             echo "  \`powershell -ExecutionPolicy Bypass -File .\\Install-XPUWay.ps1\`"
             echo

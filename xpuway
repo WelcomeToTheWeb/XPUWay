@@ -84,7 +84,11 @@ try:
     __version__ = (HERE / "VERSION").read_text().strip()
 except OSError:
     __version__ = "1.0"
-CONFIGS = HERE / "configs"
+# A system package (deb/rpm: /opt/xpuway, SYSTEM_INSTALL there) is read-only: each user's configs and presets live in
+# ~/.local/share/xpuway instead.  A checkout or a ~/.local install keeps them beside the program, as always.
+SYSTEM_INSTALL = (HERE / "SYSTEM_INSTALL").is_file() or not os.access(HERE, os.W_OK)
+USER_DATA = Path.home() / ".local/share/xpuway" if SYSTEM_INSTALL else HERE
+CONFIGS = USER_DATA / "configs"
 STATE = Path.home() / ".local/state/xpuway"
 LOG = STATE / "server.log"
 DEFAULT_PORT = 32123
@@ -789,10 +793,16 @@ def newer_release(cfg: dict) -> Path | None:
     if (cfg.get("xpuway") or {}).get("release_pin"):
         return None
     rel = release_of(cfg)
-    if not (rel / "engine").is_dir():
-        return None
     def made(r: Path) -> float:
         return (r / "BUILDINFO").stat().st_mtime if (r / "BUILDINFO").is_file() else 0.0
+    if not (rel / "engine").is_dir():
+        # its release is gone (a deb/rpm upgrade replaces the releases): the newest of the same shape, named by the
+        # release's name as BUILDINFO went with it (release_name in install.sh: -qwen4 for Qwen4-35B-A3B)
+        g = "qwen4_35b_a3b" if rel.name.endswith("-qwen4") else "flash_next"
+        live = [r for r in (HERE / "release").glob("*") if r.is_dir() and release_geometry(r) == g
+                and (r / "engine/strata").exists() and (r / "serve/server.py").is_file()
+                and (r / ".venv/bin/python").exists()] if (HERE / "release").is_dir() else []
+        return max(live, key=lambda r: (made(r), str(r))) if live else None
     mine = [p for p in (rel / "engine").rglob("*") if p.is_file() and not p.is_symlink()]
     links = {p.relative_to(rel): os.readlink(p) for p in (rel / "engine").rglob("*") if p.is_symlink()}
     g = release_geometry(rel)
@@ -814,6 +824,7 @@ def follow_release(m: dict, say=print) -> dict:
     if new is None:
         return m
     old = release_of(m["cfg"])
+    gone = not (old / "engine").is_dir()
     prefix = str(Path(m["cfg"]["exe"]).parent.parent)       # as the config spells it
     path = Path(m["path"])
     text = path.read_text()
@@ -825,7 +836,8 @@ def follow_release(m: dict, say=print) -> dict:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text)
     tmp.replace(path)
-    say(f"{m['id']}: moved from release {old.name} to {new.name} (the same engine; a newer server and web page)")
+    say(f"{m['id']}: moved from release {old.name} to {new.name} " +
+        ("(its release is no longer installed)" if gone else "(the same engine; a newer server and web page)"))
     return {**m, "cfg": json.loads(text)}
 
 
@@ -2715,7 +2727,7 @@ def vision_words(mode: str, video: dict | None = None) -> str:
 
 
 # ---- presets: a model and how it runs, under a name (presets/NAME.json)
-PRESETS = HERE / "presets"
+PRESETS = USER_DATA / "presets"
 PRESET_KEYS = ("model", "context", "concurrency", "gpus", "card", "vision", "video", "port", "network", "aliases",
                "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "cards", "shared", "note")
 
