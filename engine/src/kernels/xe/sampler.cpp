@@ -22,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -357,7 +358,9 @@ inline void group_argmax_local(const sycl::nd_item<2>& it, const float* val, con
 }
 
 sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, const int* history,
-                         int history_len, SamplerParams pp, int k, int nb, float* lv, int* li) {
+                         int history_len, SamplerParams pp, int k, int nb, float* lv, int* li,
+                         const SamplerParams* rows = nullptr) {
+    const SamplerParams pp_all = pp;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sc(sycl::range<1>(SPLIT_BL), h);
         sycl::local_accessor<uint8_t, 1> taken(sycl::range<1>(SPLIT_BL), h);
@@ -367,6 +370,11 @@ sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int 
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) nb * SPLIT_T}, {1, (size_t) SPLIT_T}),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), j = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+            // XPUWay: a batch window's rows each with its own parameters (sample_token_rows; a row whose
+            // penalty_last_n is negative keeps the window's argmax: nothing to list); its masks are its own (row 0)
+            const SamplerParams pp = rows ? rows[t] : pp_all;
+            if (rows && pp.penalty_last_n < 0) return;
+            const int mrow = rows ? 0 : t;
             const int base = j * SPLIT_BL, n = sycl::min(SPLIT_BL, n_vocab - base);
             const float* l = logits + (size_t) t * n_vocab;
             // the penalty window, as load_window takes it, as a bitmap of this block's ids
@@ -391,7 +399,7 @@ sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int 
             }
             for (int c = tid; c < n; c += SPLIT_T) {
                 const int cnt = use_bits && (bits[c >> 5] & (1u << (c & 31))) ? history_count(hrow, hlen, base + c) : 0;
-                sc[c] = apply_penalties(biased(pp, l, base + c, t, n_vocab), cnt, pp);
+                sc[c] = apply_penalties(biased(pp, l, base + c, mrow, n_vocab), cnt, pp);
                 taken[c] = 0;
             }
             sycl::group_barrier(it.get_group());
@@ -424,7 +432,8 @@ template <typename D>
 sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParams pp, int k, int nb, const float* lv,
                          const int* li, int* out, const SamplerParams* device_params = nullptr,
                          const int32_t* step_rec = nullptr, const int32_t* sub_to_id = nullptr,
-                         int32_t* ring_out = nullptr, float* probability = nullptr) {
+                         int32_t* ring_out = nullptr, float* probability = nullptr,
+                         const SamplerParams* rows = nullptr, bool gumbel = false) {
     const int m = nb * k;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> cv(sycl::range<1>((size_t) m), h);
@@ -438,6 +447,7 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), tid = (int) it.get_local_id(1);
             const sycl::sub_group sg = it.get_sub_group();
+            if (rows && rows[t].penalty_last_n < 0) return;   // (as stage 1: the window's argmax stays)
             for (int c = tid; c < m; c += SPLIT_T) {
                 const int id = li[(size_t) t * m + c];
                 // an empty entry is never a candidate (the stage-1 sentinel)
@@ -457,12 +467,20 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
                 }
                 sycl::group_barrier(it.get_group());
             }
-            SamplerParams chain = device_params ? *device_params : pp;
-            int keep = device_params ? ((chain.top_k > 0 && chain.top_k < KMAX) ? chain.top_k : KMAX) : k;
+            SamplerParams chain = rows ? rows[t] : device_params ? *device_params : pp;
+            int keep = device_params || rows ? ((chain.top_k > 0 && chain.top_k < KMAX) ? chain.top_k : KMAX) : k;
             keep = sycl::min(keep, n_vocab);
             if (step_rec) chain.counter = core::coupled_draft_counter(step_rec[0]);
+            if (rows) {   // a row of a batch window: its own draw (counter = its position), the one-group kernel's rules
+                chain.gumbel = chain.gumbel || gumbel;
+                if (chain.greedy || chain.temperature <= 0.0f) {   // its argmax: the list's first (lowest id of a tie)
+                    if (tid == 0) out[t] = sel_ids[0];
+                    return;
+                }
+            }
             float prob = 0;
-            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], keep, chain, t, sg, tid, &prob, sub_to_id);
+            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], keep, chain, rows ? 0 : t, sg, tid, &prob,
+                                               sub_to_id);
             if (tid == 0) {
                 const int id = sub_to_id ? sub_to_id[pick] : pick;
                 out[t] = id;
@@ -483,6 +501,23 @@ struct SplitScratch {
 void* split_scratch(sycl::queue& q, size_t bytes) {
     static SplitScratch sc;
     std::lock_guard<std::mutex> lock(sc.mu);
+    if (sc.bytes < bytes) {
+        void* p = sycl::malloc_device(bytes, q);
+        if (p == nullptr) return nullptr;
+        if (sc.p) sc.retired.push_back(sc.p);
+        sc.p = p;
+        sc.bytes = bytes;
+    }
+    return sc.p;
+}
+
+// XPUWay: sample_token_rows' lists, its own and one per device: a prompt read beside the batch (the shared pass)
+// samples its first token with sample_tokens on another thread while a batch window samples its rows
+void* rows_scratch(sycl::queue& q, size_t bytes) {
+    static std::mutex mu;
+    static std::unordered_map<sycl::device, SplitScratch> by_dev;
+    std::lock_guard<std::mutex> lock(mu);
+    SplitScratch& sc = by_dev[q.get_device()];
     if (sc.bytes < bytes) {
         void* p = sycl::malloc_device(bytes, q);
         if (p == nullptr) return nullptr;
@@ -560,9 +595,33 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 
 
 void sample_token_rows(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                       const SamplerParams* params, int* out, void* stream) {
+                       const SamplerParams* params, int* out, void* stream, int k_max) {
     if (n_tokens <= 0 || n_vocab <= 0) return;
     auto& q = core::Runtime::get().stream(stream);
+    // XPUWay: the split path (sample_tokens'), each row with its own parameters: k_max is the largest top_k of the rows
+    // (0: not known - the one-group kernel).  Each row's list is the first k_max of its row, so its own first top_k.
+    // STRATA_OLD_SAMPLER=1: the one-group kernel (A/B and reference)
+    static const bool old_rows = strata::env_get("OLD_SAMPLER") != nullptr;
+    if (k_max > 0 && !old_rows) {
+        const int k = sycl::min(k_max < KMAX ? k_max : KMAX, n_vocab);
+        const int nb = (n_vocab + SPLIT_BL - 1) / SPLIT_BL;
+        const size_t lists = (size_t) n_tokens * nb * k;
+        if (nb * k <= SPLIT_MAX) {
+            if (void* scratch = rows_scratch(q, lists * 8)) {
+                auto* lv = static_cast<float*>(scratch);
+                auto* li = reinterpret_cast<int*>(lv + lists);
+                split_stage1(q, logits, n_tokens, n_vocab, history, history_len, SamplerParams{}, k, nb, lv, li, params);
+                const bool gum = gumbel_active();
+                const auto e = xe::has_fp64(q)
+                    ? split_stage2<double>(q, n_tokens, n_vocab, SamplerParams{}, k, nb, lv, li, out, nullptr, nullptr,
+                                           nullptr, nullptr, nullptr, params, gum)
+                    : split_stage2<float>(q, n_tokens, n_vocab, SamplerParams{}, k, nb, lv, li, out, nullptr, nullptr,
+                                          nullptr, nullptr, nullptr, params, gum);
+                if (!stream) core::Runtime::get().wait(e, "sample_token_rows");
+                return;
+            }
+        }
+    }
     const size_t words = history && history_len > 0 ? (size_t) ((n_vocab + 31) / 32) : 1;
     const int wg = xe::has_fp64(q) ? xe::work_group_upto_1024<SampleKernelDouble>(q)
                                    : xe::work_group_upto_1024<SampleKernelFloat>(q);
@@ -623,7 +682,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     SamplerParams unpenalized;
     split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, k, nb, lv, li);
     const auto launch = xe::has_fp64(q) ? split_stage2<double> : split_stage2<float>;
-    launch(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j, out_prob);
+    launch(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j, out_prob, nullptr, false);
 }
 
 }  // namespace strata::kernels

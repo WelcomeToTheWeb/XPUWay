@@ -2916,6 +2916,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         }
     }
     std::vector<strata::kernels::SamplerParams> params((size_t) S);
+    int k_max = 0;
     for (int t = 0; t < S; ++t) {
         auto& sp = params[(size_t) t];
         sp = slot_sp_[(size_t) last_rows_[t]];
@@ -2928,6 +2929,8 @@ bool Verifier::sample_rows(int S, std::string& err) {
         if (!pen) sp.penalty_last_n = 0;
         sp.allowed = allowed_on_ ? allowed_device_ + (size_t) t * words : nullptr;
         any = true;
+        // the split sampler's list length: the largest top_k (0 or past the cap: the cap; an argmax row needs 1)
+        k_max = std::max(k_max, sp.greedy || sp.temperature <= 0.0f ? 1 : sp.top_k > 0 ? sp.top_k : 1 << 20);
     }
     if (any) {
         const OnDevice on_params(device_);
@@ -2946,7 +2949,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
             return false;
         }
         strata::kernels::sample_token_rows(head_logits_, S, (int) n_vocab_, h ? slot_hist_d_ : nullptr, h,
-                                           slot_params_d_, m_out_, cs_);
+                                           slot_params_d_, m_out_, cs_, k_max);
     }
     if (any && !strata::gpu::stream_sync(cs_)) { err = "verify batch: the row sampling failed"; return false; }
     return true;

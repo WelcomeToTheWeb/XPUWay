@@ -9,7 +9,7 @@ $ xpuway start xpuway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.0.2** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+Version **1.0.3** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
 
 ---
 
@@ -259,6 +259,10 @@ several are active, so a short question doesn't wait behind a long prompt.
   tokens' expert work rides in the prompt's own passes over the experts, which read those weights anyway. With
   4096-token prompts arriving under 4 chats (Qwen4-35B-A3B Q8_0 on two B70s) it gives 89 instead of 54-60 tok/s and a
   first token in 1.3 instead of 3.6-4.0 s. Turn it on with `xpuway set ID shared on` or on the setup's Parameters step.
+- **Batched sampling** (from release r15). When several chats decode together, each picks its next token with the
+  fast multi-core sampler and its own settings (r14 and older used a one-core sampler there, ~3 ms per step). Sampled
+  chats, 4 at once on Qwen4-35B-A3B Q8_0 split over two B70s: 162-168 instead of 141 tok/s; Flash-Next on two cards,
+  2 chats: 74.5 instead of 66 tok/s. Greedy output and single chats are unchanged.
 - **Model shapes.** Qwen4-35B-A3B is compiled as its own engine build (its "geometry"). That is why there are two
   releases: `xpuway-1.0` (Qwen3.8 Flash-Next shape, which also runs the plain-path models) and
   `xpuway-1.0-qwen4`.
@@ -276,7 +280,7 @@ XPUWay/
 ├── xpuway_router.py  the router: one address for every running model (xpuway router on)
 ├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xpuway
-├── VERSION           1.0.2
+├── VERSION           1.0.3
 ├── LICENSE           MIT (XPUWay's own files)
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XPUWay changes; LGPL-3.0-or-later)
