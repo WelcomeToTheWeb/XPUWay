@@ -13,6 +13,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -413,9 +414,11 @@ void Verifier::taps_off() {
         for (auto* e : v) strata::gpu::graph_destroy(e);
         v.clear();
     }
-    for (auto& kv : exec_bm_)
-        if (kv.second) strata::gpu::graph_destroy(kv.second);
-    exec_bm_.clear();
+    for (auto* m : {&exec_bm_, &exec_bmr_}) {
+        for (auto& kv : *m)
+            if (kv.second) strata::gpu::graph_destroy(kv.second);
+        m->clear();
+    }
 }
 
 Verifier::~Verifier() {
@@ -430,6 +433,8 @@ Verifier::~Verifier() {
         for (auto* e : v) strata::gpu::graph_destroy(e);
     if (commit_exec_) strata::gpu::graph_destroy(commit_exec_);
     for (auto& kv : exec_bm_)
+        if (kv.second) strata::gpu::graph_destroy(kv.second);
+    for (auto& kv : exec_bmr_)
         if (kv.second) strata::gpu::graph_destroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) strata::gpu::graph_destroy(kv.second);
@@ -1376,6 +1381,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }
         stamp(l, 16, grp);
         gr_read_group(1, true, inj_, inj2_);
+        stamp(l, 30, grp);   // (measurement: stage 17 split)
         // the latent MoE's D stage (Edge0): the whole window's rows through D before the router, so the pool's
         // expert work has the router + plan + doorbell stretch of head start (the pool waits on the D doorbell)
         if (win_.latent() && grp == 0) {
@@ -1398,7 +1404,11 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         // the top-10 and the doorbell in one launch where nothing changes the routing between them (48 nodes fewer a
         // window; the plan's kernel runs after the doorbell, which the host does not read; MoeWindow::route_publish)
         bool published = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_takes((int) NE, (int) K)) {
+        // any top-k the generic router takes (k <= 32, below n_expert <= 1,024) - not only the native top-10: a top-8
+        // model (Qwen4) otherwise routed every row of the window on its own, the weight read once per row
+        const bool native_k = native_router_takes((int) NE, (int) K);
+        const bool generic_k = K >= 1 && K <= 32 && K < NE && NE <= 1024;
+        if (dec_batch && n > 1 && w_router != nullptr && (native_k || generic_k)) {
             try {
                 // the shared expert's scalar gate as one more work-group of the router's launch (upstream b08cf3e1)
                 const WeightRef* w_sg = v.get("ffn_gate_inp_shexp.weight");
@@ -1411,7 +1421,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                               N, NE, n, cs);
                 if (!recording_res_ && route_prior <= 0.0f && route_resident_cfg().margin <= 0.0f && !rt_replay_)
                     published = win_.route_publish(tb, n, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, xm, cs);
-                if (!published) native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, (int) NE);
+                if (!published && native_k) native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, (int) NE);
+                else if (!published) router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else
         for (int t = tb; t < te; ++t) {
@@ -1419,6 +1430,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
+        stamp(l, 31, grp);   // (measurement: stage 17 split)
         const bool prior_on = route_prior > 0.0f && native_router_takes((int) NE, (int) K) && hits_.d_res != nullptr;
         // the expert adaptation counts the router's own picks, taken before the prior edits them (RoutePriorCfg)
         const bool count_before = prior_on && route_prior_cfg().count_router && route_rec_ && !rt_dump_ && !batch_rec_;
@@ -1517,6 +1529,19 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         mode.fetch_side = fetch_branch_ ? fetch_side_ : nullptr;   // the PCIe share's fetch beside the VRAM hits
         mode.had_signs = had_sh_;
         if (prof_on_ && grp == 0) mode.stamp = [&stamp, l, grp](int i) { stamp(l, i, grp); };
+        // XPUWay shared pass: the routed experts from a prompt piece's products (window_exec, ext_moe)
+        int ext = 0;
+        if (eager_ && ext_moe) {
+            ext = ext_moe(l, n, mixed_ + tb * N, ids_ + tb * K, w_ + tb * K, ext_out_ + (size_t) tb * N, cs, err);
+            if (ext < 0) return false;
+        }
+        if (ext == 1) {
+            try {
+                strata::kernels::native_moe_combine_multi(ext_out_ + (size_t) tb * N, ext_ones_, shared_ + tb * N,
+                                                          bo_ + tb * N, N, 1, n, cs,
+                                                          gate_later_[grp] ? sh_g_ + tb : nullptr);
+            } catch (const std::exception& e) { err = "verify shared-pass combine: " + std::string(e.what()); return false; }
+        } else {
         if (!win_.experts(l, ring, grp, G, tb, n, cs, err, mode)) return false;
         if (dec_batch && n > 1) {   // one launch for the window's rows
             try {
@@ -1531,6 +1556,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (!moe_combine_parts(g, l, K, mb, win_.parts(t), bo_ + t * N, cs, err)) return false;
             }
         }
+        }   // (ext)
         stamp(l, 24, grp);
         if (l == g.n_layers - 1) {
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -1656,7 +1682,7 @@ std::string Verifier::profile_report() {
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
                                           "attention", "gate", "", "out-proj", "hc-read1+router", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
-                                          "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "", "", ""};
+                                          "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "  s17 hc-read1", "  s17 router+top10", "  s17 plan+doorbell"};
     std::string out;
     char b[80];
     double total = 0;
@@ -1664,7 +1690,7 @@ std::string Verifier::profile_report() {
         out += k == 0 ? " GDN layers:" : " | QSA layers:";
         for (int i = 0; i < kProfPer; ++i) {
             if (prof_sum_[k][i] <= 0) continue;
-            total += prof_sum_[k][i];
+            if (i < 30) total += prof_sum_[k][i];   // (30-32 split stage 17)
             std::snprintf(b, sizeof b, " %s %.2f", names[i], prof_sum_[k][i] / 1e6 / (double) prof_windows_);
             out += b;
         }
@@ -2074,6 +2100,11 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
             prof_sum_[kind][1] -= gap(at(l, 1), at(l, 0));   // (hc-read0 shown split)
         }
     }
+    for (int64_t l = lb_; l < le_; ++l) {   // (measurement) stage 17 = hc-read1 | router+top10 | plan+doorbell
+        const int kind = is_qsa_layer(g, l) ? 1 : 0;
+        const double a = gap(at(l, 30), at(l, 16)), b = gap(at(l, 31), at(l, 30)), c = gap(at(l, 17), at(l, 31));
+        if (a > 0 && b > 0 && c > 0) { prof_sum_[kind][30] += a; prof_sum_[kind][31] += b; prof_sum_[kind][32] += c; }
+    }
     if (le_ == L) prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
     ++prof_windows_;
 }
@@ -2138,7 +2169,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
-    strata::gpu::Graph*& ex = exec_bm_[batch_key(rows, S, hbase)];
+    strata::gpu::Graph*& ex = bexec(batch_key(rows, S, hbase));
     if (ex != nullptr) return true;
     {   // auto: time the batch window's block scores here, before the graph holds one
         if (strata::core::pick_from_env("BATCH_ATTN_ROWS") == strata::core::Pick::Auto && g_ != nullptr &&
@@ -2147,6 +2178,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     }
     if (!strata::gpu::begin_capture(cs_)) { err = "verify: begin batch capture failed"; return false; }
     batch_rec_ = true;
+    recording_res_ = bres_;   // XPUWay: a resident batch window asks the host nothing
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
@@ -2157,6 +2189,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         rerr = std::string("verify: batch capture: ") + e.what();
     }
     batch_rec_ = false;
+    recording_res_ = false;
     row_base_ = 0;
     if (!ok) {
         strata::gpu::abandon_capture(cs_);
@@ -2319,6 +2352,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             const std::vector<int> old_key = old->first;
             if (old->second) strata::gpu::graph_destroy(old->second);
             exec_bm_.erase(old);
+            if (const auto r = exec_bmr_.find(old_key); r != exec_bmr_.end()) {
+                if (r->second) strata::gpu::graph_destroy(r->second);
+                exec_bmr_.erase(r);
+            }
             bm_used_.erase(old_key);
             for (auto* m : {&commit_bm_, &save_bm_, &dcommit_bm_}) {   // (the last two: STRATA_PIPED_MTP's)
                 const auto it = m->find(old_key);
@@ -2329,6 +2366,14 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         }
         bm_used_[key] = ++bm_tick_;
     }
+    // XPUWay: every expert of this stage in VRAM: the resident window (STRATA_BATCH_RES=0: the ringing one)
+    static const bool batch_res_on = [] {
+        const char* v = strata::env_get("BATCH_RES");
+        const bool on = v == nullptr || *v != '0';
+        std::fprintf(stderr, "xestrata verify: resident batch windows %s (STRATA_BATCH_RES)\n", on ? "ON" : "off");
+        return on;
+    }();
+    bres_ = batch_res_on && res_graph_ && all_resident();
     // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
     if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
         return false;
@@ -2381,13 +2426,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    if (!strata::gpu::graph_launch(exec_bm_[batch_key(rows, S, 0)], cs_)) {
+    if (!window_exec(rows, S, 0, err)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
         return false;
     }
-    if (!win_.mark_done(cs_, err)) return false;
+    if (!bres_ && !win_.mark_done(cs_, err)) return false;
     (void) strata::gpu::stream_idle(cs_);
-    for (int64_t k = 0; k < le_ - lb_; ++k) {
+    for (int64_t k = 0; !bres_ && k < le_ - lb_; ++k) {   // the resident window rings nothing
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
@@ -2402,6 +2447,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify batch: ") + strata::gpu::last_error(); return false; }
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
+    if (prof_on_) {   // XESTRATA_VERIFY_PROFILE=1 (measurement): the batch window's stage stamps too
+        strata::gpu::copy(prof_h_.data(), prof_, prof_h_.size() * 8);
+        accumulate_profile(prof_h_.data());
+    }
     ++windows;
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the rows go on to the next stage, as in run()
         if (next_ == nullptr) return true;
@@ -2461,6 +2510,44 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
 }
 
+bool Verifier::window_exec(const int* rows, int S, int hbase, std::string& err) {
+    if (!ext_active || !ext_moe) {
+        if (strata::gpu::graph_launch(bexec(batch_key(rows, S, hbase)), cs_)) return true;
+        err = std::string("verify: batch launch: ") + strata::gpu::last_error();
+        return false;
+    }
+    using namespace strata::kernels;
+    const int64_t N = g_->n_embd;
+    if (ext_out_ == nullptr) {
+        std::vector<float> ones((size_t) kWindowMaxT, 1.0f);
+        if (!strata::gpu::alloc_device((void**) &ext_out_, (size_t) kWindowMaxT * N * 4) ||
+            !strata::gpu::alloc_device((void**) &ext_ones_, ones.size() * 4) ||
+            !strata::gpu::copy(ext_ones_, ones.data(), ones.size() * 4)) {
+            err = "verify: the shared pass's buffers";
+            return false;
+        }
+    }
+    // (stage_batch left row_base_ at hbase for the commit's graph key: put back, not zeroed as capture_batch does)
+    const bool keep_rec = batch_rec_, keep_res = recording_res_;
+    const int keep_base = row_base_;
+    batch_rec_ = true;
+    recording_res_ = bres_;
+    row_base_ = hbase;
+    eager_ = true;
+    for (int t = 0; t < S; ++t) brow_[t] = rows[t];
+    bool ok = false;
+    try {
+        ok = record_window(S, cs_, err);
+    } catch (const std::exception& e) {
+        err = std::string("verify: eager batch window: ") + e.what();
+    }
+    batch_rec_ = keep_rec;
+    recording_res_ = keep_res;
+    row_base_ = keep_base;
+    eager_ = false;
+    return ok;
+}
+
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
@@ -2468,7 +2555,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
     // the commit right behind the window: every row of a batch window is kept
-    if (!strata::gpu::graph_launch(exec_bm_[batch_key(rows, S, base)], cs_) ||
+    if (!window_exec(rows, S, base, err) ||
         !strata::gpu::graph_launch(commit_bm_[batch_key(rows, S, base)], cs_)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
         return false;
@@ -2482,7 +2569,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
         }
     b_running_ = true;
     b_k_ = 0;
-    b_steps_ = le_ - lb_;
+    b_steps_ = bres_ ? 0 : le_ - lb_;   // (a resident window: no layer to serve)
     b_last_ = Clock::now();
     return true;
 }
@@ -2664,14 +2751,14 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const std::vector<int> key = batch_key(rows, S, hbase);
     // the save right behind the window, as batch_launch queues its commit: both before the host serves a layer
-    if (!strata::gpu::graph_launch(exec_bm_[key], cs_) || !strata::gpu::graph_launch(save_bm_[key], cs_)) {
+    if (!window_exec(rows, S, hbase, err) || !strata::gpu::graph_launch(save_bm_[key], cs_)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
         return false;
     }
     (void) strata::gpu::stream_idle(cs_);
     b_running_ = true;
     b_k_ = 0;
-    b_steps_ = le_ - lb_;
+    b_steps_ = bres_ ? 0 : le_ - lb_;   // (a resident window: no layer to serve)
     b_last_ = Clock::now();
     return true;
 }

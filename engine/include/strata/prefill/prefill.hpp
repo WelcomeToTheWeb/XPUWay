@@ -264,6 +264,23 @@ public:
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
 
+    /// XPUWay shared pass (STRATA_PREFILL_GPU_GROUP layers only): rows of other sequences (a decode window's) that
+    /// ride in a MoE layer's expert products.  on_moe_extra fills `rows` (0: none), x (rows x n_embd FP32, the
+    /// experts' input), ids and w (rows x n_expert_used: the router's picks and weights) and out (rows x n_embd: the
+    /// routed experts' weighted sum, no shared expert), all on this stage's device, and enqueues on `stream` whatever
+    /// that stream must wait for.  The piece's rows plus `rows` must fit the chunk (`max_rows` says how many fit).
+    /// on_moe_extra_done runs once `out` is queued on `stream`.  Both on the stage's thread.
+    struct MoeExtra {
+        int64_t rows = 0, max_rows = 0;
+        const float* x = nullptr;
+        const int32_t* ids = nullptr;
+        const float* w = nullptr;
+        float* out = nullptr;
+        void* stream = nullptr;
+    };
+    std::function<bool(int64_t layer, MoeExtra& ex, std::string& err)> on_moe_extra;
+    std::function<bool(int64_t layer, std::string& err)> on_moe_extra_done;
+
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.
     const float* const* embd_rows = nullptr;

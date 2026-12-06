@@ -9,7 +9,7 @@ $ xpuway start xpuway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.0.1** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+Version **1.0.2** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
 
 ---
 
@@ -197,6 +197,7 @@ xpuway set ID context 128k          # tokens of context per chat
 xpuway set ID concurrency 4         # chats served at the same time
 xpuway set ID gpus 2                # run on one card or split across 2 (or more) cards
 xpuway set ID layout split:20       # one | replicas | split[:LAYER[,LAYER..]] | helper[:MiB]
+xpuway set ID shared on             # a split's shared pass: prompts read while the other chats keep decoding
 xpuway set ID cards xpu0,xpu2       # which cards a split or a copy per card uses (the first holds the first layers)
 xpuway set ID card xpu1             # which card a one-card model uses
 xpuway set ID port 32125            # each running server needs its own port
@@ -254,6 +255,10 @@ several are active, so a short question doesn't wait behind a long prompt.
   full copy per card behind one server. A *helper card* keeps more of the experts for a model on the first card.
   *One server per card* runs different models side by side. Each is a setting (the setup's Cards step, a preset, or
   `xpuway set ID layout`), never a config of its own.
+- **Shared pass** (a layer split, from release r14). While a long prompt is read, the other chats keep decoding: their
+  tokens' expert work rides in the prompt's own passes over the experts, which read those weights anyway. With
+  4096-token prompts arriving under 4 chats (Qwen4-35B-A3B Q8_0 on two B70s) it gives 89 instead of 54-60 tok/s and a
+  first token in 1.3 instead of 3.6-4.0 s. Turn it on with `xpuway set ID shared on` or on the setup's Parameters step.
 - **Model shapes.** Qwen4-35B-A3B is compiled as its own engine build (its "geometry"). That is why there are two
   releases: `xpuway-1.0` (Qwen3.8 Flash-Next shape, which also runs the plain-path models) and
   `xpuway-1.0-qwen4`.
@@ -271,7 +276,7 @@ XPUWay/
 ├── xpuway_router.py  the router: one address for every running model (xpuway router on)
 ├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xpuway
-├── VERSION           1.0.1
+├── VERSION           1.0.2
 ├── LICENSE           MIT (XPUWay's own files)
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XPUWay changes; LGPL-3.0-or-later)

@@ -17,6 +17,12 @@ namespace strata::kernels {
 
 /// Whether `stream`'s GPU has a kernel for it (NVIDIA's from sm_80 on, where the build carries CUTLASS's).
 bool i8_gemm_ok(void* stream);
+/// XPUWay (STRATA_PREFILL_WOQ=1): Y[T][N] (ldy floats apart) = X (FP16 [T][K]) times the Q8_0 [N][K] weight at device
+/// address `blocks`, on oneDNN's weight-decompression matmul.  rows: the weight is in the kNativeQ8Rows layout (its
+/// int8 values read in place, a copy of its scales kept); else GGUF order (a repacked int8 copy kept).  false (nothing
+/// queued) when off or refused.
+bool woq_q8_gemm(const uint16_t* X, const void* blocks, bool rows, float* Y, int64_t T, int64_t N, int64_t K,
+                 int64_t ldy, void* stream);
 
 /// Y [T][N] (BF16, row stride ldy, 0: N) = (X [T][K] . W [N][K]^T) * sx[t] * sw[n] + bias[n] (null: none), X and W
 /// int8 row-major; false (nothing written) where no kernel takes the product (i8_gemm_ok, or its shape: CUTLASS's

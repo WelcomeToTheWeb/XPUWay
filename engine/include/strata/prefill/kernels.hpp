@@ -83,9 +83,18 @@ void add_h(float* x, const uint16_t* y16, int64_t n, void* stream);
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
 /// Gather rows: dst[i, :] = x[src[i], :] (n rows of `width` floats).
 void gather_rows(const float* x, const int32_t* src, float* dst, int64_t n, int64_t width, void* stream);
+/// XPUWay: a layer's routing tables built on the device (Prefill's STRATA_PREFILL_GPU_GROUP): bounds[0..E] (expert
+/// e's rows from bounds[e]), slot[i] (pair i's row, rows in expert order, in no fixed order inside an expert), src[row] (its
+/// token, i / K); routed (null: none) += each expert's count.  false: TK over kMoeRouteMaxPairs or E over 1024.
+inline constexpr int64_t kMoeRouteMaxPairs = 8192;
+bool moe_route_tables(const int32_t* ids, int64_t TK, int K, int E, int32_t* bounds, int32_t* slot, int32_t* src,
+                      int32_t* routed, void* stream);
 /// Scatter rows: dst[dst_row[i], :] = src[i, :] (n rows of `width` floats).
 void scatter_rows(const float* src, const int32_t* dst_row, float* dst, int64_t n, int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
+/// XPUWay shared pass: out[r] = sum_k w[r][k] * D[slot[r][k]] for n rows (no shared expert): the routed experts' sum of
+/// rows that ride in a prompt piece's products (slot and w point at those rows' first entries).
+void moe_combine_rows(const float* D, const int32_t* slot, const float* w, float* out, int64_t n, void* stream);
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's

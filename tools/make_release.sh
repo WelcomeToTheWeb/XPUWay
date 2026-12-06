@@ -79,6 +79,10 @@ VERSION=$(cat "$HERE/VERSION" 2>/dev/null || echo unknown)
     echo "source:       engine/ (XeStrata xe0.2.20-1 + XeMaya + XPUWay patches)"
     echo "compiler:     $("$TC/bin/clang++" --version 2>/dev/null | head -1), free mode"
     echo "geometry:     $G"
+    # what xpuway may offer for this release (xpuway release_has): the engine's own strings tell
+    F=""
+    grep -q STRATA_SHARE_PIECE "$D/engine/xestrata-engine" && F="$F shared-pass"
+    echo "features:    $F"
 } > "$D/BUILDINFO"
 ( cd "$D" && find engine serve tools data -type f ! -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256 )
 echo "release/$N:"

@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -313,6 +314,15 @@ public:
     // multi-token CPU kernel choice: STRATA_IQ_MT_MIN=1).  No drafts (MTP) in a batch window.  `init_slots` once
     // after `init` (S <= max_t); a GPU that runs windows as segments (doorbell_visible false) takes none.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+
+    /// XPUWay shared pass: while ext_active, batch windows run eagerly (not as recorded graphs) and each MoE layer
+    /// first offers its rows to ext_moe: x (rows x n_embd, the experts' input), ids and w (the router's picks and
+    /// weights).  It returns 1 when another path (a prompt piece on this device) computes the routed experts' sum
+    /// into `out` and has queued on `stream` the wait for it, 0 for the window's own experts, -1 on an error.
+    using ExtMoeFn = std::function<int(int64_t layer, int rows, const float* x, const int32_t* ids, const float* w,
+                                       float* out, void* stream, std::string& err)>;
+    ExtMoeFn ext_moe;
+    bool ext_active = false;
     int n_slots() const { return (int) slots_.size(); }
     /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the pick after it.
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
@@ -481,6 +491,16 @@ private:
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     /// key: batch_key(rows, S, hand-off base) - the whole row layout (--batch-mtp repeats a slot over its rows)
     std::map<std::vector<int>, strata::gpu::Graph*> exec_bm_, commit_bm_;
+    /// XPUWay: the same layouts captured as resident windows (every expert of this stage in VRAM): no ring, no host
+    /// answer per layer.  bres_: the window stage_batch staged last is one (STRATA_BATCH_RES=0: never)
+    std::map<std::vector<int>, strata::gpu::Graph*> exec_bmr_;
+    bool bres_ = false;
+    strata::gpu::Graph*& bexec(const std::vector<int>& key) { return bres_ ? exec_bmr_[key] : exec_bm_[key]; }
+    /// the batch window of these rows: its graph, or (ext_active) recorded eagerly on cs_ with the ext_moe hook
+    bool window_exec(const int* rows, int S, int hbase, std::string& err);
+    bool eager_ = false;                   ///< record_window runs the window now (window_exec), not into a graph
+    float* ext_out_ = nullptr;             ///< ext_moe's sums, a window's rows
+    float* ext_ones_ = nullptr;            ///< 1.0 a row: the combine of one part a row
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU, with a graph limit)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph; N: LRU-evict beyond N layouts

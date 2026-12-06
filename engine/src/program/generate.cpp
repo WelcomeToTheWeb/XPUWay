@@ -182,6 +182,29 @@ int64_t p35c_handoff_at();
 
 namespace {
 
+// XPUWay shared pass (STRATA_SHARE=1): a stage's meeting point between the prompt read (its MoE layers) and the decode
+// windows on the same device.  A window at layer l announces its rows and waits until the prompt's piece has taken them
+// into that layer's expert products (the next piece, if this one is past l) or the read ends; the prompt never waits.
+// Events by layer parity: one is re-recorded only two layers on, after the wait on it was queued.
+struct SharePoint {
+    int stage = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool read_on = false;
+    int64_t win_l = -1;
+    int rows = 0;
+    const float* x = nullptr;
+    const int32_t* ids = nullptr;
+    const float* w = nullptr;
+    float* out = nullptr;
+    bool taken = false, done = false;
+    void* pstream = nullptr;
+    strata::gpu::Event* e_in[2] = {nullptr, nullptr};
+    strata::gpu::Event* e_out[2] = {nullptr, nullptr};
+    int64_t n_taken = 0, n_own = 0;
+    int64_t own_noread = 0, own_busy = 0, own_timeout = 0, own_ended = 0;   // why own experts
+};
+
 // A dump file closed on whichever return leaves the function that opened it.
 struct CloseFile {
     void operator()(std::FILE* f) const { std::fclose(f); }
@@ -10609,6 +10632,12 @@ int main(int argc, char** argv) {
                              (bt_run + bt_commit + bt_emit + bt_adapt_wait) / w, bt_run / w,
                              (ver.ms_wait - bt_wait0) / w, (ver.ms_pool - bt_pool0) / w, bt_commit / w, bt_emit / w,
                              bt_adapt_wait / w, adapt_txt, 1000.0 * (double) bt_rows / std::max(wall, 1e-9), wall);
+                for (int st = 0; st < n_stages; ++st) {   // XESTRATA_VERIFY_PROFILE=1 (measurement): the batch windows' stages
+                    const std::string pr = stage_ver(st).profile_report();
+                    if (!pr.empty())
+                        std::fprintf(stderr, "xestrata batch GPU stages, stage %d, avg %.2f rows (M ticks/window):%s\n", st,
+                                     (double) bt_rows / w, pr.c_str());
+                }
                 // each slot-window offers one proposal and yields 1 + (accepted) tokens (upstream 70fc0ba4)
                 if (batch_mtp)
                     std::fprintf(stderr, "xestrata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
@@ -10739,8 +10768,26 @@ int main(int argc, char** argv) {
             std::vector<strata::gpu::Event*>& v;
             ~PmEvents() { for (strata::gpu::Event* e : v) if (e) strata::gpu::event_destroy(e); }
         } pm_events{pm_copied};
+        // XPUWay STRATA_PIPED_DRAFT_FIRST (default on): the last stage's next window waits ON THE GPU for the chains the
+        // last verdict started (each slot's "drafted" event), so those few small kernels run first instead of beside a
+        // whole window on the same card - the group they belong to is back on stage 0 a draft later, not a window later
+        static const bool draft_first = [] {
+            const char* v = strata::env_get("PIPED_DRAFT_FIRST");
+            return v == nullptr || *v != '0';
+        }();
+        std::vector<strata::gpu::Event*> pm_drafted(pmtp && draft_first ? bs.size() : 0, nullptr);
+        PmEvents pm_events2{pm_drafted};
+        std::vector<int> pm_fence;   // the slots whose chains the last stage's next launch waits for
         if (pmtp) {
             const strata::core::OnDevice on_last(stage_ver(n_pipe - 1).device());
+            for (strata::gpu::Event*& e : pm_drafted)
+                if (!strata::gpu::event_create(&e)) {
+                    std::fprintf(stderr, "xestrata serve: XESTRATA_PIPED_MTP: event creation failed\n");
+                    return 1;
+                }
+            if (!pm_drafted.empty())
+                std::fprintf(stderr, "xestrata serve: XESTRATA_PIPED_MTP: the last stage's windows wait for the drafts "
+                                     "before them (STRATA_PIPED_DRAFT_FIRST)\n");
             for (strata::gpu::Event*& e : pm_copied)
                 if (!strata::gpu::event_create(&e)) {
                     std::fprintf(stderr, "xestrata serve: XESTRATA_PIPED_MTP: event creation failed\n");
@@ -10890,6 +10937,13 @@ int main(int argc, char** argv) {
                     std::printf("ERR batch MTP slot %d: %s\n", blk.b,
                                 err.empty() ? "the proposal's chain did not start" : err.c_str());
                     return false;
+                }
+                if (!pm_drafted.empty()) {   // STRATA_PIPED_DRAFT_FIRST: the chain's end, for the last stage's next launch
+                    if (!strata::gpu::event_record(pm_drafted[(size_t) blk.b], slot_mtp[(size_t) blk.b]->stream())) {
+                        std::printf("ERR batch MTP slot %d: recording its chain's end failed\n", blk.b);
+                        return false;
+                    }
+                    pm_fence.push_back(blk.b);
                 }
                 pm_drafting[(size_t) blk.b] = 1;
             }
@@ -11046,6 +11100,15 @@ int main(int argc, char** argv) {
                         const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                         stage_ver(k).set_slot_history(grows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
                     }
+                }
+                if (k == n_pipe - 1 && !pm_fence.empty()) {   // STRATA_PIPED_DRAFT_FIRST: the drafts go first
+                    const strata::core::OnDevice on_k(stage_ver(k).device());
+                    for (const int fb : pm_fence)
+                        if (!strata::gpu::stream_wait_event(stage_ver(k).stream(), pm_drafted[(size_t) fb])) {
+                            std::printf("ERR the pipelined window could not wait for slot %d's drafts\n", fb);
+                            return false;
+                        }
+                    pm_fence.clear();
                 }
                 if (!(pmtp ? stage_ver(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_ver(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
@@ -12733,6 +12796,206 @@ int main(int argc, char** argv) {
                     return on;
                 }();
                 bool last_one_run = false;
+                // XPUWay STRATA_PROMPT_BESIDE=1 (implied by STRATA_SHARE=1): with slots decoding, the whole part
+                // is read on a thread of its own - the prompt path on its own streams (main_cs and each stage's), with
+                // its own buffers under --no-prefill-borrow - while this thread keeps the slots' windows going (the
+                // pipelined groups, or the serial windows).  The slots never stop for the read.  The adaptive tier stands
+                // still meanwhile (in_prompt_read), a BSTOP still ends its slot, a BYIELD waits until the read is done
+                // (not taken), and the pipeline drains before the read's first token (the stage verifiers' solo window).
+                static const bool share_on = [] {
+                    const char* v = std::getenv("STRATA_SHARE");
+                    const bool on = v != nullptr && v[0] == '1';
+                    if (on) std::fprintf(stderr, "xestrata batch: shared pass ON (STRATA_SHARE): the decode windows' "
+                                                 "experts ride in the prompt pieces' products\n");
+                    return on;
+                }();
+                static const bool beside_on = [] {
+                    const char* v = strata::env_get("PROMPT_BESIDE");
+                    const bool on = (v != nullptr && *v != '\0' && *v != '0') || share_on;
+                    if (on) std::fprintf(stderr, "xestrata batch: prompt reads run beside the decoding slots "
+                                                 "(STRATA_PROMPT_BESIDE)\n");
+                    return on;
+                }();
+                if (beside_on && lend_first < 0 && batch_on()) {
+                    const auto tb0 = Clock::now();
+                    const bool gate = prefill_cpu_share_batch();
+                    if (gate) strata::prefill::Prefill::set_share_blocked(true);   // the pool serves the slots' windows
+                    std::function<bool()> keep = sp.should_stop;
+                    sp.should_stop = [&]() -> bool { return stop_req.load(); };
+                    // the shared pass: a meeting point per stage, the prompt stages' hooks, the verifiers' hook
+                    static std::vector<std::unique_ptr<SharePoint>> share_pts;
+                    if (share_on) {
+                        if (share_pts.empty())
+                            for (int st = 0; st < n_stages; ++st) {
+                                auto sh = std::make_unique<SharePoint>();
+                                sh->stage = st;
+                                const strata::core::OnDevice on(st == 0 ? strata::core::current_device() : stages[(size_t) st - 1]->dev);
+                                for (int k = 0; k < 2; ++k)
+                                    if (!strata::gpu::event_create(&sh->e_in[k]) || !strata::gpu::event_create(&sh->e_out[k])) {
+                                        e = "the shared pass's events";
+                                        return false;
+                                    }
+                                share_pts.push_back(std::move(sh));
+                            }
+                        for (int st = 0; st < n_stages; ++st) {
+                            SharePoint* sh = share_pts[(size_t) st].get();
+                            { std::lock_guard<std::mutex> lk(sh->mu); sh->read_on = true; sh->win_l = -1; }
+                            strata::prefill::Prefill& psp = st == 0 ? sp : stages[(size_t) st - 1]->sp;
+                            psp.on_moe_extra = [sh](int64_t l, strata::prefill::Prefill::MoeExtra& ex, std::string&) -> bool {
+                                strata::gpu::Event* ein = nullptr;
+                                {
+                                    std::lock_guard<std::mutex> lk(sh->mu);
+                                    if (sh->win_l != l || sh->taken || sh->rows > ex.max_rows) return true;
+                                    sh->taken = true;
+                                    sh->pstream = ex.stream;
+                                    ex.rows = sh->rows; ex.x = sh->x; ex.ids = sh->ids; ex.w = sh->w; ex.out = sh->out;
+                                    ein = sh->e_in[l & 1];
+                                }
+                                return strata::gpu::stream_wait_event((strata::gpu::Stream) ex.stream, ein);
+                            };
+                            psp.on_moe_extra_done = [sh](int64_t l, std::string&) -> bool {
+                                const bool ok = strata::gpu::event_record(sh->e_out[l & 1], (strata::gpu::Stream) sh->pstream);
+                                { std::lock_guard<std::mutex> lk(sh->mu); sh->done = true; ++sh->n_taken; }
+                                sh->cv.notify_all();
+                                return ok;
+                            };
+                            auto window_hook = [sh](int64_t l, int n, const float* x, const int32_t* ids, const float* w,
+                                                    float* out, void* stream, std::string& err) -> int {
+                                {
+                                    std::lock_guard<std::mutex> lk(sh->mu);
+                                    if (!sh->read_on || sh->win_l != -1) {
+                                        ++sh->n_own;
+                                        ++(sh->read_on ? sh->own_busy : sh->own_noread);
+                                        return 0;
+                                    }
+                                }
+                                if (!strata::gpu::event_record(sh->e_in[l & 1], (strata::gpu::Stream) stream)) {
+                                    err = "the shared pass: event";
+                                    return -1;
+                                }
+                                // a status query submits a batched command list: the prompt's stream may wait on e_in
+                                (void) strata::gpu::event_status(sh->e_in[l & 1]);
+                                std::unique_lock<std::mutex> lk(sh->mu);
+                                sh->win_l = l; sh->rows = n; sh->x = x; sh->ids = ids; sh->w = w; sh->out = out;
+                                sh->taken = sh->done = false;
+                                const auto t_wait = std::chrono::steady_clock::now();
+                                // taken rows: the prompt writes `out`, so wait for it however long (poking e_in);
+                                // not taken after 2 s: own experts
+                                while (!sh->done && sh->read_on) {
+                                    if (!sh->taken && std::chrono::steady_clock::now() - t_wait > std::chrono::seconds(2)) break;
+                                    if (sh->cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return sh->done || !sh->read_on; }))
+                                        break;
+                                    lk.unlock();
+                                    (void) strata::gpu::event_status(sh->e_in[l & 1]);
+                                    lk.lock();
+                                }
+                                if (!sh->done && sh->taken) sh->cv.wait(lk, [&] { return sh->done; });
+                                const bool got = sh->done;
+                                sh->win_l = -1;
+                                sh->taken = sh->done = false;
+                                if (!got) { ++sh->n_own; ++(sh->read_on ? sh->own_timeout : sh->own_ended); return 0; }
+                                lk.unlock();
+                                if (!strata::gpu::stream_wait_event((strata::gpu::Stream) stream, sh->e_out[l & 1])) {
+                                    err = "the shared pass: wait";
+                                    return -1;
+                                }
+                                return 1;
+                            };
+                            for (int par = 0; par < 2; ++par) {
+                                if (par == 1 && !pipe) continue;
+                                strata::core::Verifier& v = stage_ver_p(st, par);
+                                v.ext_moe = window_hook;
+                                v.ext_active = true;
+                            }
+                        }
+                    }
+                    auto share_off = [&] {
+                        if (!share_on) return;
+                        for (int st = 0; st < n_stages; ++st) {
+                            SharePoint* sh = share_pts[(size_t) st].get();
+                            { std::lock_guard<std::mutex> lk(sh->mu); sh->read_on = false; }
+                            sh->cv.notify_all();
+                        }
+                    };
+                    auto share_clear = [&] {
+                        if (!share_on) return;
+                        for (int st = 0; st < n_stages; ++st) {
+                            strata::prefill::Prefill& psp = st == 0 ? sp : stages[(size_t) st - 1]->sp;
+                            psp.on_moe_extra = nullptr;
+                            psp.on_moe_extra_done = nullptr;
+                            for (int par = 0; par < 2; ++par) {
+                                if (par == 1 && !pipe) continue;
+                                strata::core::Verifier& v = stage_ver_p(st, par);
+                                v.ext_active = false;
+                                v.ext_moe = nullptr;
+                            }
+                            SharePoint* sh = share_pts[(size_t) st].get();
+                            std::fprintf(stderr, "xestrata batch: shared pass stage %d: %lld window layers rode in the prompt, "
+                                                 "%lld ran their own experts (read over %lld, read ended while waiting %lld, "
+                                                 "timed out %lld, busy %lld)\n", st, (long long) sh->n_taken, (long long) sh->n_own,
+                                         (long long) sh->own_noread, (long long) sh->own_ended, (long long) sh->own_timeout,
+                                         (long long) sh->own_busy);
+                            sh->n_taken = sh->n_own = sh->own_noread = sh->own_busy = sh->own_timeout = sh->own_ended = 0;
+                        }
+                    };
+                    std::atomic<bool> done{false};
+                    bool run_ok = false;
+                    std::string run_err;
+                    const int dev = strata::core::current_device();
+                    std::thread reader([&] {
+                        const strata::core::OnDevice on(dev);
+                        try {
+                            run_ok = sp.run(ids.data() + a0, b0 - a0, a0, run_err);
+                        } catch (const std::exception& x) {
+                            run_err = std::string("the prompt read beside the slots: ") + x.what();
+                            run_ok = false;
+                        }
+                        share_off();   // a window waiting for a piece stops waiting
+                        done.store(true, std::memory_order_release);
+                    });
+                    in_prompt_read = true;
+                    const int64_t rows0 = bt_rows;
+                    int64_t steps = 0;
+                    bool step_ok = true;
+                    while (!done.load(std::memory_order_acquire)) {
+                        {   // a BSTOP ends its slot at its next window (the rest of the lines wait for the main loop)
+                            std::lock_guard<std::mutex> lk(in_mu);
+                            for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                if (it->rfind("BSTOP ", 0) == 0) {
+                                    const int b = (int) std::strtol(it->c_str() + 6, nullptr, 10);
+                                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                    it = in_lines.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                        if (step_ok && (batch_on() || (piped && pipe_inflight()))) {
+                            step_ok = piped ? pump(true) : batch_step();
+                            ++steps;
+                        } else {
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        }
+                    }
+                    reader.join();
+                    if (step_ok && piped) step_ok = pipe_drain();   // nothing in flight before the read's first token
+                    share_clear();
+                    in_prompt_read = false;
+                    sp.should_stop = keep;
+                    if (gate) strata::prefill::Prefill::set_share_blocked(false);
+                    if (!step_ok) {
+                        batch_fatal = true;
+                        e = "a batch window beside the prompt read failed";
+                        return false;
+                    }
+                    il_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb0).count();
+                    std::fprintf(stderr, "xestrata batch: read %lld tokens beside the slots in %.0f ms (%lld window turns, "
+                                         "%lld rows)\n", (long long) (b0 - a0),
+                                 std::chrono::duration<double, std::milli>(Clock::now() - tb0).count(), (long long) steps,
+                                 (long long) (bt_rows - rows0));
+                    if (!run_ok) { e = run_err; return false; }
+                    return true;
+                }
                 for (int64_t q = a0; q < b0;) {
                     int64_t r = std::min(b0, q + C);
                     const auto tq = Clock::now();

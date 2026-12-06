@@ -1108,11 +1108,61 @@ void gather_rows(const float* x, const int32_t* src, float* dst, int64_t n, int6
         dst[i] = x[(int64_t) src[r] * width + j];
     });
 }
+// XPUWay (STRATA_PREFILL_GPU_GROUP): the host's grouping of a layer's (token, k) pairs by expert, on the device - one
+// work-group, a work-item an expert: the expert's count, the exclusive prefix (bounds[e], bounds[E] = TK), and each pair's
+// row in expert order (slot[i]; src[row] = its token).  routed (may be null): += the counts.
+bool moe_route_tables(const int32_t* ids, int64_t TK, int K, int E, int32_t* bounds, int32_t* slot, int32_t* src,
+                      int32_t* routed, void* stream) {
+    // one work-group of WG work-items: the counts with local atomics, their exclusive scan over the group, then each
+    // pair's row from its expert's next free row (an atomic).  The rows inside an expert come in no fixed order: each
+    // row's products are its own (the int8 products give a row the same bits whatever its neighbours) and the combine
+    // finds a pair's row through slot, so the answer does not depend on it.
+    constexpr int WG = 1024;
+    if (TK <= 0 || E <= 0 || E > WG || TK > kMoeRouteMaxPairs) return false;
+    Q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<int32_t, 1> cnt(sycl::range<1>((size_t) E), h);
+        sycl::local_accessor<int32_t, 1> fill(sycl::range<1>((size_t) E), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+            using LA = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                        sycl::access::address_space::local_space>;
+            const int t = (int) it.get_local_id(0);
+            if (t < E) cnt[t] = 0;
+            sycl::group_barrier(it.get_group());
+            for (int64_t i = t; i < TK; i += WG) LA(cnt[ids[i]]).fetch_add(1);
+            sycl::group_barrier(it.get_group());
+            const int32_t c = t < E ? cnt[t] : 0;
+            const int32_t off = sycl::exclusive_scan_over_group(it.get_group(), c, sycl::plus<int32_t>());
+            if (t < E) {
+                fill[t] = off;
+                bounds[t] = off;
+                if (routed != nullptr) routed[t] += c;
+            }
+            if (t == E - 1) bounds[E] = off + c;
+            sycl::group_barrier(it.get_group());
+            for (int64_t i = t; i < TK; i += WG) {
+                const int32_t p = LA(fill[ids[i]]).fetch_add(1);
+                slot[i] = p;
+                src[p] = (int32_t) (i / K);
+            }
+        });
+    });
+    return true;
+}
 void scatter_rows(const float* src, const int32_t* dst_row, float* dst, int64_t n, int64_t width, void* stream) {
     if (n <= 0) return;
     Q(stream).parallel_for(sycl::range<1>((size_t) (n * width)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0], r = i / width, j = i % width;
         dst[(int64_t) dst_row[r] * width + j] = src[i];
+    });
+}
+void moe_combine_rows(const float* Dm, const int32_t* slot, const float* w, float* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int Kk = (int) strata::core::kCompiledGeometry.n_expert_used;
+    Q(stream).parallel_for(sycl::range<1>((size_t) (n * N)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], r = i / N, j = i % N;
+        float s = 0.0f;
+        for (int k = 0; k < Kk; ++k) s = sycl::fma(w[r * Kk + k], Dm[(int64_t) slot[r * Kk + k] * N + j], s);
+        out[i] = s;
     });
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,

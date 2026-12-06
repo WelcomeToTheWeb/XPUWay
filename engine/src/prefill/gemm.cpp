@@ -9,6 +9,7 @@
 #include "strata/platform/downgrade.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/i8_gemm.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/rows_i8.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -1099,6 +1100,9 @@ template<class F> void Gemm::with_f16(int ggml_type, const void* W_blocks, int64
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, bool half_sums) {
     if (ldy <= 0) ldy = N;
+    if ((ggml_type == 8 || ggml_type == strata::kernels::kNativeQ8Rows) && !half_sums && W_blocks != nullptr &&
+        K % 64 == 0 && strata::kernels::woq_q8_gemm(X, W_blocks, ggml_type != 8, Y, T, N, K, ldy, stream_))
+        return;
     with_f16(ggml_type, W_blocks, N, K, [&](const uint16_t* w, int64_t r0, int64_t n) {
         f16(X, w, Y + r0, T, n, K, ldy, half_sums);
     });
@@ -1146,6 +1150,9 @@ void Gemm::native_llm(const uint16_t* X, int ggml_type, const void* W_blocks, fl
     // the shapes the W8A8 form was measured faster for (the comment at w8a8): wide products of many rows, K in whole
     // rotation groups.  The rest stay native: the narrow shared experts (N 512, 640) slower from 4096 rows on the
     // B70, the weight's conversion outweighing the product below 1024 rows
+    if ((ggml_type == 8 || ggml_type == strata::kernels::kNativeQ8Rows) && !half_sums && W_blocks != nullptr &&
+        K % 64 == 0 && strata::kernels::woq_q8_gemm(X, W_blocks, ggml_type != 8, Y, T, N, K, ldy, stream_))
+        return;
     if (T >= kLlmW8a8Rows && N >= 1024 && K % strata::kernels::kI8Rotate == 0 && ggml_type != 0 && W_blocks != nullptr &&
         llm_w8a8(stream_, dense)) {
         native_w8a8(X, ggml_type, W_blocks, Y, T, N, K, ldy);

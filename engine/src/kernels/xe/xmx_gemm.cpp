@@ -21,6 +21,9 @@
 #include "strata/kernels/matrix_report.hpp"
 #include "device_target.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_xmx_gemm
+#include <cstdlib>
+#include <map>
+#include <mutex>
 #include "strata/kernels/device_arch_tag.hpp"
 #include "device_caps.hpp"
 
@@ -57,7 +60,8 @@ inline auto global(const E* p) {
 // product (a template argument: as a run-time flag the default products ran 6 times slower).
 template<typename E, int WM, int WN, bool CM, bool CN, bool ACC>
 inline void tile(sycl::sub_group sg, int sgid, const E* X, const E* W, float* Y, int64_t T, int64_t N, int64_t K,
-                 int64_t ldy, int64_t wm0, int64_t wn0) {
+                 int64_t ldy, int64_t wm0, int64_t wn0, int64_t ldk = -1) {
+    if (ldk < 0) ldk = K;   // X's and W's row stride (XPUWay split-K: a K slice of longer rows)
     constexpr int NSG_N = WN / NS;
     const int64_t m0 = wm0 + (int64_t) (sgid / NSG_N) * MS, n0 = wn0 + (int64_t) (sgid % NSG_N) * NS;
     // A column-major B tile past the last row of W is read from the last 16 rows instead (its columns of Y are not
@@ -83,10 +87,10 @@ inline void tile(sycl::sub_group sg, int sgid, const E* X, const E* W, float* Y,
             mx::joint_matrix<sycl::sub_group, E, mx::use::a, TM, TK, mx::layout::row_major> a[SGM];
             mx::joint_matrix<sycl::sub_group, E, mx::use::b, TK, TN, mx::layout::col_major> b[SGN];
             for (int i = 0; i < SGM; ++i) {
-                if constexpr (CM) ix::joint_matrix_load_checked(sg, a[i], gx, K, T, K, m0 + (int64_t) i * TM, k);
-                else mx::joint_matrix_load(sg, a[i], gx + (m0 + (int64_t) i * TM) * K + k, K);
+                if constexpr (CM) ix::joint_matrix_load_checked(sg, a[i], gx, ldk, T, K, m0 + (int64_t) i * TM, k);
+                else mx::joint_matrix_load(sg, a[i], gx + (m0 + (int64_t) i * TM) * ldk + k, ldk);
             }
-            for (int j = 0; j < SGN; ++j) mx::joint_matrix_load(sg, b[j], gw + bn[j] * K + k, K);
+            for (int j = 0; j < SGN; ++j) mx::joint_matrix_load(sg, b[j], gw + bn[j] * ldk + k, ldk);
             for (int i = 0; i < SGM; ++i)
                 for (int j = 0; j < SGN; ++j) mx::joint_matrix_mad(sg, c[i][j], a[i], b[j], c[i][j]);
         }
@@ -104,9 +108,9 @@ inline void tile(sycl::sub_group sg, int sgid, const E* X, const E* W, float* Y,
 
 template<typename E, int WM, int WN, bool ACC = false>
 inline void tile_any(sycl::sub_group sg, int sgid, const E* X, const E* W, float* Y, int64_t T, int64_t N, int64_t K,
-                     int64_t ldy, int64_t wm0, int64_t wn0) {
-    if (wm0 + WM <= T && wn0 + WN <= N) tile<E, WM, WN, false, false, ACC>(sg, sgid, X, W, Y, T, N, K, ldy, wm0, wn0);
-    else tile<E, WM, WN, true, true, ACC>(sg, sgid, X, W, Y, T, N, K, ldy, wm0, wn0);
+                     int64_t ldy, int64_t wm0, int64_t wn0, int64_t ldk = -1) {
+    if (wm0 + WM <= T && wn0 + WN <= N) tile<E, WM, WN, false, false, ACC>(sg, sgid, X, W, Y, T, N, K, ldy, wm0, wn0, ldk);
+    else tile<E, WM, WN, true, true, ACC>(sg, sgid, X, W, Y, T, N, K, ldy, wm0, wn0, ldk);
 }
 #endif
 
@@ -136,6 +140,30 @@ struct GemmKernel {
         const int64_t gm = std::min<int64_t>(GM, nM - strip * GM);
         const int64_t tm = strip * GM + r % gm, tn = r / gm;
         tile_any<E, WM, WN, ACC>(sg, (int) sg.get_group_linear_id(), X, W, Y, T, N, K, ldy, tm * WM, tn * WN);
+#endif
+    }
+    STRATA_XMX_PROPERTIES
+};
+
+// XPUWay split-K (STRATA_XMX_SPLITK=1): a narrow product with a long K (the prompt path's hyper-connection down
+// projection at a few hundred rows: 2 work-groups of the 128 x 256 tile for the whole GPU) takes S slices of K, a
+// work-group a (tile, slice), each slice's sums into its own T x N partial (Yp + s * T * N); split_reduce adds them.
+template<typename E, int WM, int WN>
+struct SplitKernel {
+    const E* X;
+    const E* W;
+    float* Yp;
+    int64_t T, N, K, ks, nM, nN;
+    void operator()(sycl::nd_item<1> it) const {
+#if STRATA_DEVICE_NOT_INTEL
+        (void) it;
+#else
+        const auto sg = it.get_sub_group();
+        const int64_t g = (int64_t) it.get_group(0);
+        const int64_t s = g / (nM * nN), r = g % (nM * nN), tm = r % nM, tn = r / nM;
+        const int64_t k0 = s * ks, kl = sycl::min(ks, K - k0);
+        tile_any<E, WM, WN, false>(sg, (int) sg.get_group_linear_id(), X + k0, W + k0, Yp + s * T * N, T, N, kl, N,
+                                   tm * WM, tn * WN, K);
 #endif
     }
     STRATA_XMX_PROPERTIES
@@ -171,6 +199,57 @@ sycl::event launch(sycl::queue& q, const E* X, const E* W, float* Y, int64_t T, 
     const int64_t nM = (T + WM - 1) / WM, nN = (N + WN - 1) / WN;
     return q.parallel_for(sycl::nd_range<1>((size_t) (nM * nN * NSG * 16), (size_t) NSG * 16),
                           GemmKernel<E, WM, WN, ACC>{X, W, Y, T, N, K, ldy, nM, nN});
+}
+
+// XPUWay split-K: whether a product takes it (the env switch, a non-accumulating product that would leave the GPU
+// mostly idle: fewer than 16 work-group tiles of dispatch's shape, and K long enough to slice), and its launch
+bool splitk_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_XMX_SPLITK");
+        return v != nullptr && *v != '\0' && *v != '0';
+    }();
+    return on;
+}
+// the partial sums' scratch, one buffer a queue (a stream's products run in order on it), grown as needed
+float* splitk_scratch(sycl::queue& q, size_t floats) {
+    static std::mutex mu;
+    static std::map<sycl::queue*, std::pair<float*, size_t>> bufs;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& b = bufs[&q];
+    if (b.second < floats) {
+        if (b.first != nullptr) { q.wait(); sycl::free(b.first, q); }
+        b.first = sycl::malloc_device<float>(floats, q);
+        b.second = b.first != nullptr ? floats : 0;
+    }
+    return b.first;
+}
+template<typename E>
+bool launch_split(sycl::queue& q, const E* X, const E* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                  sycl::event& out) {
+    constexpr int WM = 64, WN = 128, NSG = (WM / MS) * (WN / NS);
+    const int64_t nM = (T + WM - 1) / WM, nN = (N + WN - 1) / WN, tiles = nM * nN;
+    if (tiles >= 32 || K < 1024) return false;
+    static const int64_t target = [] {   // STRATA_XMX_SPLITK_WG: the work-groups a split product aims at
+        const char* v = std::getenv("STRATA_XMX_SPLITK_WG");
+        return v != nullptr ? std::max<int64_t>(2, std::strtoll(v, nullptr, 10)) : 256;
+    }();
+    int64_t S = std::min<int64_t>((target + tiles - 1) / tiles, K / 256);
+    while (S > 1 && (size_t) S * T * N * 4 > ((size_t) 8 << 20)) --S;   // partials past 8 MB cost more than they gain
+    if (S < 2) return false;
+    const int64_t ks = ((K + S - 1) / S + KC - 1) / KC * KC;
+    S = (K + ks - 1) / ks;
+    float* Yp = splitk_scratch(q, (size_t) S * T * N);
+    if (Yp == nullptr) return false;
+    q.parallel_for(sycl::nd_range<1>((size_t) (S * tiles * NSG * 16), (size_t) NSG * 16),
+                   SplitKernel<E, WM, WN>{X, W, Yp, T, N, K, ks, nM, nN});
+    const int64_t TN_ = T * N;
+    out = q.parallel_for(sycl::range<1>((size_t) TN_), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], t = i / N, n = i % N;
+        float acc = 0.0f;
+        for (int64_t s = 0; s < S; ++s) acc += Yp[s * TN_ + i];
+        Y[t * ldy + n] = acc;
+    });
+    return true;
 }
 
 // The work-group tile, from the timings of the prompt path's shapes at 512, 1716 and 8192 rows on the B70 (256
@@ -324,6 +403,13 @@ void xmx_gemm(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t
                    "xmx_gemm");
         return;
     }
+    if (splitk_on()) {
+        sycl::event es;
+        const bool did = t == XmxType::f16
+            ? launch_split(q, reinterpret_cast<const sycl::half*>(X), reinterpret_cast<const sycl::half*>(W), Y, T, N, K, ldy, es)
+            : launch_split(q, reinterpret_cast<const bf16_t*>(X), reinterpret_cast<const bf16_t*>(W), Y, T, N, K, ldy, es);
+        if (did) { finish(stream, es, "xmx_gemm"); return; }
+    }
     const sycl::event e = t == XmxType::f16
         ? dispatch(q, reinterpret_cast<const sycl::half*>(X), reinterpret_cast<const sycl::half*>(W), Y, T, N, K, ldy)
         : dispatch(q, reinterpret_cast<const bf16_t*>(X), reinterpret_cast<const bf16_t*>(W), Y, T, N, K, ldy);
@@ -360,19 +446,19 @@ namespace {
 // gemm_rows on sub-groups of SG lanes: a sub-group a row of X and up to 16 outputs, so X is read once (one output a
 // sub-group read it N times: the hyper-connection's inject, N 4 K 10240, took 1.7 ms a chunk of 8192 tokens); 8 values
 // a load when K allows
-template<int SG>
+template<int SG, int KS = 1>
 sycl::event rows_kernel(sycl::queue& q, bool half, const uint16_t* X, const uint16_t* W, float* Y, int64_t T,
                         int64_t N, int64_t K, int64_t ldy, bool accumulate) {
-    constexpr int NB = 16;
+    constexpr int NB = 16;   // KS > 1 (XPUWay split-K): KS sub-groups a row, each a KS-th of K, summed across them
     const bool vec = K % 8 == 0 && ((uintptr_t) X | (uintptr_t) W) % 16 == 0;
     const int64_t nb = (N + NB - 1) / NB;
     // the rows in the last dimension: a CUDA grid's second dimension is capped at 65535 blocks, which the rows of a
     // large product (a VAE convolution's 262144 pixels) pass; the output blocks (N / 16) stay far below it
     return q.parallel_for(
-        sycl::nd_range<2>({(size_t) nb, (size_t) T * SG}, {1, SG}), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+        sycl::nd_range<2>({(size_t) nb, (size_t) T * SG * KS}, {1, (size_t) SG * KS}), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
             const auto sg = it.get_sub_group();
             const int64_t r = (int64_t) it.get_group(1), n0 = (int64_t) it.get_group(0) * NB;
-            const int lane = (int) sg.get_local_linear_id();
+            const int lane = KS > 1 ? (int) it.get_local_id(1) : (int) sg.get_local_linear_id();
             const auto val = [half](uint16_t b) {
                 return half ? (float) sycl::bit_cast<sycl::half>(b) : sycl::bit_cast<float>((uint32_t) b << 16);
             };
@@ -380,7 +466,7 @@ sycl::event rows_kernel(sycl::queue& q, bool half, const uint16_t* X, const uint
             const uint16_t* x = X + r * K;
             if (vec) {
                 using V = sycl::vec<uint16_t, 8>;
-                for (int64_t k = (int64_t) lane * 8; k < K; k += SG * 8ll) {
+                for (int64_t k = (int64_t) lane * 8; k < K; k += SG * KS * 8ll) {
                     const V xv = *reinterpret_cast<const V*>(x + k);
                     for (int n = 0; n < NB; ++n) {
                         if (n0 + n >= N) break;
@@ -389,7 +475,7 @@ sycl::event rows_kernel(sycl::queue& q, bool half, const uint16_t* X, const uint
                     }
                 }
             } else {
-                for (int64_t k = lane; k < K; k += SG)
+                for (int64_t k = lane; k < K; k += SG * KS)
                     for (int n = 0; n < NB; ++n) {
                         if (n0 + n >= N) break;
                         acc[n] = sycl::fma(val(x[k]), val(W[(n0 + n) * K + k]), acc[n]);
@@ -397,7 +483,8 @@ sycl::event rows_kernel(sycl::queue& q, bool half, const uint16_t* X, const uint
             }
             for (int n = 0; n < NB; ++n) {
                 if (n0 + n >= N) break;
-                const float s = sycl::reduce_over_group(sg, acc[n], sycl::plus<float>());
+                const float s = KS > 1 ? sycl::reduce_over_group(it.get_group(), acc[n], sycl::plus<float>())
+                                       : sycl::reduce_over_group(sg, acc[n], sycl::plus<float>());
                 if (lane == 0) Y[r * ldy + n0 + n] = accumulate ? Y[r * ldy + n0 + n] + s : s;
             }
         });
@@ -409,8 +496,10 @@ void gemm_rows(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_
     if (T <= 0 || N <= 0) return;
     auto& q = core::Runtime::get().stream(stream);
     const bool half = t == XmxType::f16;
-    const sycl::event e = xe::narrow_sub_group(q) == 16 ? rows_kernel<16>(q, half, X, W, Y, T, N, K, ldy, accumulate)
-                                                        : rows_kernel<32>(q, half, X, W, Y, T, N, K, ldy, accumulate);
+    const bool wide = splitk_on() && N <= 16 && K >= 2048;   // XPUWay split-K: a row over 8 sub-groups
+    const sycl::event e = xe::narrow_sub_group(q) == 16
+        ? (wide ? rows_kernel<16, 8>(q, half, X, W, Y, T, N, K, ldy, accumulate) : rows_kernel<16>(q, half, X, W, Y, T, N, K, ldy, accumulate))
+        : (wide ? rows_kernel<32, 4>(q, half, X, W, Y, T, N, K, ldy, accumulate) : rows_kernel<32>(q, half, X, W, Y, T, N, K, ldy, accumulate));
     finish(stream, e, "gemm_rows");
 }
 

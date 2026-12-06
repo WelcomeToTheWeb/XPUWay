@@ -2682,7 +2682,7 @@ def vision_words(mode: str, video: dict | None = None) -> str:
 # ---- presets: a model and how it runs, under a name (presets/NAME.json)
 PRESETS = HERE / "presets"
 PRESET_KEYS = ("model", "context", "concurrency", "gpus", "card", "vision", "video", "port", "network", "aliases",
-               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "cards", "note")
+               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "cards", "shared", "note")
 
 
 def preset_name_ok(name: str) -> bool:
@@ -2715,7 +2715,8 @@ def preset_of(m: dict) -> dict:
             **({"helper_mib": lay["helper_mib"]} if lay["helper_mib"] else {}),
             **({"cards": lay["cards"]} if lay["layout"] != "one" and lay.get("cards") else {}),
             **({"card": one_card_of(cfg)} if one_card_of(cfg) else {}), "vision": vision_mode(cfg), "video": video_opts(cfg), "port": (cfg.get("xpuway") or {}).get("port", DEFAULT_PORT),
-            "network": network_of(cfg), "aliases": list(cfg.get("aliases") or [])}
+            "network": network_of(cfg), "aliases": list(cfg.get("aliases") or []),
+            **({"shared": True} if shared_on(cfg) else {})}
 
 
 def save_preset(name: str, p: dict) -> Path:
@@ -2934,6 +2935,8 @@ def apply_settings(m: dict, p: dict) -> None:
         save_extras(m, api_key=p.get("api_key"), kv=p.get("kv"), extra=p.get("extra_args"))
     if p.get("layout") == "split" and p.get("split_at") and layout_style(m["cfg"]) == "split" and gpus > 1:
         set_split_point(m, p["split_at"])
+    if "shared" in p and bool(p["shared"]) != shared_on(json.loads(Path(m["path"]).read_text())):
+        save_shared(m, bool(p["shared"]))
 
 
 # ---- layouts: how a model uses more than one card, as a setting (never a hand-made config of its own)
@@ -3174,6 +3177,9 @@ def set_layout(m: dict, layout: str, split_at=None, helper_mib: int | None = Non
     bak = path.with_suffix(".json.bak-pre-xpuway-settings")
     if not bak.exists():
         bak.write_text(path.read_text())
+    if shared_on(cfg) and layout != "split":     # the shared pass is a split's: off before the layout changes
+        save_shared(m, False)
+        cfg = m["cfg"]
     if layout_style(cfg) == "split":
         if layout == "one":
             save_run_settings(m, gpus=1)
@@ -3185,6 +3191,88 @@ def set_layout(m: dict, layout: str, split_at=None, helper_mib: int | None = Non
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(new, indent=2))
     tmp.replace(path)
+
+
+# ---- the shared pass (engine releases whose BUILDINFO lists "shared-pass"): with several chats on a layer split, a
+# prompt is read while the others keep decoding, their expert products riding in the prompt's pieces.  One setting,
+# the engine settings it was measured and probe-gated with on 2026-12-05 (Qwen4-35B-A3B Q8_0 split over two B70s:
+# 4096-token prompts arriving under 4 chats 54-60 -> 89 tok/s, first token 3.6-4.0 -> 1.3 s; release r14).  What it changes is kept
+# in xpuway.shared_restore and put back by "off".
+SHARED_ENV = {"STRATA_SHARE": "1", "STRATA_SHARE_PIECE": "1024", "STRATA_PIPED_MTP": "1", "STRATA_PREFILL_MMQ": "1",
+              "STRATA_PREFILL_GPU_GROUP": "2048", "STRATA_XMX_SPLITK": "1", "STRATA_ADAPT_NOWAIT": "0",
+              "STRATA_ADAPT_LAG": "0"}
+SHARED_ARGS = {"--batch-groups": None, "--prefill": "2048", "--aux-cpus": "auto", "--no-prefill-borrow": ""}   # "": no value
+
+
+def shared_on(cfg: dict) -> bool:
+    return bool((cfg.get("xpuway") or {}).get("shared_restore"))
+
+
+def release_has(cfg: dict, feature: str) -> bool:
+    """Whether the config's release lists `feature` on its BUILDINFO "features:" line."""
+    try:
+        txt = (release_of(cfg) / "BUILDINFO").read_text()
+    except OSError:
+        return False
+    return any(ln.startswith("features:") and feature in ln.split(":", 1)[1].split() for ln in txt.splitlines())
+
+
+def shared_cfg(cfg: dict, on: bool) -> dict:
+    """A copy of the config with the shared pass on or off (see SHARED_ENV); a refusal raises ValueError."""
+    cfg = json.loads(json.dumps(cfg))
+    xp = cfg.setdefault("xpuway", {})
+    env = cfg.setdefault("env", {})
+    a = cfg.setdefault("args", [])
+    if not on:
+        r = xp.pop("shared_restore", None)
+        if not r:
+            return cfg
+        for k, v in r["env"].items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        for flag, v in r["args"].items():
+            if flag in a:
+                i = a.index(flag)
+                del a[i:i + (2 if i + 1 < len(a) and not a[i + 1].startswith("--") else 1)]
+            if v == "":
+                a.append(flag)
+            elif v is not None:
+                a += [flag, v]
+        return cfg
+    if shared_on(cfg):
+        return cfg
+    if layout_of(cfg)["layout"] != "split":
+        raise ValueError("the shared pass is for a layer split over two or more cards (layout split)")
+    if not release_has(cfg, "shared-pass"):
+        raise ValueError(f"the release {release_of(cfg).name} has no shared pass (a newer release has)")
+    old_args = {}
+    for flag, v in SHARED_ARGS.items():
+        if flag in a:
+            i = a.index(flag)
+            has_val = i + 1 < len(a) and not a[i + 1].startswith("--")
+            old_args[flag] = a[i + 1] if has_val else ""
+            del a[i:i + (2 if has_val else 1)]
+        else:
+            old_args[flag] = None
+        if v == "":
+            a.append(flag)
+        elif v is not None:
+            a += [flag, v]
+    xp["shared_restore"] = {"env": {k: env.get(k) for k in SHARED_ENV}, "args": old_args}
+    env.update(SHARED_ENV)
+    return cfg
+
+
+def save_shared(m: dict, on: bool) -> None:
+    """The shared pass on or off in model `m`'s config (a running server keeps its own until it starts again)."""
+    path = Path(m["path"])
+    new = shared_cfg(json.loads(path.read_text()), on)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(new, indent=2))
+    tmp.replace(path)
+    m["cfg"] = new
 
 
 KV_TYPES = ("int8", "fp16", "q4_0", "k8v4")      # the engine's --kv choices
@@ -3595,7 +3683,8 @@ def _procs() -> dict:
     for p in d.get("device_util_by_proc_list", []):
         i = p.get("device_id")
         if isinstance(i, int) and i < len(order):
-            name = str(p.get("process_name", "?")).split()[0].rsplit("/", 1)[-1]
+            # a process that has just exited is listed with an empty name
+            name = (str(p.get("process_name") or "").split() or ["?"])[0].rsplit("/", 1)[-1]
             lst = out.setdefault(order[i], [])
             if name not in lst:
                 lst.append(name)
@@ -3824,11 +3913,11 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "set":
         if len(argv) < 5 or argv[3] not in ("port", "alias", "access", "context", "concurrency", "gpus", "card",
-                                            "cards", "vision", "apikey", "images", "kv", "flags", "layout"):
+                                            "cards", "vision", "apikey", "images", "kv", "flags", "layout", "shared"):
             print("usage: xpuway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
                   "concurrency N | gpus N | card xpuN | cards xpu0,xpu2[,..] | vision off|images|video | "
                   "apikey on|off | images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | "
-                  "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]]|helper[:MiB]")
+                  "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]]|helper[:MiB] | shared on|off")
             return 2
         m = next((m for m in models() if m["id"] == argv[2]), None)
         if m is None:
@@ -3879,6 +3968,10 @@ def main(argv: list[str]) -> int:
                 save_extras(m, kv=val)
             elif what == "flags":
                 save_extras(m, extra="" if val == "-" else " ".join(argv[4:]))
+            elif what == "shared":
+                if val not in ("on", "off"):
+                    raise ValueError("shared is on or off")
+                save_shared(m, val == "on")
             elif what == "layout":
                 kind, _, num = val.partition(":")
                 if num and not num.replace(",", "").isdigit():

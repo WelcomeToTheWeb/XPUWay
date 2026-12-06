@@ -494,7 +494,8 @@ def presets(app, cv, top, bottom, x0, cw) -> None:
                                       (f"  {g.ok} API key" if p.get("api_key") else f"  {g.dash} no API key",
                                        "ok" if p.get("api_key") else "mute")])
     kv(cv, y + 3, x0, cw, "Vision", p.get("vision") or "off")
-    extra = [x for x in (f"KV {p['kv']}" if p.get("kv") else "", p.get("extra_args") or "",
+    extra = [x for x in (f"KV {p['kv']}" if p.get("kv") else "", "shared pass" if p.get("shared") else "",
+                         p.get("extra_args") or "",
                          f"aliases {', '.join(p['aliases'])}" if p.get("aliases") else "") if x]
     if extra:
         kv(cv, y + 4, x0, cw, "Also", "  ".join(extra))
@@ -820,6 +821,12 @@ def wiz_rows(app, wz) -> list[dict]:
                         f"The first layer of each later card, {f['gpus'] - 1} rising numbers such as 16,32 (Enter "
                         "types them; empty shares the layers evenly)."}]
               if f["layout"] == "split" and f["gpus"] > 1 else []),
+            *([{"key": "shared", "label": "Shared pass", "value": f"{g.left} {'on' if f['shared'] else 'off'} {g.right}",
+                "style": "text", "kind": "cycle",
+                "help": "With several chats, a long prompt is read while the others keep answering (their work "
+                        "rides in the prompt's passes): about 25% more tokens and half the wait for the first one "
+                        "when prompts keep arriving."}]
+              if f["layout"] == "split" and f["gpus"] > 1 and wz.shared_ok() else []),
             *([{"key": "helper_mib", "label": "Helper cache", "value": f"{g.left} {f['helper_mib']} MiB {g.right}",
                 "style": "text", "kind": "cycle", "help": "How much of the second card holds extra experts."}]
               if f["layout"] == "helper" else []),

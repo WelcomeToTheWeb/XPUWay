@@ -312,7 +312,7 @@ class Wizard:
         self.m: dict | None = model if model and not model.get("error") else None
         self.preset_name = (preset or {}).get("name")
         self.f = {"ctx": 131072, "par": 2, "gpus": 1, "card": cards[0][0] if cards else None, "kv": None,
-                  "layout": "one", "split_at": None, "helper_mib": getattr(X, "HELPER_MIB", 4000), "cards": None,
+                  "layout": "one", "split_at": None, "helper_mib": getattr(X, "HELPER_MIB", 4000), "cards": None, "shared": False,
                   "extra": "", "vision": "off", "video": dict(getattr(X, "VIDEO_DEFAULT", {})),
                   "images": None, "uncensored": True, "port": str(self.free_port()), "network": False,
                   "api_key": False, "key": "", "aliases": "", "save": True,
@@ -471,6 +471,7 @@ class Wizard:
         self.f["layout"] = p.get("layout") or lay["layout"]
         self.f["split_at"] = p.get("split_at") or lay["split_at"]
         self.f["helper_mib"] = p.get("helper_mib") or lay["helper_mib"] or getattr(X, "HELPER_MIB", 4000)
+        self.f["shared"] = bool(p.get("shared", X.shared_on(cfg) if hasattr(X, "shared_on") else False))
         have = [c for c, _ in self.cards]
         own = [c for c in (p.get("cards") or lay.get("cards") or []) if c in have]
         if self.f["layout"] != "one" and len(own) > 1:
@@ -631,6 +632,10 @@ class Wizard:
         mx = (self.e or {}).get("max_par") or 16
         return [p for p in self.X.CONCURRENCY if p <= mx] or [1]
 
+    def shared_ok(self) -> bool:
+        """Whether the model's release has the shared pass (a layer split's setting)."""
+        return self.m is not None and hasattr(self.X, "release_has") and self.X.release_has(self.m["cfg"], "shared-pass")
+
     def kv_choices(self) -> list:
         """None keeps the config's (or the engine's) KV type."""
         if (self.e or {}).get("arch") not in ("qwen", "qwen35moe"):
@@ -711,6 +716,8 @@ class Wizard:
                 p["split_at"] = int(f["split_at"]) if str(f["split_at"]).isdigit() else str(f["split_at"])
             if f["layout"] == "helper":
                 p["helper_mib"] = int(f["helper_mib"])
+            if f["layout"] == "split" and self.shared_ok():
+                p["shared"] = bool(f["shared"])
             if f["layout"] != "one":
                 p.pop("card", None)
                 if f.get("cards"):

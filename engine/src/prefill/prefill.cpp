@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/prefill/prefill.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/kv_host_dma.hpp"
@@ -739,6 +740,16 @@ struct Prefill::Impl {
     // int32 words a pointer (HostVec copies int32)
     int32_t* tab_dev = nullptr;
     HostVec<int32_t> tab_host;
+    // XPUWay STRATA_PREFILL_GPU_GROUP: the device-side grouping's tables - every layer's experts' gate|up and down
+    // pointers (2 x n_expert a layer, where all of a layer's experts are resident and 16-byte aligned: gg_ok), the
+    // bounds, and the routed counts kept on the device until the run's end
+    const uint8_t** gg_tab = nullptr;
+    std::vector<const uint8_t*> gg_tab_host;
+    std::vector<char> gg_ok;
+    int32_t* gg_bounds = nullptr;
+    int32_t* gg_routed = nullptr;
+    bool gg_routed_dirty = false;
+    int64_t gg_layers_fast = 0, gg_layers_host = 0;
     std::unique_ptr<mmq::Context> mmq_ctx;
     HostVec<int32_t> ids_host, slot_host, src_host;
     std::vector<int32_t> cnt, off;
@@ -1135,6 +1146,10 @@ void Prefill::release() {
     impl_->emb_up.release();
     for (float* p : {impl_->cpu_x, impl_->cpu_rows})
         if (p) strata::gpu::free(p);
+    if (impl_->gg_tab) strata::gpu::free(impl_->gg_tab);
+    if (impl_->gg_bounds) strata::gpu::free(impl_->gg_bounds);
+    if (impl_->gg_routed) strata::gpu::free(impl_->gg_routed);
+    impl_->gg_tab = nullptr; impl_->gg_bounds = nullptr; impl_->gg_routed = nullptr;
     for (strata::gpu::Event* e : impl_->cpu_ev)
         if (e) strata::gpu::event_destroy(e);
     for (strata::gpu::Event* e : impl_->cpu_wall)
@@ -1227,6 +1242,22 @@ inline bool mmq_tab_on() {
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     return on;
+}
+// XPUWay STRATA_PREFILL_GPU_GROUP=N: a chunk of at most N tokens (1: 512) groups each MoE layer's (token, k) pairs by
+// expert on the device (moe_route_tables) and takes the layer's int8 products as one launch over all its experts - no
+// sync and no host walk at each MoE layer - where all of the layer's experts are resident (and 16-byte aligned), the
+// layer takes MMQ, and nothing else takes part (no CPU share, helper, latent pack, Hadamard fold, NVFP4 tail, group
+// cap).  Unset or 0: off (the host's grouping, as before).
+int64_t gpu_group_max_t() {
+    static const int64_t v = [] {
+        const char* e = strata::env_get("PREFILL_GPU_GROUP");
+        const int64_t n = e != nullptr ? std::strtoll(e, nullptr, 10) : 0;
+        const int64_t t = n == 1 ? 512 : std::max<int64_t>(0, n);
+        if (t > 0) std::fprintf(stderr, "xestrata prefill: chunks of up to %lld tokens group their experts on the GPU "
+                                        "(STRATA_PREFILL_GPU_GROUP)\n", (long long) t);
+        return t;
+    }();
+    return v;
 }
 struct MmqPlan {
     bool any = false, fallback = true;
@@ -2624,7 +2655,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // XESTRATA_PREFILL_EQUAL: the chunks this prompt is read in (equal_step); m.T stays the buffers' size
-    const int64_t step = equal_step(n, m.T, next_ == nullptr && hand_in_ == nullptr && !helper_);
+    int64_t step = equal_step(n, m.T, next_ == nullptr && hand_in_ == nullptr && !helper_);
+    // XPUWay shared pass: room for a decode window's rows in every piece (the later stages take the pieces as cut here)
+    // (the hook is set only while slots decode; STRATA_SHARE_PIECE: the pieces then, their rows included, default 1024)
+    if (on_moe_extra && hand_in_ == nullptr && m.T > 2 * strata::kernels::kWindowMaxT) {
+        static const int64_t share_piece = [] {
+            const char* v = std::getenv("STRATA_SHARE_PIECE");
+            return v ? std::max<int64_t>(64, std::strtoll(v, nullptr, 10)) : (int64_t) 1024;
+        }();
+        step = std::min<int64_t>({step, m.T, share_piece}) - strata::kernels::kWindowMaxT;
+    }
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
     // stage, no capture).  Positions [0, kva_frontier) are approximated in the layers at and after the split.
     const KvaConfig& kva = kva_config();
@@ -2742,6 +2782,52 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
         ++stats_.chunks;
         pt.mark(kPfStart, cs);
+        // STRATA_PREFILL_GPU_GROUP: the layers whose experts this chunk groups on the device, and their pointer tables
+        // (uploaded only when they change: the stream is synced first, its earlier chunks may still read them)
+        m.gg_ok.clear();
+        if (const int64_t ggt = gpu_group_max_t(); ggt > 0 && T <= ggt && T * K <= kMoeRouteMaxPairs && m.cache &&
+                                                   m.host_res && mmq_tab_on() && !m.latent_ && helper_ == nullptr &&
+                                                   !canon_prefill_on() && mmq_plan().any) {
+            const strata::kernels::cpu::ExpertLayout& glay = strata::kernels::cpu::expert_layout();
+            const int E = (int) m.g->n_expert, L = (int) m.g->n_layers;
+            if (glay.native && !glay.mixed() && (int) glay.fmt.size() >= L && E <= 1024 &&
+                mmq_group_rows_cap((size_t) T) >= T * K) {
+                bool alloc_ok = true;
+                if (m.gg_tab == nullptr) {
+                    alloc_ok = strata::gpu::alloc_device(&m.gg_tab, (size_t) L * 2 * E * sizeof(void*)) &&
+                               strata::gpu::alloc_device(&m.gg_bounds, (size_t) (E + 1) * sizeof(int32_t)) &&
+                               strata::gpu::alloc_device(&m.gg_routed, (size_t) L * E * sizeof(int32_t)) &&
+                               strata::gpu::memset(m.gg_routed, 0, (size_t) L * E * sizeof(int32_t));
+                    if (!alloc_ok) std::fprintf(stderr, "xestrata prefill: STRATA_PREFILL_GPU_GROUP: no VRAM for its tables\n");
+                }
+                if (alloc_ok && m.gg_tab != nullptr) {
+                    std::vector<const uint8_t*> nt((size_t) L * 2 * E, nullptr);
+                    std::vector<char> ok((size_t) L, 0);
+                    for (int l = 0; l < L; ++l) {
+                        if (!mmq_plan().layer[(size_t) l]) continue;
+                        const auto& f = glay.fmt[(size_t) l];
+                        if (f.had_gu || f.had_d || f.tail_off != 0 || strata::kernels::cpu::native_mixed_gu(f)) continue;
+                        bool all = true;
+                        for (int e = 0; e < E && all; ++e) {
+                            const int32_t sl = m.host_res[(size_t) l * E + e];
+                            const uint8_t* gp = sl >= 0 ? m.cache->device_slot(sl) : nullptr;
+                            if (gp == nullptr || ((uintptr_t) gp | f.down_off) % 16 != 0) { all = false; break; }
+                            nt[(size_t) l * 2 * E + e] = gp;
+                            nt[(size_t) l * 2 * E + E + e] = gp + f.down_off;
+                        }
+                        ok[(size_t) l] = (char) all;
+                    }
+                    if (nt != m.gg_tab_host) {
+                        if (!strata::gpu::stream_sync(m.cs) || !strata::gpu::copy(m.gg_tab, nt.data(), nt.size() * sizeof(void*))) {
+                            err = std::string("prefill: the GPU grouping's tables: ") + strata::gpu::last_error();
+                            return false;
+                        }
+                        m.gg_tab_host.swap(nt);
+                    }
+                    m.gg_ok.swap(ok);
+                }
+            }
+        }
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
@@ -3390,6 +3476,69 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                     if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, true);
+                    // STRATA_PREFILL_GPU_GROUP: the grouping and the products on the device, no sync (the chunk's tables)
+                    const bool gg_fast = (size_t) l < m.gg_ok.size() && m.gg_ok[(size_t) l] && !stream_all;
+                    if (gg_fast) {
+                        const strata::kernels::cpu::ExpertLayout& glay = strata::kernels::cpu::expert_layout();
+                        const auto& f = glay.fmt[(size_t) l];
+                        const int E = (int) m.g->n_expert;
+                        // XPUWay shared pass: another sequence's rows in the tail (on_moe_extra)
+                        MoeExtra ex;
+                        ex.max_rows = m.T - T;
+                        ex.stream = m.cs;
+                        if (on_moe_extra && !on_moe_extra(l, ex, err)) return false;
+                        if (ex.rows > ex.max_rows) {
+                            err = "prefill: the shared pass's rows do not fit the chunk";
+                            return false;
+                        }
+                        const int64_t TX = T + ex.rows;
+                        if (ex.rows > 0) {
+                            if (!strata::gpu::copy_async(m.mixed + T * N, ex.x, (size_t) (ex.rows * N) * 4, m.cs) ||
+                                !strata::gpu::copy_async(m.ids + T * K, ex.ids, (size_t) (ex.rows * K) * 4, m.cs) ||
+                                !strata::gpu::copy_async(m.w + T * K, ex.w, (size_t) (ex.rows * K) * 4, m.cs)) {
+                                err = std::string("prefill: the shared pass's rows: ") + strata::gpu::last_error();
+                                return false;
+                            }
+                        }
+                        const int64_t TK = TX * K;
+                        pt.mark(kPfGather, cs);
+                        if (!moe_route_tables(m.ids, TK, (int) K, E, m.gg_bounds, m.slot_dev, m.src_dev,
+                                              m.gg_routed + (size_t) l * E, m.cs)) {
+                            err = "prefill: the GPU grouping's tables could not be built";
+                            return false;
+                        }
+                        m.gg_routed_dirty = true;
+                        pt.mark(kPfDequant, cs);   // (timing: the scatter apart from the tables)
+                        mmq::quantize_scatter(m.mixed, m.slot_dev, m.src_dev, m.Xq, f.gu_type, N, N, TX, (int) K, m.cs, 0);
+                        const auto* tabs = reinterpret_cast<const uint8_t* const*>(m.gg_tab) + (size_t) l * 2 * E;
+                        pt.mark(kPfGemmGU, cs);
+                        mmq::Product gu;
+                        gu.w = tabs; gu.type = f.gu_type; gu.w_rows = FF2; gu.w_cols = N;
+                        gu.expert_bytes = mmq::matrix_bytes(f.gu_type, FF2, N);
+                        gu.n = E; gu.xq = m.Xq; gu.bounds = m.gg_bounds; gu.ids = m.ids_identity;
+                        gu.total_rows = TK; gu.max_rows = TX; gu.rows = TK; gu.dst = m.GU; gu.ld_dst = FF2;
+                        gu.wtab = tabs; gu.woff = 0;
+                        m.mmq_ctx->run(gu, m.cs);
+                        mmq::swiglu(m.GU, m.H, TK, FF, false, m.cs, false);
+                        pt.mark(kPfGemmD, cs);
+                        mmq::quantize(m.H, nullptr, m.Hq, f.d_type, FF, FF, TK, m.cs, 0);
+                        mmq::Product dn;
+                        dn.w = tabs + E; dn.type = f.d_type; dn.w_rows = N; dn.w_cols = FF;
+                        dn.expert_bytes = mmq::matrix_bytes(f.d_type, N, FF);
+                        dn.n = E; dn.xq = m.Hq; dn.bounds = m.gg_bounds; dn.ids = m.ids_identity;
+                        dn.total_rows = TK; dn.max_rows = TX; dn.rows = TK; dn.dst = m.Dm; dn.ld_dst = N;
+                        dn.wtab = tabs + E; dn.woff = 0;
+                        m.mmq_ctx->run(dn, m.cs);
+                        pt.mark(kPfCombine, cs);
+                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                        if (ex.rows > 0) {
+                            moe_combine_rows(m.Dm, m.slot_dev + T * K, m.w + T * K, ex.out, ex.rows, m.cs);
+                            if (on_moe_extra_done && !on_moe_extra_done(l, err)) return false;
+                        }
+                        stats_.experts_resident += E;
+                        ++m.gg_layers_fast;
+                    } else {
+                    ++m.gg_layers_host;
                     // group the (token, k) pairs by expert on the host
                     pt.mark(kPfHostGroup, cs);
                     const auto t_route = Clock::now();
@@ -4440,6 +4589,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
+                    }   // STRATA_PREFILL_GPU_GROUP: the host's grouping
                 }
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
@@ -4583,6 +4733,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
+        }
+    }
+    if (m.gg_routed_dirty) {   // STRATA_PREFILL_GPU_GROUP: the device's routed counts into the run's stats
+        const size_t ne = (size_t) m.g->n_layers * m.g->n_expert;
+        std::vector<int32_t> h(ne);
+        if (!strata::gpu::stream_sync(m.cs) || !strata::gpu::copy(h.data(), m.gg_routed, ne * sizeof(int32_t)) ||
+            !strata::gpu::memset(m.gg_routed, 0, ne * sizeof(int32_t))) {
+            err = std::string("prefill: the GPU grouping's counts: ") + strata::gpu::last_error();
+            return false;
+        }
+        if (stats_.routed.empty()) stats_.routed.assign(ne, 0);
+        stats_.routed_k = K;
+        for (size_t i = 0; i < ne; ++i) stats_.routed[i] += h[i];
+        m.gg_routed_dirty = false;
+        if (static int said = 0; said < 3) {
+            ++said;
+            std::fprintf(stderr, "xestrata prefill: GPU grouping: %lld MoE layers on the device, %lld on the host so far\n",
+                         (long long) m.gg_layers_fast, (long long) m.gg_layers_host);
         }
     }
     if (next_ != nullptr && !next_->wait(err)) return false;

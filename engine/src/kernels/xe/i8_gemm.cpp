@@ -50,6 +50,8 @@
 #include <unordered_map>
 #endif
 
+#include <chrono>
+
 namespace strata::kernels {
 
 namespace {
@@ -406,7 +408,171 @@ bool onednn_gemm_s32(sycl::queue& q, const int8_t* X, const int8_t* W, int32_t* 
 }
 #endif
 
+#if STRATA_ONEDNN_I8
+// XPUWay (opt-in, STRATA_PREFILL_WOQ=1; correct since the scale fix of 2026-12-05 but no faster end to end):
+// Q8_0 dense prompt products on oneDNN's weight-decompression matmul -
+// FP16 X by int8 W with an FP16 scale a 32 values of K, FP32 sums.  oneDNN reads the int8 values as a plain [N][K]
+// matrix, so each weight is repacked once (int8 [N][K], scales [N][K/32]) into a copy kept for the process.
+struct WoqCopy { int8_t* w = nullptr; sycl::half* sc = nullptr; };
+std::mutex g_woq_mu;
+std::map<std::pair<const void*, int64_t>, WoqCopy> g_woq;   // (the blocks, N * K)
+std::map<std::tuple<sycl::device*, int64_t, int64_t, int64_t, int64_t>, dnnl::matmul> g_woq_prims;
+size_t g_woq_bytes = 0;
+
+// rows: the engine's kNativeQ8Rows layout (a row's K int8 values, then its K/32 FP16 scales): oneDNN reads the int8
+// values in place (row stride K + K / 16 bytes); only the scales are copied (oneDNN reads them packed), 1/16 of it
+bool woq_q8(sycl::queue& q, const uint16_t* X, const void* blocks, bool rows, float* Y, int64_t T, int64_t N, int64_t K,
+            int64_t ldy) {
+    using namespace dnnl;
+    if (K % 32 != 0 || !onednn_ok(q)) return false;
+    WoqCopy cp;
+    {
+        std::lock_guard<std::mutex> lk(g_woq_mu);
+        auto it = g_woq.find({blocks, N * K});
+        if (it == g_woq.end()) {
+            if (!rows) cp.w = sycl::malloc_device<int8_t>((size_t) (N * K), q);
+            cp.sc = sycl::malloc_device<sycl::half>((size_t) (N * (K / 32)), q);
+            if ((!rows && cp.w == nullptr) || cp.sc == nullptr) {
+                if (cp.w) sycl::free(cp.w, q);
+                if (cp.sc) sycl::free(cp.sc, q);
+                return false;
+            }
+            const auto* src = static_cast<const uint8_t*>(blocks);
+            int8_t* w = cp.w;
+            sycl::half* sc = cp.sc;
+            const int64_t nb = N * (K / 32), kb = K / 32, rb = K + K / 16;
+            if (rows)
+                q.parallel_for(sycl::range<1>((size_t) nb), [=](sycl::id<1> id) {
+                    const int64_t i = (int64_t) id[0], n = i / kb, b = i % kb;
+                    const uint8_t* p = src + n * rb + K + 2 * b;
+                    sc[b * N + n] = sycl::bit_cast<sycl::half>((uint16_t) (p[0] | (uint16_t) p[1] << 8));   // group-major (oneDNN)
+                });
+            else
+                q.parallel_for(sycl::range<1>((size_t) nb * 32), [=](sycl::id<1> id) {
+                    const int64_t i = (int64_t) id[0], b = i / 32, j = i % 32;   // block b (row-major: n, then K/32)
+                    const uint8_t* blk = src + b * 34;
+                    w[b * 32 + j] = (int8_t) blk[2 + j];
+                    if (j == 0) sc[(b % kb) * N + b / kb] = sycl::bit_cast<sycl::half>((uint16_t) (blk[0] | (uint16_t) blk[1] << 8));
+                });
+            g_woq_bytes += (rows ? 0 : (size_t) (N * K)) + (size_t) (N * (K / 32)) * 2;
+            it = g_woq.emplace(std::make_pair(blocks, N * K), cp).first;
+            if (static int said = 0; said++ % 64 == 0)
+                std::fprintf(stderr, "xestrata prefill: WOQ copies %zu, %.0f MiB\n", g_woq.size(), g_woq_bytes / 1048576.0);
+        }
+        cp = it->second;
+    }
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    Dnnl& d = g_dnnl[q.get_device()];
+    // oneDNN takes no runtime row count here (its reference kernel, ~1000x slower), and a primitive a row count can
+    // compile a kernel (up to ~1.5 s): the rows go up to a multiple of 64 (256 past 2048), through padded scratch for
+    // a ragged piece, and the first product of a weight shape makes every multiple of 64 up to 2048 at once
+    const int64_t Tp = T <= 2048 ? (T + 63) / 64 * 64 : (T + 255) / 256 * 256;
+    const auto prim = [&](int64_t t, int64_t ld) -> dnnl::matmul& {
+        const auto key = std::make_tuple(reinterpret_cast<sycl::device*>(&d), t, N, rows ? -K : K, ld);
+        auto it = g_woq_prims.find(key);
+        if (it == g_woq_prims.end()) {
+            const memory::desc x_md({t, K}, memory::data_type::f16, memory::format_tag::ab);
+            const memory::desc w_md = rows ? memory::desc({K, N}, memory::data_type::s8, memory::dims{1, K + K / 16})
+                                           : memory::desc({K, N}, memory::data_type::s8, memory::format_tag::ba);
+            const memory::desc y_md({t, N}, memory::data_type::f32, memory::dims{ld, 1});
+            primitive_attr attr;
+            attr.set_fpmath_mode(fpmath_mode::f16, true);
+            attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {32, 1}, memory::data_type::f16);
+            // a scratchpad of our own per queue: the library's is shared by every primitive, and the prompt path and
+            // the decode windows run products on different queues at once (it corrupted prompts under load)
+            attr.set_scratchpad_mode(scratchpad_mode::user);
+            it = g_woq_prims.emplace(key, matmul(matmul::primitive_desc(*d.eng, x_md, w_md, y_md, attr))).first;
+        }
+        return it->second;
+    };
+    try {
+        if (g_woq_prims.find(std::make_tuple(reinterpret_cast<sycl::device*>(&d), (int64_t) 64, N, rows ? -K : K, N)) ==
+            g_woq_prims.end()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int64_t t = 64; t <= 2048; t += 64) prim(t, N);
+            std::fprintf(stderr, "xestrata prefill: WOQ primitives for %lld x %lld made in %.0f ms\n", (long long) N,
+                         (long long) K, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        const bool pad = Tp != T;
+        const uint16_t* Xr = X;
+        float* Yr = Y;
+        if (pad) {
+            static std::map<sycl::queue*, std::pair<void*, size_t>> scratch;   // (under g_dnnl_mu)
+            auto& sc = scratch[&q];
+            const size_t need = (size_t) (Tp * K) * 2 + (size_t) (Tp * N) * 4;
+            if (sc.second < need) {
+                if (sc.first) { q.wait(); sycl::free(sc.first, q); }
+                sc.first = sycl::malloc_device(need, q);
+                sc.second = sc.first ? need : 0;
+                if (!sc.first) return false;
+            }
+            auto* xs = static_cast<uint16_t*>(sc.first);
+            q.memcpy(xs, X, (size_t) (T * K) * 2);
+            q.memset(xs + T * K, 0, (size_t) ((Tp - T) * K) * 2);
+            Xr = xs;
+            Yr = reinterpret_cast<float*>(static_cast<char*>(sc.first) + (size_t) (Tp * K) * 2);
+        }
+        const int64_t ld = pad ? N : ldy;
+        const memory::desc x_md({Tp, K}, memory::data_type::f16, memory::format_tag::ab);
+        const memory::desc w_md = rows ? memory::desc({K, N}, memory::data_type::s8, memory::dims{1, K + K / 16})
+                                       : memory::desc({K, N}, memory::data_type::s8, memory::format_tag::ba);
+        const memory::desc y_md({Tp, N}, memory::data_type::f32, memory::dims{ld, 1});
+        // oneDNN reads grouped weight scales as [K/32][N] row-major whatever the descriptor says (2026-12-05: the
+        // N-major copy of before gave wrong products everywhere; a random-data test against a CPU reference)
+        const memory::desc sc_md({K / 32, N}, memory::data_type::f16, memory::format_tag::ab);
+        dnnl::matmul& mm = prim(Tp, ld);
+        DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+        if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+        const auto usm = sycl_interop::memory_kind::usm;
+        auto mem = [&](const memory::desc& md, const void* p) {
+            return sycl_interop::make_memory(md, *d.eng, usm, const_cast<void*>(p));
+        };
+        dnnl_memory_desc_t sp_c = nullptr;
+        dnnl_memory_desc_clone(&sp_c, dnnl_primitive_desc_query_md(mm.get_primitive_desc(), dnnl_query_scratchpad_md, 0));
+        const memory::desc sp_md(sp_c);   // (owns the clone)
+        std::unordered_map<int, memory> margs{{DNNL_ARG_SRC, mem(x_md, Xr)},
+                                              {DNNL_ARG_WEIGHTS, mem(w_md, rows ? blocks : (const void*) cp.w)},
+                                              {DNNL_ARG_DST, mem(y_md, Yr)},
+                                              {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, mem(sc_md, cp.sc)}};
+        if (const size_t spn = sp_md.get_size(); spn > 0) {
+            static std::map<sycl::queue*, std::pair<void*, size_t>> spad;   // (under g_dnnl_mu)
+            auto& sp = spad[&q];
+            if (sp.second < spn) {
+                if (sp.first) { q.wait(); sycl::free(sp.first, q); }
+                sp.first = sycl::malloc_device(spn, q);
+                sp.second = sp.first ? spn : 0;
+                if (!sp.first) return false;
+            }
+            margs.emplace(DNNL_ARG_SCRATCHPAD, mem(sp_md, sp.first));
+        }
+        mm.execute(*ds.s, margs);
+        if (pad) {   // the real rows out of the padded product
+            const float* ys = Yr;
+            q.parallel_for(sycl::range<2>((size_t) T, (size_t) N), [=](sycl::id<2> i) {
+                Y[(int64_t) i[0] * ldy + (int64_t) i[1]] = ys[(int64_t) i[0] * N + (int64_t) i[1]];
+            });
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (static int said = 0; said++ < 3) std::fprintf(stderr, "xestrata prefill: WOQ refused: %s\n", e.what());
+        return false;
+    }
+}
+#endif
+
 }  // namespace
+
+bool woq_q8_gemm(const uint16_t* X, const void* blocks, bool rows, float* Y, int64_t T, int64_t N, int64_t K,
+                 int64_t ldy, void* stream) {
+#if STRATA_ONEDNN_I8
+    static const bool on = [] { const char* v = std::getenv("STRATA_PREFILL_WOQ"); return v && v[0] == '1'; }();
+    if (!on || T <= 0) return false;
+    return woq_q8(core::Runtime::get().stream(stream), X, blocks, rows, Y, T, N, K, ldy <= 0 ? N : ldy);
+#else
+    (void) X; (void) blocks; (void) rows; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) stream;
+    return false;
+#endif
+}
 
 #if STRATA_HIP_KITCHEN
 bool hip_kitchen::attn(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int64_t T,
