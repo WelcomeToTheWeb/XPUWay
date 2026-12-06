@@ -148,6 +148,23 @@ def serve_port(cfg: dict) -> int:
     return port_of(cfg) + ROUTER_SHIFT if behind_router(cfg) else port_of(cfg)
 
 
+def router_lan_names() -> list[str]:
+    """The names a network router is reached by from the LAN: this PC's name (and .local) and its addresses."""
+    import socket
+    names = []
+    try:
+        pc = socket.gethostname().lower()
+        names += [pc, pc + ".local"]
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout
+        names += [a.strip("[]") for a in out.split() if a]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return names
+
+
 def serve_host(cfg: dict) -> str:
     return "127.0.0.1" if behind_router(cfg) else host_of(cfg)
 
@@ -711,6 +728,13 @@ def launch(m: dict) -> subprocess.Popen:
     env["XESTRATA_XPUWAY_VERSION"] = __version__       # the web pages' version tag (/api/xpuway)
     cards = cards_of(cfg)
     env["XPUWAY_CARDS"] = ",".join(cards)          # servers() reads it: the config can change while this one runs
+    if behind_router(cfg) and router_settings().get("network"):
+        # the router rewrites Host to 127.0.0.1, and a server on 127.0.0.1 takes only loopback names as its own: a web
+        # page opened through the router from the LAN (Origin http://<this PC's LAN address>:<router port>) was
+        # refused (403).  So the names the router is reached by are this server's too.
+        names = set(env.get("XESTRATA_ALLOWED_HOSTS", "").split(",")) - {""}
+        names.update(router_lan_names())
+        env["XESTRATA_ALLOWED_HOSTS"] = ",".join(sorted(names))
     env.pop("ONEAPI_DEVICE_SELECTOR", None)        # only this model's own choice counts, not the shell's
     have = [p for p, _ in _intel_cards()]
     if cfg.get("gpu_pci") and len(cards) == 1 and cards[0] in have:
