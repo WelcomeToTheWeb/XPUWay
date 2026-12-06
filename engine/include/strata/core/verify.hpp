@@ -459,8 +459,13 @@ public:
     /// STRATA_VERIFY_PROFILE=1 - GPU stage counts since the last call (millions of device-clock ticks per
     /// window), as one line; empty when off, unsupported, or no windows have been profiled.
     std::string profile_report();
+    /// STRATA_VERIFY_PROFILE=1, pipelined batch windows (batch_launch[_rows] .. batch_poll): this stage's window GPU
+    /// span (its first to last stamp), the card's idle time between two windows, and the host's launch-to-seen-done
+    /// time, averaged since the last call; empty when nothing was measured.
+    std::string window_timing_report();
 
 private:
+    void pw_note_done();
     bool capture(int T, std::string& err);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
@@ -581,6 +586,11 @@ private:
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
+    // window_timing_report: device-clock ticks / host ms
+    double pw_span_ = 0, pw_idle_ = 0, pw_host_ = 0, pw_gap_host_ = 0;
+    int64_t pw_n_ = 0, pw_idle_n_ = 0, pw_gap_n_ = 0;
+    unsigned long long pw_prev_end_ = 0;
+    std::chrono::steady_clock::time_point pw_launch_{}, pw_done_{};
 
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;

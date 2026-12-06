@@ -21,6 +21,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <cstdio>
+#include <vector>
 #include <string>
 #include <utility>
 
@@ -295,6 +299,153 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
     });
 }
 
+// XPUWay: gr_up_q8 with 8 lanes a row (gr_up_fast's layout) instead of a sub-group walking 16 rows one after another;
+// on by default for T <= 7, STRATA_GR_UP_Q8_FAST=0 the default kernel.  Lane j of a row's 8 computes the default
+// kernel's lanes j, j + 8, j + 16 and j + 24 (each its own fma chain over its two steps of 4 values, as the default
+// lane does) and adds them as the xor tree's stages 16 and 8 do - (a_j + a_j+16) + (a_j+8 + a_j+24).  The 8 sums go
+// through local memory and lane k adds token k's in the tree's stages 4, 2, 1: the default kernel's dot bit for bit
+// (hc_q8_bench: every output byte-identical, T 1-8, fold on and off, both cards).  Not shuffles: IGC turned a partial
+// xor-shuffle chain (4, 2, 1) into a clustered reduction that adds in another order.  Prologue and epilogue are
+// gr_up_q8's.
+bool gr_up_q8_fast_on(sycl::queue&) {
+    static const bool on = [] {
+        const char* v = strata::env_get("GR_UP_Q8_FAST");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+template <int T, int COLS>
+sycl::event gr_up_q8_fast(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
+    static_assert(COLS == 16 || COLS == 32, "a work-group's columns");
+    static_assert(LR == 256, "two steps of 128 values a default lane (Qwen4-35B-A3B's hc_lr)");
+    static_assert(T <= 8, "token k's dot is added by lane k of the 8");
+    constexpr int ROWS = HC * COLS, PASSES = ROWS / (THREADS / 8);
+    static_assert(ROWS % (THREADS / 8) == 0, "whole passes of 32 rows");
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) kFusedGrMaxT * LR / 4), h);
+        sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) kFusedGrMaxT * HC), h);
+        sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * COLS), h);
+        sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) kFusedGrMaxT * COLS), h);
+        sycl::local_accessor<float, 1> ps(sycl::range<1>((size_t) (THREADS / 8) * kFusedGrMaxT * 8), h);   // pre-sums
+        const TokArgs tok(h);
+        h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            tok.stage(m, it);
+            const sycl::sub_group sg = it.get_sub_group();
+            const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
+            const int grp = (int) it.get_group(0);
+            const int d0 = grp * COLS;
+            // lane j of row group rg (32 row groups of 8 lanes), from the sub-group's own lane numbering: the shuffles
+            // below pair sub-group lanes, which need not be the work-group's local ids
+            const int j = lane & 7, rg = warp * (WARP / 8) + (lane >> 3);
+            if (t < T * HC) {
+                const int k = t / HC, c = t - k * HC;
+                float ss = 0.0f;
+                for (int jj = 0; jj < Q8_CPS; ++jj) ss += ssg[k * Q8_NKC + c * Q8_CPS + jj];
+                const auto& a = tok(m, k);
+                const float r = sycl::rsqrt(ss / (float) N + a.eps);
+                rs_s[k * HC + c] = r;
+                if (grp == 0) a.rs[c] = r;
+            }
+            sycl::group_barrier(it.get_group());
+            const bool injects = m.a[0].w_inject != nullptr;
+            for (int i = t; i < T * PR; i += THREADS) {
+                const int k = i / PR, r = i - k * PR;
+                if (r >= LR && (grp != 0 || !injects)) continue;
+                float sum = 0.0f;
+                for (int c = 0; c < HC; ++c) {
+                    float pp = 0.0f;
+                    for (int jj = 0; jj < Q8_CPS; ++jj) pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + jj) * PR + r];
+                    sum = sycl::fma(rs_s[k * HC + c], pp, sum);
+                }
+                if (r < LR) {
+                    const float x = sum / (float) HC;
+                    reinterpret_cast<float*>(&lo[0])[k * LR + r] = x / (1.0f + sycl::exp(-x));
+                } else {
+                    tok(m, k).inject_out[r - LR] = sum;
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            const auto& my = tok(m, j < T ? j : 0);   // this lane's token, for its epilogue
+#pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+                const int r = rg + (THREADS / 8) * p;
+                const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
+                const uint8_t* qrow = m.a[0].q8_up + (size_t) i * Q8_ROW_U;
+                const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR);
+                float4 w[4][2];   // the default lanes j + 8 qq, steps 0 and 1
+#pragma unroll
+                for (int qq = 0; qq < 4; ++qq)
+#pragma unroll
+                    for (int st = 0; st < 2; ++st) {
+                        const int v = 4 * (j + 8 * qq) + 128 * st;
+                        w[qq][st] = q8_four(*reinterpret_cast<const uint32_t*>(qrow + v), drow[v / 32]);
+                    }
+                float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
+                bool apply = false;
+                if (j < T) {
+                    rv = my.R[i];
+                    wn = my.w_norm[i];
+                    apply = my.apply;
+                    if (apply) { bo = my.bo_prev[d0 + dd]; ip = my.inj_prev[c]; }
+                }
+                // each token's stages 16 and 8 of the default lane j's xor tree, then the rest of the tree over the 8
+                // lanes from local memory with plain adds in the tree's order (no shuffles: IGC rewrote a partial
+                // xor-shuffle chain into a clustered reduction of another order, B70 IGC 2.28, 2026-12-06)
+                float* pr = &ps[(size_t) rg * kFusedGrMaxT * 8];
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    float pq[4];
+#pragma unroll
+                    for (int qq = 0; qq < 4; ++qq) {
+                        float acc = 0.0f;
+#pragma unroll
+                        for (int st = 0; st < 2; ++st) {
+                            const int v = 4 * (j + 8 * qq) + 128 * st;
+                            const float4 x = lo[k * LR / 4 + v / 4];
+                            acc = sycl::fma(w[qq][st].x(), x.x(), acc); acc = sycl::fma(w[qq][st].y(), x.y(), acc);
+                            acc = sycl::fma(w[qq][st].z(), x.z(), acc); acc = sycl::fma(w[qq][st].w(), x.w(), acc);
+                        }
+                        pq[qq] = acc;
+                    }
+                    pr[k * 8 + j] = (pq[0] + pq[2]) + (pq[1] + pq[3]);
+                }
+                sycl::group_barrier(sg);
+                float mine = 0.0f;
+                if (j < T) {   // lane 0 of the default tree: stage 4 (l + l^4), 2, 1
+                    const float* v = pr + j * 8;
+                    mine = ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+                }
+                sycl::group_barrier(sg);   // the next pass writes pr again
+                if (j < T) {
+                    if (apply) {
+                        rv = sycl::fma(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                        my.R_out[i] = rv;
+                    }
+                    const float x = rv * wn * rs_s[j * HC + c];
+                    g[(j * HC + c) * COLS + dd] = x * sigmoidf_(mine);
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            for (int i = t; i < T * COLS; i += THREADS) {
+                const int k = i / COLS, col = i - k * COLS;
+                float sum = 0.0f;
+                for (int c = 0; c < HC; ++c) sum += g[(k * HC + c) * COLS + col];
+                tok(m, k).mixed[d0 + col] = sum / (float) HC;
+                if constexpr (COLS == 32) mx[k * COLS + col] = sum / (float) HC;
+            }
+            if constexpr (COLS == 32) {
+                if (m.a[0].q8_mixed != nullptr) {
+                    sycl::group_barrier(it.get_group());
+                    if (warp < T)
+                        q8act::q8_1_block(sg, mx[warp * COLS + lane],
+                                          static_cast<uint8_t*>(tok(m, warp).q8_mixed) + (size_t) (d0 / 32) * 36, lane);
+                }
+            }
+        });
+    });
+}
+
 // STRATA_HC_Q8: the read from the Q8_0 projections (see Q8_RPW above); `part` holds T * Q8_NKC * PR partial dots
 // and then T * Q8_NKC sums of squares.  Another summation order and other weights than the BF16 read.
 template <int T>
@@ -397,6 +548,10 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
     if (stamp_buf) {   // the norm is in `down`: both of the BF16 read's stamps after it
         gpu_stamp(stamp_buf, stamp_i0, &q);
         gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
+    }
+    if constexpr (LR == 256 && T <= 7) {   // B70: T 1 -34 %, 4 -17 %, 7 -7 %, 8 +2 % (hc_q8_bench, cold weights, 2026-12-06)
+        if (gr_up_q8_fast_on(q))
+            return m.a[0].q8_mixed != nullptr ? gr_up_q8_fast<T, 32>(q, m, part, ssg) : gr_up_q8_fast<T, 16>(q, m, part, ssg);
     }
     return m.a[0].q8_mixed != nullptr ? gr_up_q8<T, 32>(q, m, part, ssg) : gr_up_q8<T, 16>(q, m, part, ssg);
 }

@@ -489,6 +489,8 @@ if(STRATA_ENABLE_XE)
   target_link_libraries(strata-device PRIVATE strata_core strata_kernels_cpu)   # --cpu: the engine's CPU tests
   add_executable(strata-load src/core/load_main.cpp)
   target_link_libraries(strata-load PRIVATE strata_core)
+  # XPUWay: the Q8_0 hyper-connection read's byte comparison and timing (STRATA_GR_UP_Q8_FAST=0 vs 1); off by default
+  option(XPUWAY_HC_BENCH "Build hc_q8_bench" OFF)
 
   add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/iq_kernels.cpp
                                     src/kernels/xe/native_mmvq.cpp src/kernels/xe/native_mmvq_wide.cpp
@@ -523,6 +525,10 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp
                                     src/kernels/xe/qsa_split_attn.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_ngram)
+  if(XPUWAY_HC_BENCH)
+    add_executable(hc_q8_bench src/kernels/hc_q8_bench.cpp)
+    target_link_libraries(hc_q8_bench PRIVATE strata_kernels)
+  endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/main/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/main/ggml)
   # Packed embeddings require separate multiply/add rounding; parity also checks signed zero.

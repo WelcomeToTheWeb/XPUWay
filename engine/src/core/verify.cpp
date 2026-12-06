@@ -2571,6 +2571,13 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     b_k_ = 0;
     b_steps_ = bres_ ? 0 : le_ - lb_;   // (a resident window: no layer to serve)
     b_last_ = Clock::now();
+    if (prof_on_) {
+        pw_launch_ = b_last_;
+        if (pw_done_.time_since_epoch().count() != 0 && b_last_ - pw_done_ < std::chrono::milliseconds(50)) {
+            pw_gap_host_ += std::chrono::duration<double, std::milli>(b_last_ - pw_done_).count();
+            ++pw_gap_n_;
+        }
+    }
     return true;
 }
 
@@ -2760,6 +2767,13 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     b_k_ = 0;
     b_steps_ = bres_ ? 0 : le_ - lb_;   // (a resident window: no layer to serve)
     b_last_ = Clock::now();
+    if (prof_on_) {
+        pw_launch_ = b_last_;
+        if (pw_done_.time_since_epoch().count() != 0 && b_last_ - pw_done_ < std::chrono::milliseconds(50)) {
+            pw_gap_host_ += std::chrono::duration<double, std::milli>(b_last_ - pw_done_).count();
+            ++pw_gap_n_;
+        }
+    }
     return true;
 }
 
@@ -2864,10 +2878,45 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     } else if (next_ != nullptr) {   // the next stage's rows of this group
         next_->rows(hand_out_, row_base_, S);
     }
+    if (prof_on_) pw_note_done();
     ++windows;
     b_running_ = false;
     progress_beat();
     return 1;
+}
+
+void Verifier::pw_note_done() {
+    pw_done_ = Clock::now();
+    pw_host_ += std::chrono::duration<double, std::milli>(pw_done_ - pw_launch_).count();
+    if (prof_ == nullptr || prof_h_.empty() || !strata::gpu::copy(prof_h_.data(), prof_, prof_h_.size() * 8)) return;
+    accumulate_profile(prof_h_.data());
+    const int64_t P = kProfPer;
+    unsigned long long first = prof_h_[(size_t) (lb_ * P)], last = 0;
+    for (size_t i = (size_t) (lb_ * P); i < (size_t) (le_ * P) && i < prof_h_.size(); ++i) last = std::max(last, prof_h_[i]);
+    for (size_t i = (size_t) (g_->n_layers * P); i < prof_h_.size(); ++i) last = std::max(last, prof_h_[i]);
+    if (first == 0 || last <= first) return;
+    pw_span_ += (double) (last - first);
+    ++pw_n_;
+    // the card's idle time: this window's first stamp after the last one's end (not across a pause between requests)
+    if (pw_prev_end_ != 0 && first > pw_prev_end_ && first - pw_prev_end_ < 550000ull * 50) {
+        pw_idle_ += (double) (first - pw_prev_end_);
+        ++pw_idle_n_;
+    }
+    pw_prev_end_ = last;
+}
+
+std::string Verifier::window_timing_report() {
+    if (!prof_on_ || pw_n_ == 0) return std::string();
+    char b[320];
+    std::snprintf(b, sizeof b, "layers [%d, %d): %lld windows, GPU span %.3f M ticks (%.2f ms at 550 MHz); card idle "
+                  "between windows %.3f M ticks (%.2f ms, %lld gaps); host launch->seen done %.2f ms; host done->next "
+                  "launch %.2f ms (%lld)", (int) lb_, (int) le_, (long long) pw_n_, pw_span_ / 1e6 / pw_n_,
+                  pw_span_ / 550e3 / pw_n_, pw_idle_n_ ? pw_idle_ / 1e6 / pw_idle_n_ : 0.0,
+                  pw_idle_n_ ? pw_idle_ / 550e3 / pw_idle_n_ : 0.0, (long long) pw_idle_n_, pw_host_ / pw_n_,
+                  pw_gap_n_ ? pw_gap_host_ / pw_gap_n_ : 0.0, (long long) pw_gap_n_);
+    pw_span_ = pw_idle_ = pw_host_ = pw_gap_host_ = 0;
+    pw_n_ = pw_idle_n_ = pw_gap_n_ = 0;
+    return b;
 }
 
 // A batch window's rows sampled outside the graph: a sampled slot's, a penalised one's (its reply tail and the

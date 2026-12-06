@@ -11169,6 +11169,12 @@ int main(int argc, char** argv) {
                     pools += " " + std::to_string((int) (stage_ver(k).ms_pool - pipe_pool0[(size_t) k])) + " ms";
                 std::fprintf(stderr, "xestrata batch (pipelined): CPU experts per stage:%s of %.0f ms\n", pools.c_str(),
                              wall);
+                for (int k = 0; k < n_pipe; ++k) {   // STRATA_VERIFY_PROFILE=1 (measurement): each stage's windows
+                    const std::string wt = stage_ver(k).window_timing_report();
+                    if (!wt.empty()) std::fprintf(stderr, "xestrata batch (pipelined) stage %d timing: %s\n", k, wt.c_str());
+                    const std::string pr = stage_ver(k).profile_report();
+                    if (!pr.empty()) std::fprintf(stderr, "xestrata batch (pipelined) stage %d GPU stages (M ticks/window):%s\n", k, pr.c_str());
+                }
                 if (pipe_threads) {   // stage 1's routing counts go back to the one the adaptive tier reads
                     for (size_t i = 0; i < drive.d.usage.size() && i < drive1.d.usage.size(); ++i) {
                         drive.d.usage[i] += drive1.d.usage[i];
