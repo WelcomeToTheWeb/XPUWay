@@ -28,6 +28,47 @@ Version **1.0.3** · Linux · Intel Arc (Battlemage and Alchemist) · [model lis
   then downloads, verifies, prepares and starts it. Live GPU load, VRAM, temperatures and power are shown too.
 - **A web page.** Each server has a chat page and a monitoring dashboard at its own address.
 
+## Screenshots
+
+Taken on the reference machine: two Arc Pro B70 cards running Qwen4-35B-A3B UD-Q4_K_XL, with its layers split
+across both cards.
+
+**Terminal UI: Running.** Each server's live speed, slots and prompt-cache reuse. Below it, each card: load, VRAM,
+power, clocks, history, and which model is on it. The PCIe link is shown too, and is flagged when a card runs below
+its rated link (xpu1 here sits in an x4 slot).
+
+![The terminal UI's Running section: one model generating at 207 tok/s on two cards](docs/screenshots/tui-running.png)
+
+**Terminal UI: Models.** The catalog as Families › Models › Quants, with sizes from Hugging Face. Each quant gets a fit
+badge worked out for this machine's cards and RAM, and the panel below spells the fit out ("fits on 1 card, all in
+VRAM: 256K context x 1 chat") along with what the model can do.
+
+![The Models section: Qwen4-35B-A3B quants with download sizes and fit badges](docs/screenshots/tui-models.png)
+
+**Setup.** `n` walks through a new model. You pick where it runs: one card, a copy on each card, one engine with the
+layers split across cards, or one card plus a helper card for extra expert cache. Then context, parallel chats and
+KV cache, with the VRAM the KV will take and whether everything still fits, before anything downloads.
+
+| Where it runs | What fits |
+| --- | --- |
+| ![Setup step 4: card layouts](docs/screenshots/tui-setup-cards.png) | ![Setup step 5: context, chats and the fit check](docs/screenshots/tui-setup-fit.png) |
+
+**Web page: Chat.** Every server has a chat page at its own address (or one address for all of them through the
+router). Each answer ends with its token count, speed and context use.
+
+![The chat page: a Python answer at 148.8 tok/s](docs/screenshots/web-chat.png)
+
+**Web page: Monitor.** Shown here with three chats decoding at once. Overview gives each slot's state and speed,
+throughput stacked by slot, prompt-cache reuse, MTP draft acceptance and power. XPUs gives one panel per card, with
+the layers it holds, its memory bandwidth, PCIe traffic and the engine's settings.
+
+| Overview | XPUs |
+| --- | --- |
+| ![Monitor Overview: three streams decoding, 204 tok/s in all](docs/screenshots/web-monitor.png) | ![Monitor XPUs: per-card load, bandwidth and layers](docs/screenshots/web-xpus.png) |
+
+To refresh these after a UI change, run `python3 tools/screenshots/tui_shot.py` and
+`node tools/screenshots/web_shot.mjs` with a model running behind the router. Both write to `docs/screenshots/`.
+
 ## Requirements
 
 | | |
@@ -285,7 +326,8 @@ XPUWay/
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XPUWay changes; LGPL-3.0-or-later)
 ├── templates/        built-in launch settings for new models
-├── tools/            make_release.sh (used by install.sh)
+├── tools/            make_release.sh (used by install.sh); screenshots/ makes the README's pictures
+├── docs/screenshots/ the README's pictures
 ├── configs/          your models' configs (written by xpuway; not in git)
 ├── presets/          your saved presets (not in git)
 ├── build/            build folders (made by install.sh; not in git)
