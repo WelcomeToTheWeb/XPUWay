@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# packaging/build_package.sh - make XPUWay's installer for Linux x86-64 (native, and Linux in Windows' WSL2):
+#
+#   dist/xpuway-VERSION-linux-x86_64.run      one file: a shell header and the package (xz); `sh FILE --help`
+#   dist/SHA256SUMS
+#
+# The package holds the program files the repository tracks (git ls-files, plus new files not ignored; never configs/
+# or presets/, which are yours), the engine's source (LGPL: it goes with the binaries), the newest release of each
+# engine shape (release/NAME without its .venv, checked against its MANIFEST.sha256), Python wheels for those releases
+# (offline install) and packaging/setup.sh, which the .run starts.  Windows: packaging/windows/Install-XPUWay.ps1 takes
+# the .run into WSL.
+#
+#   packaging/build_package.sh [--release NAME]... [--python 3.14] [--no-wheels] [--out DIR]
+#
+# --release NAME  a release to ship (repeat it); default: the newest release of each geometry (BUILDINFO)
+# --python X.Y    the Python the wheels are for (default: this machine's; Ubuntu 26.04 has 3.14). Repeat for more.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+VERSION="$(cat "$HERE/VERSION")"
+OUT="$HERE/dist"
+RELEASES=()
+PYS=()
+WHEELS=1
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --release)   RELEASES+=("${2:?--release needs a name}"); shift ;;
+        --python)    PYS+=("${2:?--python needs X.Y}"); shift ;;
+        --no-wheels) WHEELS=0 ;;
+        --out)       OUT="$(realpath -m "${2:?--out needs a folder}")"; shift ;;
+        -h|--help)   sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *)           echo "unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+[ "${#PYS[@]}" -gt 0 ] || PYS=("$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')")
+
+say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/xpuway-pkg.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+NAME="xpuway-$VERSION"
+S="$WORK/$NAME"
+mkdir -p "$S"
+
+# ---- the program files ----------------------------------------------------------------------------------------------
+say "Program files (tracked by git, plus new files that are not ignored)"
+cd "$HERE"
+git ls-files -co --exclude-standard -z \
+    | tr '\0' '\n' \
+    | grep -vE '^(tests/|\.gitignore$|configs/[^.]|presets/[^.])' \
+    | while IFS= read -r f; do [ -e "$f" ] && printf '%s\n' "$f"; done \
+    | sort > "$WORK/files.txt"
+tar -cf - --files-from="$WORK/files.txt" | (cd "$S" && tar -xf -)
+cp "$WORK/files.txt" "$S/packaging/installed-files.txt"
+echo "packaging/installed-files.txt" >> "$S/packaging/installed-files.txt"
+echo "  $(wc -l < "$WORK/files.txt") files, $(du -sh "$S" | cut -f1)"
+grep -qE '^configs/.+\.json$|^presets/.+\.json$' "$WORK/files.txt" && die "a config or preset slipped into the file list"
+
+# ---- the engines ----------------------------------------------------------------------------------------------------
+if [ "${#RELEASES[@]}" -eq 0 ]; then
+    say "Releases: the newest of each geometry"
+    declare -A NEWEST=()
+    declare -A STAMP=()
+    for b in "$HERE"/release/*/BUILDINFO; do
+        r=$(basename "$(dirname "$b")")
+        g=$(sed -n 's/^geometry: *//p' "$b" | awk '{print $1}'); g=${g:-flash_next}
+        t=$(stat -c %Y "$b")
+        [ -x "$HERE/release/$r/engine/xestrata-engine" ] || continue
+        [ -f "$HERE/release/$r/MANIFEST.sha256" ] || continue
+        if [ -z "${STAMP[$g]:-}" ] || [ "$t" -gt "${STAMP[$g]}" ]; then STAMP[$g]=$t; NEWEST[$g]=$r; fi
+    done
+    for g in "${!NEWEST[@]}"; do RELEASES+=("${NEWEST[$g]}"); done
+fi
+[ "${#RELEASES[@]}" -gt 0 ] || die "no release to ship (build one with ./install.sh)"
+for r in "${RELEASES[@]}"; do
+    R="$HERE/release/$r"
+    [ -f "$R/MANIFEST.sha256" ] || die "release/$r has no MANIFEST.sha256"
+    say "Release $r ($(sed -n 's/^geometry: *//p' "$R/BUILDINFO"))"
+    ( cd "$R" && sha256sum --quiet -c MANIFEST.sha256 ) || die "release/$r does not match its MANIFEST.sha256"
+    D="$S/release/$r"
+    mkdir -p "$D"
+    # only what the manifest lists (later experiments in engine/ stay out), plus gguf-py and the release's own notes
+    ( cd "$R" && awk '{ $1=""; sub(/^ +/, ""); print }' MANIFEST.sha256 > "$WORK/m.txt" \
+        && tar -cf - --files-from="$WORK/m.txt" BUILDINFO MANIFEST.sha256 requirements.txt \
+             $( [ -d third_party ] && echo third_party ) ) | (cd "$D" && tar -xf -)
+    ln -sfn xestrata-engine "$D/engine/strata"
+    # every program finds its libraries in engine/lib (xestrata-device was built without that RPATH)
+    PE="$(command -v patchelf || echo "$HERE/build/venv/bin/patchelf")"
+    for x in "$D"/engine/xestrata-*; do
+        if ! readelf -d "$x" | grep -q 'R.*PATH.*\$ORIGIN/lib'; then
+            [ -x "$PE" ] || die "patchelf is needed to set $x's RPATH (pip install patchelf)"
+            "$PE" --set-rpath '$ORIGIN/lib' "$x"
+            sum=$(sha256sum "$x" | cut -c1-64)
+            sed -i "s|^[0-9a-f]\{64\}  engine/$(basename "$x")\$|$sum  engine/$(basename "$x")|" "$D/MANIFEST.sha256"
+            echo "  set the RPATH of engine/$(basename "$x")"
+        fi
+    done
+    echo "  $(du -sh "$D" | cut -f1)"
+done
+
+# ---- Python wheels: the releases' venvs install offline -------------------------------------------------------------
+if [ "$WHEELS" -eq 1 ]; then
+    for py in "${PYS[@]}"; do
+        say "Python wheels for python $py"
+        W="$S/wheels/py$py"
+        mkdir -p "$W"
+        for r in "${RELEASES[@]}"; do
+            python3 -m pip download --quiet --dest "$W" --only-binary=:all: --implementation cp \
+                --python-version "$py" --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 \
+                --platform manylinux2014_x86_64 --platform any \
+                -r "$S/release/$r/requirements.txt" || die "pip download failed for python $py"
+        done
+        echo "  $(ls "$W" | wc -l) wheels, $(du -sh "$W" | cut -f1)"
+    done
+fi
+
+# ---- the .run: a header that checks, unpacks and starts packaging/setup.sh -----------------------------------------
+say "Packing"
+mkdir -p "$OUT"
+RUN="$OUT/$NAME-linux-x86_64.run"
+tar -C "$WORK" -cf - "$NAME" | xz -T0 -6 > "$WORK/payload.tar.xz"
+PSUM=$(sha256sum "$WORK/payload.tar.xz" | cut -c1-64)
+PSIZE=$(stat -c %s "$WORK/payload.tar.xz")
+USIZE=$(du -sk "$S" | cut -f1)
+cat > "$RUN" <<EOF
+#!/bin/sh
+# XPUWay $VERSION installer for Linux x86-64 - native, or Linux in Windows' WSL2.
+#   sh $NAME-linux-x86_64.run [--deps] [--router] [--prefix DIR] [--check] [--uninstall [--purge]] [--help]
+#   sh $NAME-linux-x86_64.run --extract DIR      only unpack it into DIR
+# Built $(date -u +%Y-%m-%d) from XPUWay $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo ?); releases: ${RELEASES[*]}
+set -e
+PSUM=$PSUM
+PSIZE=$PSIZE
+USIZE_KB=$USIZE
+SKIP=\$(awk '/^__XPUWAY_PAYLOAD__\$/ { print NR + 1; exit }' "\$0")
+command -v xz >/dev/null 2>&1 || { echo "error: xz is needed to unpack: sudo apt install xz-utils" >&2; exit 1; }
+if [ "\$1" = "--extract" ]; then
+    D="\${2:?--extract needs a folder}"; mkdir -p "\$D"
+    tail -n +"\$SKIP" "\$0" | xz -dc | tar -x -C "\$D"
+    echo "unpacked into \$D/$NAME (run \$D/$NAME/packaging/setup.sh)"; exit 0
+fi
+case "\$1" in -h|--help) ;; *)
+    if command -v sha256sum >/dev/null 2>&1; then
+        echo "checking the package ..."
+        [ "\$(tail -n +"\$SKIP" "\$0" | sha256sum | cut -c1-64)" = "\$PSUM" ] || { echo "error: this file is damaged (checksum): download it again" >&2; exit 1; }
+    fi ;;
+esac
+T=\$(mktemp -d "\${TMPDIR:-/tmp}/xpuway-install.XXXXXX")
+trap 'rm -rf "\$T"' EXIT INT TERM
+FREE=\$(df -Pk "\$T" | awk 'NR == 2 { print \$4 }')
+[ "\${FREE:-0}" -gt "\$USIZE_KB" ] || { echo "error: \$((USIZE_KB / 1024)) MiB are needed in \$T to unpack (set TMPDIR to a larger folder)" >&2; exit 1; }
+echo "unpacking ..."
+tail -n +"\$SKIP" "\$0" | xz -dc | tar -x -C "\$T"
+rc=0
+bash "\$T/$NAME/packaging/setup.sh" "\$@" || rc=\$?
+exit \$rc
+__XPUWAY_PAYLOAD__
+EOF
+cat "$WORK/payload.tar.xz" >> "$RUN"
+chmod +x "$RUN"
+( cd "$OUT" && sha256sum "$(basename "$RUN")" > SHA256SUMS )
+cp "$HERE/packaging/windows/Install-XPUWay.ps1" "$OUT/" 2>/dev/null || true
+say "Done"
+ls -la "$OUT"

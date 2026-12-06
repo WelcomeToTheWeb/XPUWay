@@ -5,6 +5,7 @@
 # ---- built by install.sh ----
 /build/
 /release/
+/dist/
 /engine/.tools/
 /engine/third_party/main/llama.cpp/
 /engine/third_party/main/*.zip*

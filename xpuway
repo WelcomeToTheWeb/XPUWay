@@ -3525,8 +3525,56 @@ def _rd(path: str, conv=int):
         return None
 
 
+def is_wsl() -> bool:
+    """Windows' WSL2: the GPUs come through /dev/dxg (Windows' own driver), with no PCI sysfs and no /dev/dri; Level
+    Zero (Intel's compute runtime built for WSL) still lists them."""
+    try:
+        with open("/proc/sys/kernel/osrelease") as fh:
+            rel = fh.read().lower()
+    except OSError:
+        rel = ""
+    return "microsoft" in rel or "wsl" in rel or os.path.exists("/dev/dxg")
+
+
+_L0_CACHE: list = [0.0, None]
+
+
+def l0_cards(max_age: float = 30.0) -> list[dict]:
+    """The discrete Intel GPUs as Level Zero lists them: [{"pci", "name", "total", "free"}] from the newest release's
+    xestrata-device --list-devices ([] when no release can tell).  Where sysfs has no cards (WSL), this is the list.
+    A GPU whose driver gives no PCI address is "l0:N" (its Level Zero ordinal)."""
+    now = time.monotonic()
+    if _L0_CACHE[1] is not None and now - _L0_CACHE[0] < max_age:
+        return _L0_CACHE[1]
+    out: list[dict] = []
+    exes = sorted((HERE / "release").glob("*/engine/xestrata-device"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for exe in exes[:1]:
+        lib = exe.parent / "lib"
+        env = {k: v for k, v in os.environ.items() if k not in ("ONEAPI_DEVICE_SELECTOR", "ZE_AFFINITY_MASK")}
+        env["LD_LIBRARY_PATH"] = f"{lib}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else str(lib)
+        try:
+            r = subprocess.run([str(exe), "--list-devices"], capture_output=True, text=True, timeout=60, env=env)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in r.stdout.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("vendor_id") != 0x8086 or d.get("integrated"):
+                continue
+            pci = str(d.get("pci") or "").lower()
+            out.append({"pci": pci if pci and pci != "?" else f"l0:{d.get('ordinal', len(out))}",
+                        "name": " ".join(str(d.get("name") or "Intel GPU").replace("Intel(R) ", "").replace("(TM)", "")
+                                         .replace(" Graphics", "").split()),
+                        "total": d.get("total_bytes"), "free": d.get("free_bytes")})
+    _L0_CACHE[:] = [now, out]
+    return out
+
+
 def _intel_cards() -> list[tuple[str, str]]:
-    """(pci, sysfs device dir) of every discrete card on the xe or i915 driver, in PCI order (= Level Zero's)."""
+    """(pci, sysfs device dir) of every discrete card on the xe or i915 driver, in PCI order (= Level Zero's).  Under
+    WSL there is no sysfs for them: Level Zero's list then, with "" for the folder."""
     import glob
     out = {}
     for card in glob.glob("/sys/class/drm/card[0-9]*"):
@@ -3540,6 +3588,8 @@ def _intel_cards() -> list[tuple[str, str]]:
         if os.path.basename(os.path.dirname(dev)).startswith("pci"):
             continue
         out[os.path.basename(dev)] = dev
+    if not out and is_wsl():
+        return sorted((c["pci"], "") for c in l0_cards())
     return sorted(out.items())
 
 
@@ -3677,6 +3727,13 @@ def _from_sysfs() -> dict:
     busy = _fdinfo_busy()
     cards = {}
     for pci, dev in _intel_cards():
+        if not dev:                      # WSL: what Level Zero tells (name, VRAM); no sensors reach WSL
+            lc = next((x for x in l0_cards() if x["pci"] == pci), {})
+            cards[pci] = {"pci": pci, "name": lc.get("name") or "Intel GPU"}
+            if lc.get("total"):
+                cards[pci]["mem_total"] = lc["total"]
+                cards[pci]["mem_used"] = max(0, lc["total"] - (lc.get("free") or 0))
+            continue
         c = {"pci": pci, "name": NAMES.get(_rd(os.path.join(dev, "device"), str) or "",
                                            "Intel GPU " + (_rd(os.path.join(dev, "device"), str) or "?"))}
         hw = (glob.glob(os.path.join(dev, "hwmon", "hwmon*")) or [None])[0]
@@ -3728,11 +3785,12 @@ def _procs() -> dict:
 
 def xpus(stages: list | None = None) -> tuple[str, list[dict]]:
     """Every Intel card: (source, cards in PCI order).  Source "xpumd" when XPU Manager's exporter answers, else
-    "sysfs" (hwmon, gtidle, GT clocks; VRAM from xpu-smi).  `stages`: the server's layer split, shown per card."""
+    "sysfs" (hwmon, gtidle, GT clocks; VRAM from xpu-smi), "level-zero" under WSL (names and VRAM only).  `stages`:
+    the server's layer split, shown per card."""
     cards = _from_xpumd()
     source = "xpumd"
     if not cards:
-        cards, source = _from_sysfs(), "sysfs"
+        cards, source = _from_sysfs(), "level-zero" if is_wsl() and not os.path.isdir("/sys/class/drm") else "sysfs"
     have = {p for p, _ in _intel_cards()}            # the discrete cards: the processor's graphics is left out
     if have:
         cards = {p: c for p, c in cards.items() if p in have}
