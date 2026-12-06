@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """xpuway - start, stop and switch XPUWay model servers (default port 32123), as a terminal UI or as commands.
 
-    xpuway                 the terminal UI (xpuway_tui/). A sidebar of sections (1-5, Tab between sidebar and
+    xpuway                 the terminal UI (xpuway_tui/). A sidebar of sections (1-6, Tab between sidebar and
                            content): 1 Running - every server with its live state, slots, last request and cache
                            reuse, and each card's load, VRAM, power, temperature, clock and PCIe link with history
                            (s stop, r restart, e settings, l log); 2 Presets (Enter starts, e edits, x deletes);
                            3 Models - the catalog as columns, family > model > quant, every quant marked as fitting
                            this machine or not (Enter sets it up, i installs it); 4 Installed (Enter starts, s stops,
-                           e settings, p save as preset, x removes); 5 Log. n opens the setup: family > model > quant >
+                           e settings, p save as preset, x removes); 5 Log; 6 Bench
+                           (a benchmark, see xpuway bench). n opens the setup: family > model > quant >
                            cards > context, chats at once, KV cache, custom flags > vision and video > image generation
                            > access (local or network, port, API key on/off) > save as a preset and/or start. A quant
                            that is not here is downloaded at the end (checked against Hugging Face's sha256, packed,
@@ -30,6 +31,12 @@
                            first card and RAM; 2 restores the layer split), which card a one-card
                            model runs on (xpu0, xpu1 or a PCI address), and what it reads besides text
                            (off, images, or video - Qwen3.8-Flash-Next: video_url parts as timestamped frames)
+    xpuway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs KEY=VALUE[,KEY=VALUE]]...]
+                           a benchmark of model ID on this machine's cards (TUI section 6, web page /bench through the
+                           router): the model as it is, then once for each --vs (settings: layout, shared on|off, gpus,
+                           concurrency, context, kv, extra_args); the config is put back and what ran runs again at the
+                           end. Without run: the runs so far.  bench show RUN | stop | rm RUN | options ID | lan on|off
+                           (lan on: the web page may start runs from the network; off: from this machine only)
     xpuway presets         the presets (presets/NAME.json: a model and how it runs)
     xpuway preset save NAME ID   a preset of model ID's settings as they are
     xpuway preset start|apply|show|rm NAME   start one (its settings into the model's config first), only write
@@ -115,8 +122,9 @@ ROUTER_SHIFT = 1000          # a server configured on the router's port listens 
 
 
 def router_settings() -> dict:
-    """{"on": bool, "port": int, "network": bool}: off unless turned on (xpuway router on, or the UI)."""
-    out = {"on": False, "port": DEFAULT_PORT, "network": True}
+    """{"on": bool, "port": int, "network": bool, "bench_lan": bool}: off unless turned on (xpuway router on, or the
+    UI).  bench_lan: the web page's benchmark may be started from the network (else from this machine only)."""
+    out = {"on": False, "port": DEFAULT_PORT, "network": True, "bench_lan": False}
     try:
         got = json.loads(ROUTER_FILE.read_text())
         if isinstance(got, dict):
@@ -978,7 +986,10 @@ def router_run() -> int:
     import xpuway_router
     r = router_settings()
     table = xpuway_router.Table(router_backends, router_names)
-    xpuway_router.serve("0.0.0.0" if r["network"] else "127.0.0.1", r["port"], table, router_fetch_models)
+    import xpuway_bench
+    bench = xpuway_bench.Api(sys.modules[__name__])
+    bench.lan = lambda: bool(router_settings().get("bench_lan"))
+    xpuway_router.serve("0.0.0.0" if r["network"] else "127.0.0.1", r["port"], table, router_fetch_models, bench)
     return 0
 
 
@@ -3765,6 +3776,107 @@ def xpu_line(c: dict) -> str:
 
 
 # ------------------------------------------------------------------ the terminal UI
+def bench_cli(rest: list[str]) -> int:
+    """xpuway bench ...: see the help.  The run itself is xpuway_bench.Runner in a process of its own."""
+    sys.path.insert(0, str(HERE))
+    import re
+    import xpuway_bench as B
+    me = sys.modules[__name__]
+    sub = rest[0] if rest else ""
+    if sub == "_run":
+        return B.Runner(me, Path(rest[1])).run()
+    if sub in ("", "list"):
+        js = B.jobs()
+        if not js:
+            print("no benchmark runs yet: xpuway bench run ID (or the TUI's Bench section)")
+        for j in js:
+            rows = [r for r in B.table_rows(j) if r.get("tok_s")]
+            best = max((r["tok_s"] for r in rows), default=None)
+            sp = j.get("spec") or {}
+            print(f"{j['id']:<52} {j.get('status', '?'):<8} {sp.get('test', ''):<9} "
+                  f"{len(sp.get('variants') or [])} setting(s)" + (f", best {best:.1f} tok/s" if best else ""))
+        return 0
+    if sub == "show" and len(rest) > 1:
+        j = B.job(rest[1])
+        if not j:
+            print(f"no run {rest[1]!r}")
+            return 1
+        print("\n".join(B.report(j)))
+        return 0
+    if sub == "stop":
+        ok = B.stop(rest[1] if len(rest) > 1 else None)
+        print("stopping: the run ends its requests, then puts the settings back" if ok else "no benchmark is running")
+        return 0 if ok else 1
+    if sub == "rm" and len(rest) > 1:
+        ok = B.remove(rest[1])
+        print(f"removed {rest[1]}" if ok else f"cannot remove {rest[1]!r} (running, or no such run)")
+        return 0 if ok else 1
+    if sub == "lan" and len(rest) > 1 and rest[1] in ("on", "off"):
+        save_router(bench_lan=rest[1] == "on")
+        print("the web page may start benchmarks from the network" if rest[1] == "on" else
+              "the web page starts benchmarks from this machine only")
+        return 0
+    if sub == "options" and len(rest) > 1:
+        m = next((x for x in models() if x["id"] == rest[1] and not x.get("error")), None)
+        if m is None:
+            print(f"no installed model {rest[1]!r}")
+            return 1
+        for t in B.toggles(me, m):
+            vals = "any engine flags" if t.get("text") else ", ".join(t["words"].values())
+            print(f"{t['key']:<12} {t['title']:<14} now {B.value_words(t['key'], t['current'], me):<12} "
+                  f"choices: {vals}")
+            if t.get("note"):
+                print(f"{'':<12} {t['note']}")
+        return 0
+    if sub == "run" and len(rest) > 1:
+        spec = {"model": rest[1], "variants": [{"name": "as it is", "settings": {}}]}
+        i = 2
+        try:
+            while i < len(rest):
+                a = rest[i]
+                val = rest[i + 1] if i + 1 < len(rest) else ""
+                if a == "--test":
+                    spec["test"] = val
+                elif a == "--at":
+                    spec["at_once"] = [int(x) for x in val.split(",") if x.strip()]
+                elif a == "--repeat":
+                    spec["repeat"] = int(val)
+                elif a == "--vs":
+                    st = {}
+                    for part in re.split(r",(?=\w+=)", val):
+                        k, _, v = part.partition("=")
+                        st[k.strip()] = B.parse_value(k.strip(), v)
+                    spec["variants"].append({"settings": st})
+                else:
+                    raise ValueError(f"unknown option {a!r}")
+                i += 2
+            jid = B.start(me, spec)
+        except ValueError as e:
+            print(f"! {e}")
+            return 2
+        print(f"benchmark {jid} started (log: {B.DIR / jid / 'run.log'}); following it - Ctrl-C leaves it running")
+        last = None
+        try:
+            while True:
+                j = B.job(jid) or {}
+                pr = j.get("progress") or {}
+                line = j.get("phase", "") + (f" ({pr['done']}/{pr['total']})" if pr else "")
+                if line != last:
+                    print(f"  {time.strftime('%H:%M:%S')} {line}", flush=True)
+                    last = line
+                if j.get("status") in ("done", "failed", "stopped"):
+                    break
+                time.sleep(2)
+        except KeyboardInterrupt:
+            print(f"\nstill running: xpuway bench show {jid} | xpuway bench stop")
+            return 0
+        print("\n".join(B.report(B.job(jid))))
+        return 0
+    print("usage: xpuway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs K=V[,K=V]]...]"
+          " | show RUN | stop | rm RUN | options ID | lan on|off")
+    return 2
+
+
 def tui() -> int:
     """The terminal interface: the xpuway_tui package beside this file (sidebar of sections, the model catalog with
     fit badges, the setup wizard, live monitoring).  It calls back into this module for everything it does."""
@@ -4102,6 +4214,8 @@ def main(argv: list[str]) -> int:
             return 0
         print("usage: xpuway router [on [PORT] [local|network] | off]")
         return 2
+    if cmd == "bench":
+        return bench_cli(argv[2:])
     if cmd == "log":
         rest = argv[2:]
         n = next((int(x) for x in rest if x.isdigit()), 40)

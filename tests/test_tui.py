@@ -241,7 +241,7 @@ class Frame(Fixture):
         self.assertIn("at least 80 x 24", out)
 
     def test_every_section_draws_at_min_and_wide(self):
-        for k in "12345":
+        for k in "123456":
             self.keys(k)
             for w, h in ((80, 24), (100, 30), (160, 50)):
                 out = self.screen(w, h)

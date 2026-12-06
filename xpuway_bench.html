@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XPUWay · Benchmark</title>
+<script>
+try { const t = localStorage.getItem("xestrata.theme"); document.documentElement.dataset.theme =
+  t || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"); } catch (e) {}
+</script>
+<style>
+:root{--bg:#f4f5f7;--surface:#fff;--surface-2:#eceef1;--line:#d9dce1;--ink:#1b1c1f;--ink-soft:#33353a;--muted:#5e6168;
+  --accent:#0075e6;--accent-text:#0069d1;--accent-tint:#e5f1fe;--ok:#00875a;--warn:#a36200;--bad:#c93a3a;--bad-tint:#fdeaea;
+  --r:10px;--shadow:0 1px 2px rgba(20,22,26,.06)}
+[data-theme="dark"]{--bg:#151517;--surface:#1c1c1f;--surface-2:#242428;--line:#333338;--ink:#e8e8ea;--ink-soft:#c9c9cd;
+  --muted:#8e8e94;--accent:#0087ff;--accent-text:#4da8ff;--accent-tint:rgba(0,135,255,.14);--ok:#00d787;--warn:#ffaf00;
+  --bad:#ff5f5f;--bad-tint:rgba(255,95,95,.12)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Outfit",system-ui,-apple-system,"Segoe UI",sans-serif}
+header{display:flex;align-items:center;gap:14px;padding:14px 24px;border-bottom:1px solid var(--line);background:var(--surface)}
+header .name{font-weight:700;letter-spacing:.02em}
+header .name b{color:var(--accent-text)}
+header nav{margin-left:auto;display:flex;gap:16px;align-items:center}
+header a{color:var(--muted);text-decoration:none}
+header a:hover{color:var(--accent-text)}
+button.icon{background:none;border:1px solid var(--line);border-radius:6px;color:var(--ink-soft);padding:3px 9px;cursor:pointer;font:inherit}
+main{max-width:1100px;margin:0 auto;padding:24px;display:grid;gap:20px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:20px}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 14px;font-weight:600}
+p.lead{margin:0;color:var(--muted)}
+.form{display:grid;grid-template-columns:140px 1fr;gap:14px 18px;align-items:start}
+.form>label{color:var(--muted);padding-top:7px}
+select,input[type=text]{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:7px;
+  padding:7px 10px;min-width:280px;max-width:100%}
+select:focus,input:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.seg{display:inline-flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{font:inherit;border:0;border-right:1px solid var(--line);background:var(--surface);color:var(--ink-soft);
+  padding:7px 14px;cursor:pointer}
+.seg button:last-child{border-right:0}
+.seg button[aria-pressed=true]{background:var(--accent-tint);color:var(--accent-text);font-weight:600}
+.hint{color:var(--muted);font-size:13px;margin-top:5px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:4px 12px;cursor:pointer;
+  user-select:none;color:var(--ink-soft)}
+.chip input{accent-color:var(--accent);margin:0}
+.chip.on{border-color:var(--accent);background:var(--accent-tint);color:var(--accent-text)}
+.chip .now{font-size:11px;color:var(--muted)}
+.actions{display:flex;gap:12px;align-items:center;margin-top:18px;flex-wrap:wrap}
+button.primary{font:inherit;font-weight:600;background:var(--accent);color:#fff;border:0;border-radius:8px;padding:9px 20px;cursor:pointer}
+button.primary:disabled{opacity:.45;cursor:not-allowed}
+button.quiet{font:inherit;background:none;border:1px solid var(--line);color:var(--ink-soft);border-radius:8px;padding:6px 14px;cursor:pointer}
+button.quiet.bad{color:var(--bad);border-color:var(--bad)}
+.note{color:var(--muted);font-size:13px}
+.err{color:var(--bad);background:var(--bad-tint);border-radius:7px;padding:8px 12px;font-size:14px}
+.run{border-top:1px solid var(--line);padding-top:16px;margin-top:16px}
+.run:first-of-type{border-top:0;padding-top:0;margin-top:0}
+.run-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.run-head .title{font-weight:600}
+.run-head .meta{color:var(--muted);font-size:13px}
+.run-head .tools{margin-left:auto;display:flex;gap:8px}
+.badge{font-size:12px;border-radius:999px;padding:1px 9px;border:1px solid var(--line);color:var(--muted)}
+.badge.running{color:var(--accent-text);border-color:var(--accent)}
+.badge.done{color:var(--ok);border-color:var(--ok)}
+.badge.failed,.badge.stopped{color:var(--warn);border-color:var(--warn)}
+.progress{height:6px;background:var(--surface-2);border-radius:3px;overflow:hidden;margin:10px 0}
+.progress>div{height:100%;background:var(--accent);transition:width .4s}
+table{border-collapse:collapse;width:100%;margin-top:10px;font-variant-numeric:tabular-nums;font-size:14px}
+th{text-align:right;font-weight:600;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.05em;
+  padding:6px 10px;border-bottom:1px solid var(--line)}
+td{text-align:right;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left;white-space:normal}
+td.bar{width:28%;text-align:left}
+.barwrap{display:flex;align-items:center;gap:8px}
+.barwrap .b{height:10px;border-radius:3px;background:var(--accent);min-width:2px}
+.barwrap .b.alt{background:var(--muted)}
+.up{color:var(--ok)} .down{color:var(--bad)}
+.machine{color:var(--muted);font-size:13px;margin-top:8px}
+.empty{color:var(--muted)}
+@media (max-width:720px){.form{grid-template-columns:1fr}.form>label{padding-top:0}select,input[type=text]{min-width:0;width:100%}}
+</style>
+</head>
+<body>
+<header>
+  <span class="name">XPU<b>Way</b> · Benchmark</span>
+  <nav><a href="/">Chat</a><a href="/dashboard">Monitor</a>
+    <button class="icon" id="theme" title="Light or dark">◐</button></nav>
+</header>
+<main>
+  <section class="card">
+    <h1>How fast does a model run on these cards?</h1>
+    <p class="lead">Pick a model and a test. To compare a setting, pick it under <em>Compare</em> with the values to try:
+      the model runs once as it is, then once for each value. Its own settings are put back at the end.</p>
+  </section>
+
+  <section class="card" id="new">
+    <h2>New run</h2>
+    <div class="form">
+      <label for="model">Model</label>
+      <div><select id="model"></select><div class="hint" id="model-hint"></div></div>
+      <label>Test</label>
+      <div><div class="seg" id="test"></div><div class="hint" id="test-hint"></div></div>
+      <label>At once</label>
+      <div><div class="seg" id="at"></div><div class="hint">requests sent together: 1 shows one chat's speed, more show
+        the total the cards reach</div></div>
+      <label>Rounds</label>
+      <div><div class="seg" id="rounds"></div><div class="hint">more rounds smooth out run-to-run noise (about ±3%)</div></div>
+      <label for="cmp">Compare</label>
+      <div><select id="cmp"></select><div class="hint" id="cmp-hint"></div>
+        <div class="chips" id="values" style="margin-top:10px"></div></div>
+    </div>
+    <div class="actions">
+      <button class="primary" id="go">Start benchmark</button>
+      <span class="note" id="go-note"></span>
+    </div>
+    <div class="err" id="err" hidden></div>
+  </section>
+
+  <section class="card" id="active" hidden>
+    <h2>Running now</h2>
+    <div id="active-body"></div>
+  </section>
+
+  <section class="card">
+    <h2>Results</h2>
+    <div id="runs"><p class="empty">No runs yet.</p></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+let OPTS = null, STATE = null;
+const form = {test: "decode", at: 2, rounds: 1, values: new Set()};
+
+$("theme").onclick = () => {
+  const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem("xestrata.theme", t); } catch (e) {}
+};
+
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : {method: "POST", body: JSON.stringify(body),
+    headers: {"Content-Type": "application/json", "X-XPUWay-Bench": "1"}});
+  const j = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
+
+function seg(el, items, cur, onpick) {
+  el.innerHTML = "";
+  items.forEach(([v, label]) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = label; b.setAttribute("aria-pressed", String(v === cur));
+    b.onclick = () => onpick(v);
+    el.appendChild(b);
+  });
+}
+
+const model = () => OPTS && OPTS.models.find((m) => m.id === $("model").value);
+const toggle = () => { const m = model(); return m && m.toggles.find((t) => t.key === $("cmp").value); };
+const words = (t, v) => t.words[JSON.stringify(v)] ?? String(v);
+
+function drawForm() {
+  if (!OPTS) return;
+  const keep = $("model").value;
+  $("model").innerHTML = OPTS.models.map((m) =>
+    `<option value="${esc(m.id)}">${esc(m.label)}${m.running ? "  (running)" : ""}</option>`).join("");
+  if (keep && OPTS.models.some((m) => m.id === keep)) $("model").value = keep;
+  const m = model();
+  $("model-hint").textContent = m ? (m.running ? "running now" : "not running: the benchmark starts it, and stops it again at the end") : "";
+  seg($("test"), OPTS.tests.map((t) => [t.key, t.title]), form.test, (v) => { form.test = v; drawForm(); });
+  $("test-hint").textContent = (OPTS.tests.find((t) => t.key === form.test) || {}).about || "";
+  seg($("at"), OPTS.at_once.map((a, i) => [i, a.join(", ")]), form.at, (v) => { form.at = v; drawForm(); });
+  seg($("rounds"), [[1, "1"], [2, "2"], [3, "3"]], form.rounds, (v) => { form.rounds = v; drawForm(); });
+  const cur = $("cmp").value;
+  $("cmp").innerHTML = `<option value="">Nothing: measure it as it is</option>` + (m ? m.toggles.map((t) =>
+    `<option value="${t.key}">${esc(t.title)} (now ${esc(t.text ? (t.current || "none") : words(t, t.current))})</option>`).join("") : "");
+  if (m && m.toggles.some((t) => t.key === cur)) $("cmp").value = cur;
+  drawValues();
+  const busy = STATE && STATE.active;
+  $("go").disabled = !OPTS.may_start || !!busy || !m;
+  $("go-note").textContent = !OPTS.may_start ? OPTS.why_not : busy ? "a benchmark is running: wait for it, or stop it below" :
+    plan();
+}
+
+function drawValues() {
+  const t = toggle(), box = $("values");
+  $("cmp-hint").textContent = t ? t.note || "" : "";
+  box.innerHTML = "";
+  if (!t) return;
+  if (t.text) {
+    box.innerHTML = `<input type="text" id="flags" placeholder="e.g. --prefill 4096" value="${esc(form.flags || "")}">`;
+    $("flags").oninput = (e) => { form.flags = e.target.value; $("go-note").textContent = plan(); };
+    return;
+  }
+  t.values.forEach((v) => {
+    const k = JSON.stringify(v), isNow = k === JSON.stringify(t.current);
+    const on = form.values.has(k) || isNow;
+    const c = document.createElement("label");
+    c.className = "chip" + (on ? " on" : "");
+    c.innerHTML = `<input type="checkbox" ${on ? "checked" : ""} ${isNow ? "disabled" : ""}> ${esc(words(t, v))}` +
+      (isNow ? ` <span class="now">now</span>` : "");
+    if (!isNow) c.querySelector("input").onchange = (e) => {
+      e.target.checked ? form.values.add(k) : form.values.delete(k); drawValues(); $("go-note").textContent = plan(); };
+    box.appendChild(c);
+  });
+}
+
+function variantsCount() {
+  const t = toggle();
+  if (!t) return 1;
+  if (t.text) return form.flags && form.flags.trim() ? 2 : 1;
+  return 1 + t.values.filter((v) => form.values.has(JSON.stringify(v)) && JSON.stringify(v) !== JSON.stringify(t.current)).length;
+}
+
+function plan() {
+  const n = variantsCount(), t = toggle();
+  if (t && n < 2) return "pick at least one value other than the current one";
+  const m = model();
+  const restarts = n - 1 + (m && !m.running ? 1 : 0);
+  return `${n} setting${n > 1 ? "s" : ""} × ${OPTS.at_once[form.at].join("/")} at once` +
+    (form.rounds > 1 ? ` × ${form.rounds} rounds` : "") +
+    (restarts ? `; the model restarts ${restarts} time${restarts > 1 ? "s" : ""}, chats to it pause meanwhile` : "");
+}
+
+$("model").onchange = () => { form.values.clear(); $("cmp").value = ""; drawForm(); };
+$("cmp").onchange = () => { form.values.clear(); drawForm(); };
+$("go").onclick = async () => {
+  const m = model(), t = toggle();
+  const spec = {model: m.id, test: form.test, at_once: OPTS.at_once[form.at], repeat: form.rounds};
+  if (t) {
+    const vals = t.text ? [form.flags.trim()] : t.values.filter((v) => form.values.has(JSON.stringify(v)));
+    spec.compare = {key: t.key, values: vals};
+  }
+  $("err").hidden = true;
+  try { await api("/api/bench/start", spec); form.values.clear(); await refresh(); }
+  catch (e) { $("err").textContent = e.message; $("err").hidden = false; }
+};
+
+function fmt(v, d = 1) { return v === null || v === undefined ? "–" : typeof v === "number" ? v.toFixed(d) : esc(v); }
+
+function table(j) {
+  const rows = j.rows || [];
+  if (!rows.length) return `<p class="empty">No figures yet.</p>`;
+  const top = Math.max(1, ...rows.map((r) => r.tok_s || 0));
+  const checks = rows.some((r) => r.right);
+  const firstVar = rows[0].variant;
+  let h = `<table><thead><tr><th>Setting</th><th>At once</th><th style="text-align:left">Total tok/s</th><th>A chat</th>` +
+    `<th>First token</th><th>Prompt tok/s</th><th>Drafts kept</th>${checks ? "<th>Right</th>" : ""}<th>Change</th></tr></thead><tbody>`;
+  for (const r of rows) {
+    if (r.error) { h += `<tr><td>${esc(r.variant)}</td><td colspan="${checks ? 8 : 7}" style="text-align:left;color:var(--bad)">${esc(r.error)}</td></tr>`; continue; }
+    const w = Math.round(100 * (r.tok_s || 0) / top);
+    const d = r.delta;
+    h += `<tr><td>${esc(r.variant)}</td><td>${r.at_once}</td>` +
+      `<td class="bar"><div class="barwrap"><div class="b${r.variant === firstVar ? "" : " alt"}" style="width:${w}%"></div>${fmt(r.tok_s)}</div></td>` +
+      `<td>${fmt(r.decode)}</td><td>${r.ttft == null ? "–" : r.ttft.toFixed(2) + " s"}</td><td>${fmt(r.prompt_tok_s, 0)}</td>` +
+      `<td>${r.drafts == null ? "–" : r.drafts + "%"}</td>${checks ? `<td>${esc(r.right || "–")}</td>` : ""}` +
+      `<td class="${d > 0 ? "up" : d < 0 ? "down" : ""}">${d == null ? "" : (d > 0 ? "+" : "") + d.toFixed(1) + "%"}</td></tr>`;
+  }
+  return h + "</tbody></table>";
+}
+
+function runHtml(j, live) {
+  const sp = j.spec || {}, env = j.env || {};
+  const test = (OPTS && OPTS.tests.find((t) => t.key === sp.test) || {}).title || sp.test;
+  const cards = (env.cards || []).map((c) => c.name).filter(Boolean);
+  const pr = j.progress;
+  const busy = ["starting", "running", "stopping"].includes(j.status);
+  return `<div class="run"><div class="run-head"><span class="title">${esc(j.model_label || sp.model)}</span>
+    <span class="badge ${busy ? "running" : esc(j.status)}">${esc(j.status)}</span>
+    <span class="meta">${esc(test)} · ${esc((sp.at_once || []).join("/"))} at once${sp.repeat > 1 ? " · " + sp.repeat + " rounds" : ""} · ${esc(j.created || "")}</span>
+    <span class="tools">${busy ? `<button class="quiet bad" data-stop="${esc(j.id)}">Stop</button>` :
+      `<button class="quiet" data-rm="${esc(j.id)}">Remove</button>`}</span></div>
+    ${live ? `<div class="note">${esc(j.phase || "")}${pr ? ` · ${pr.done} of ${pr.total} requests` : ""}</div>
+      <div class="progress"><div style="width:${pr && pr.total ? Math.round(100 * pr.done / pr.total) : 4}%"></div></div>` :
+      j.status !== "done" ? `<div class="note">${esc(j.phase || "")}</div>` : ""}
+    ${table(j)}
+    <div class="machine">${esc(env.kernel ? "Linux " + env.kernel : "")}${cards.length ? " · " + esc(cards.length + " × " + [...new Set(cards)].join(", ")) : ""}${env.cpu ? " · " + esc(env.cpu) : ""}${env.ram_gib ? " · " + env.ram_gib + " GiB RAM" : ""}${env.xpuway ? " · XPUWay " + esc(env.xpuway) : ""}</div></div>`;
+}
+
+function drawState() {
+  if (!STATE) return;
+  const a = STATE.active;
+  $("active").hidden = !a;
+  if (a) $("active-body").innerHTML = runHtml(a, true);
+  const past = STATE.jobs.filter((j) => !a || j.id !== a.id);
+  $("runs").innerHTML = past.length ? past.map((j) => runHtml(j, false)).join("") : `<p class="empty">No runs yet.</p>`;
+  document.querySelectorAll("[data-stop]").forEach((b) => b.onclick = async () => {
+    b.disabled = true; try { await api("/api/bench/stop", {id: b.dataset.stop}); } catch (e) { alert(e.message); } refresh(); });
+  document.querySelectorAll("[data-rm]").forEach((b) => b.onclick = async () => {
+    if (!confirm("Remove this result?")) return;
+    try { await api("/api/bench/remove", {id: b.dataset.rm}); } catch (e) { alert(e.message); } refresh(); });
+}
+
+let wasActive = false;
+async function refresh() {          // load once (buttons call it); loop() keeps polling
+  try {
+    STATE = await api("/api/bench/state");
+    const now = !!STATE.active;
+    if (!OPTS || (wasActive && !now)) OPTS = await api("/api/bench/options");
+    wasActive = now;
+    drawState(); drawForm();
+  } catch (e) {
+    $("err").textContent = "The router does not answer (" + e.message + "). The benchmark page needs XPUWay's router: xpuway router on";
+    $("err").hidden = false;
+  }
+}
+async function loop() { await refresh(); setTimeout(loop, STATE && STATE.active ? 2000 : 10000); }
+loop();
+</script>
+</body>
+</html>

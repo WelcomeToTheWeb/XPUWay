@@ -8,7 +8,7 @@ from . import model as M
 
 MIN_W, MIN_H = 80, 24
 SECTIONS = [("running", "Running"), ("presets", "Presets"), ("models", "Models"), ("installed", "Installed"),
-            ("log", "Log")]
+            ("log", "Log"), ("bench", "Bench")]
 
 
 def sidebar_w(w: int) -> int:
@@ -41,7 +41,7 @@ def draw(app, cv) -> None:
         wizard_body(app, cv, top, bottom, x0, cw)
     else:
         {"running": running, "presets": presets, "models": models, "installed": installed,
-         "log": log}[app.section](app, cv, top, bottom, x0, cw)
+         "log": log, "bench": bench}[app.section](app, cv, top, bottom, x0, cw)
     status_line(app, cv)
     footer(app, cv)
     if app.overlay is not None:
@@ -694,6 +694,142 @@ def log(app, cv, top, bottom, x0, cw) -> None:
 
 
 # ------------------------------------------------------------------------------------------------------ wizard
+# ------------------------------------------------------------------------------------------------------ Bench
+def bench(app, cv, top, bottom, x0, cw) -> None:
+    g, b = app.g, app.bench
+    try:
+        B = app.bench_mod()
+    except Exception as ex:                       # xpuway_bench.py missing beside xpuway
+        empty_state(cv, top, bottom, x0, cw, "The benchmark is not available", [str(ex)])
+        return
+    m = app.bench_model()
+    if m is None:
+        empty_state(cv, top, bottom, x0, cw, "No model to benchmark", ["Install one first: 3 Models."])
+        return
+    focused = app.focus == "main"
+    on = {sn["running"]["id"] for sn in app.live_view["snaps"]}
+    tg = app.bench_toggle()
+    heading(cv, top, x0, cw, "Benchmark", "how fast a model runs here; compare one setting")
+    test_key, test_title, test_about = B.TESTS[b["test"]]
+    cells = [
+        [(label_of(app, m, m["id"])[0], "text"), ("  running" if m["id"] in on else "  not running: started for it",
+                                                  "ok" if m["id"] in on else "mute")],
+        [(test_title, "text"), (f"  {test_about}", "mute")],
+        [(", ".join(map(str, B.AT_ONCE[b["at"]])), "text"), ("  requests at once", "mute")],
+        [(str(b["rounds"]), "text"), ("  round" + ("s" if b["rounds"] > 1 else "") + " of each", "mute")],
+        [(f"{tg['title']}" if tg else "nothing", "text"),
+         (f"  now {B.value_words(tg['key'], tg['current'], app.X)}" if tg and not tg.get("text") else
+          "  measure it as it is" if not tg else "", "mute")],
+    ]
+    if tg is None:
+        cells.append([("", "mute")])
+    elif tg.get("text"):
+        cells.append([(b["flags"] or "(press Enter to type flags)", "text" if b["flags"] else "mute")])
+    else:
+        parts = []
+        for i, v in enumerate(tg["values"]):
+            cur = v == tg["current"]
+            picked = cur or repr(v) in b["values"]
+            word = B.value_words(tg["key"], v, app.X)
+            st = "accent" if (b["row"] == app.BENCH_VALUES and focused and i == b["vi"]) else "ok" if picked else "mute"
+            parts.append(((f"[{g.ok if picked else ' '}] " + word + ("*" if cur else "")), st))
+            parts.append(("  ", "mute"))
+        cells.append(parts)
+    active = app.bench_active()
+    plan = app.bench_plan()
+    cells.append([(" Start " if not active else " Running... ", "sel" if b["row"] == app.BENCH_START and focused
+                   else "accent"), (f"  {plan}" if not active else "  one run at a time", "mute")])
+    y = top + 1
+    for i, (label, parts) in enumerate(zip(app.BENCH_ROWS, cells)):
+        sel = b["row"] == i and focused
+        if sel:
+            cv.put(y + i, x0, g.cur, "accent", 1)
+        if i == app.BENCH_VALUES and tg is None:
+            continue
+        cv.put(y + i, x0 + 2, label, "accent" if sel else "mute", 9)
+        cv.segs(y + i, x0 + 11, parts, cw - 12)
+    y += len(cells)
+    if tg is not None and tg.get("note"):
+        cv.put(y, x0 + 11, tg["note"], "mute", cw - 12)
+    y += 1
+    cv.hline(y, x0, cw)
+    js = app.bench_jobs()
+    if not js:
+        cv.put(y + 1, x0 + 2, "No results yet: pick a test and Start. Results are kept in "
+               "~/.local/state/xpuway/bench and show on the web page /bench too.", "mute", cw - 4)
+        return
+    rows = []
+    for j in js:
+        sp = j.get("spec") or {}
+        best = max((r.get("tok_s") or 0 for r in B.table_rows(j)), default=0)
+        st = j.get("status")
+        mark, sty = {"done": (g.ok, "ok"), "failed": (g.no, "bad"), "stopped": (g.warn, "warn")}.get(st, (g.on, "accent"))
+        rows.append([(f"{mark} ", sty), (f"{(j.get('created') or '')[5:16]:<12}", "mute"),
+                     (f"{dict((k, t) for k, t, _ in B.TESTS).get(sp.get('test'), '?'):<13}", "text"),
+                     (f"{len(sp.get('variants') or [])} setting{'s' if len(sp.get('variants') or []) != 1 else ''}  ",
+                      "mute"),
+                     (f"best {best:.1f} tok/s  " if best else f"{st}  ", "text"),
+                     (j.get("model_label") or sp.get("model", ""), "mute")])
+    list_h = max(2, min(len(rows), (bottom - y) // 3))
+    sel_i = b["row"] - app.BENCH_START - 1
+    rows_list(app, cv, y + 1, x0, cw, list_h, rows, max(0, sel_i) if sel_i >= 0 else -1,
+              focused and sel_i >= 0, "bench")
+    y += list_h + 1
+    cv.hline(y, x0, cw)
+    j = js[sel_i] if 0 <= sel_i < len(js) else active or js[0]
+    bench_detail(app, cv, y + 1, bottom, x0, cw, B, j)
+
+
+def bench_detail(app, cv, y, bottom, x0, cw, B, j) -> None:
+    g = app.g
+    pr = j.get("progress") or {}
+    busy = j.get("status") in ("starting", "running", "stopping")
+    cv.segs(y, x0, [(j["id"], "text"), (f"  {j.get('status')}", "accent" if busy else "mute"),
+                    (f"  {j.get('phase', '')}", "mute")], cw)
+    y += 1
+    if busy and pr:
+        frac = pr["done"] / pr["total"] if pr.get("total") else 0
+        x = gauge(app, cv, y, x0, min(30, cw // 3), frac)
+        cv.put(y, x + 1, f"{pr['done']} of {pr['total']} requests ({pr['at_once']} at once)", "mute")
+        y += 1
+    rows = B.table_rows(j)
+    if not rows:
+        cv.put(y, x0, "no figures yet", "mute")
+        return
+    vw = max(10, min(30, max(len(r["variant"]) for r in rows)))
+    cols = [("at once", 7), ("tok/s", 7), ("a chat", 7), ("TTFT s", 7), ("prompt", 7), ("drafts", 7), ("right", 6),
+            ("change", 7)]
+    hdr = f"{'setting':<{vw}} " + "".join(f"{h:>{w}}" for h, w in cols)
+    cv.put(y, x0, hdr, "mute", cw)
+    y += 1
+    top_tok = max((r.get("tok_s") or 0 for r in rows), default=0) or 1
+    for r in rows:
+        if y > bottom:
+            break
+        if r.get("error"):
+            cv.segs(y, x0, [(f"{r['variant'][:vw]:<{vw}} ", "text"), (r["error"], "bad")], cw)
+            y += 1
+            continue
+        def f(v, fmt="{:.1f}"):
+            return fmt.format(v) if isinstance(v, (int, float)) else "-" if v is None else str(v)
+        d = r.get("delta")
+        parts = [(f"{r['variant'][:vw]:<{vw}} ", "text"), (f"{r['at_once']:>7}", "text"),
+                 (f"{f(r.get('tok_s')):>7}", "accent" if r.get("tok_s") == top_tok else "text"),
+                 (f"{f(r.get('decode')):>7}", "text"), (f"{f(r.get('ttft'), '{:.2f}'):>7}", "text"),
+                 (f"{f(r.get('prompt_tok_s'), '{:.0f}'):>7}", "text"),
+                 (f"{(str(r['drafts']) + '%') if r.get('drafts') is not None else '-':>7}", "text"),
+                 (f"{r.get('right') or '-':>6}", "text"),
+                 (f"{('%+.1f%%' % d) if d is not None else '':>7}", "ok" if (d or 0) > 0 else "bad" if (d or 0) < 0
+                  else "mute")]
+        cv.segs(y, x0, parts, cw)
+        y += 1
+    env = j.get("env") or {}
+    if y <= bottom and env:
+        cards = sorted({c.get("name") or "?" for c in env.get("cards") or []})
+        cv.put(y, x0, f"kernel {env.get('kernel', '?')}, {len(env.get('cards') or [])} x {', '.join(cards)}"
+               f", XPUWay {env.get('xpuway', '')}", "mute", cw)
+
+
 def wizard_steps(app, cv, top, bottom, sb) -> None:
     g, wz = app.g, app.wizard
     cv.put(top, 1, "SETUP", "head")
@@ -1042,7 +1178,7 @@ def input_overlay(app, cv, ov) -> None:
 
 
 HELP = [
-    ("Everywhere", [("1-5", "go to a section"), ("Tab", "sidebar / content"), ("n", "new setup (the wizard)"),
+    ("Everywhere", [("1-6", "go to a section"), ("Tab", "sidebar / content"), ("n", "new setup (the wizard)"),
                     ("?", "this help"), ("q  Ctrl-C", "quit (servers keep running)")]),
     ("Lists", [("↑↓  j k", "move"), ("PgUp PgDn  g G", "page, top, end"), ("Enter", "the main action"),
                ("Esc", "back")]),
@@ -1053,6 +1189,8 @@ HELP = [
                 ("i", "install the quant"), ("r", "ask Hugging Face again")]),
     ("Installed", [("Enter", "start"), ("s", "stop"), ("e", "change settings"), ("p", "save as preset"),
                    ("x", "remove")]),
+    ("Bench", [("←→", "change a field"), ("Space", "pick a value to compare"), ("Enter", "start"),
+               ("s", "stop the run"), ("x", "remove a result")]),
     ("Setup", [("↑↓", "move"), ("←→", "change a value"), ("Enter", "choose / type / do"), ("Esc", "a step back")]),
     ("Symbols", [("✓ fits", "all in VRAM"), ("~ RAM", "part held in RAM, slower"), ("✗", "does not fit"),
                  ("● ○", "running / installed, stopped")]),

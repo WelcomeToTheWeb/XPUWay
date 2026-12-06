@@ -132,7 +132,7 @@ class RouterSetting(unittest.TestCase):
         return {"xpuway": {"port": port, "network": network}}
 
     def test_off_by_default(self):
-        self.assertEqual(X.router_settings(), {"on": False, "port": 32123, "network": True})
+        self.assertEqual(X.router_settings(), {"on": False, "port": 32123, "network": True, "bench_lan": False})
         self.assertEqual(X.serve_port(self.cfg(32123)), 32123)
         self.assertEqual(X.serve_host(self.cfg(32123)), "0.0.0.0")
         self.assertEqual(X.router_words(), "router off")

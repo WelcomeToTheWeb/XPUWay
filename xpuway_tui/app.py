@@ -34,6 +34,10 @@ class App:
         self._log_cache: dict = {}
         self._cards_cache = None
         self.page = 10
+        # the Bench section's form: model, test, request counts, rounds, the setting to compare and its values
+        self.bench = {"row": 0, "model": None, "test": 0, "at": 2, "rounds": 1, "cmp": 0, "vi": 0, "values": set(),
+                      "flags": "", "list_i": 0}
+        self._bench_cache = {"t": 0.0, "jobs": [], "toggles": {}}
 
     # -------------------------------------------------------------------------------------------- derived data
     def tick(self) -> None:
@@ -164,7 +168,7 @@ class App:
                 return [("type", "to edit"), ("Enter", "keep"), ("Esc", "cancel"), ("Ctrl-U", "clear")]
             return [("↑↓", "move"), ("←→", "change"), ("Enter", "choose"), ("Esc", "back"), ("Ctrl-X", "leave setup")]
         if self.focus == "side":
-            return [("↑↓", "section"), ("Enter →", "open"), ("1-5", "jump"), ("n", "new setup")]
+            return [("↑↓", "section"), ("Enter →", "open"), ("1-6", "jump"), ("n", "new setup")]
         s = self.section
         nav = [("↑↓", "move")]
         if s == "running":
@@ -176,6 +180,18 @@ class App:
             return [("↑↓", "move"), ("←→", "column"), ("Enter", "set up"), ("i", "install"), ("r", "refresh")]
         if s == "installed":
             return nav + [("Enter", "start"), ("s", "stop"), ("e", "settings"), ("p", "preset"), ("x", "remove")]
+        if s == "bench":
+            b = self.bench
+            if b["row"] == self.BENCH_VALUES:
+                tg = self.bench_toggle()
+                if tg and tg.get("text"):
+                    return nav + [("Enter", "type the flags"), ("Tab", "sidebar")]
+                return nav + [("←→", "value"), ("Space", "pick it"), ("Tab", "sidebar")]
+            if b["row"] == self.BENCH_START:
+                return nav + [("Enter", "start"), ("s", "stop the run"), ("Tab", "sidebar")]
+            if b["row"] > self.BENCH_START:
+                return nav + [("s", "stop the run"), ("x", "remove result"), ("Tab", "sidebar")]
+            return nav + [("←→", "change"), ("Enter", "next"), ("Tab", "sidebar")]
         return [("←→", "log"), ("↑↓", "scroll"), ("G", "end"), ("Tab", "sidebar")]
 
     # -------------------------------------------------------------------------------------------- input
@@ -196,7 +212,7 @@ class App:
         if ch == "?":
             self.overlay = {"kind": "help"}
             return
-        if ch in "12345" and ch:
+        if ch in "123456" and ch:
             self.section, self.focus = SECTION_KEYS[int(ch) - 1], "main"
             return
         if ch == "n":
@@ -401,6 +417,200 @@ class App:
         if self.log_scroll:
             n = len(self.log_lines(srcs[min(self.log_i, len(srcs) - 1)]))
             self.log_scroll = min(self.log_scroll, max(0, n - 1))
+
+    # -------------------------------------------------------------------------------------------- the benchmark
+    BENCH_ROWS = ("Model", "Test", "At once", "Rounds", "Compare", "Values", "")
+    BENCH_VALUES, BENCH_START = 5, 6
+
+    def bench_mod(self):
+        import sys
+        here = str(getattr(self.X, "HERE", ""))
+        if here and here not in sys.path:
+            sys.path.insert(0, here)
+        import xpuway_bench
+        return xpuway_bench
+
+    def bench_models(self) -> list:
+        on = {sn["running"]["id"] for sn in self.live_view["snaps"]}
+        ms = [m for m in self.live_view["models"] if not m.get("error")]
+        return sorted(ms, key=lambda m: (m["id"] not in on, m["id"]))
+
+    def bench_model(self):
+        ms = self.bench_models()
+        if not ms:
+            return None
+        b = self.bench
+        m = next((x for x in ms if x["id"] == b["model"]), None) or ms[0]
+        b["model"] = m["id"]
+        return m
+
+    def bench_jobs(self) -> list:
+        import time
+        c = self._bench_cache
+        if time.monotonic() - c["t"] > 1.0:
+            try:
+                c["jobs"] = self.bench_mod().jobs(60)
+            except Exception as ex:
+                c["jobs"] = []
+                self.jobs.say(f"! benchmark results: {ex}")
+            c["t"] = time.monotonic()
+        return c["jobs"]
+
+    def bench_toggles(self) -> list:
+        m = self.bench_model()
+        if m is None:
+            return []
+        c = self._bench_cache["toggles"]
+        if m["id"] not in c:
+            try:
+                c[m["id"]] = self.bench_mod().toggles(self.X, m)
+            except Exception as ex:
+                c[m["id"]] = []
+                self.jobs.say(f"! the settings of {m['id']}: {ex}")
+        return c[m["id"]]
+
+    def bench_toggle(self):
+        tg = self.bench_toggles()
+        i = self.bench["cmp"]
+        return tg[i - 1] if 1 <= i <= len(tg) else None
+
+    def bench_active(self):
+        return next((j for j in self.bench_jobs() if j.get("status") in ("starting", "running", "stopping")), None)
+
+    def bench_spec(self) -> dict:
+        B, b, m = self.bench_mod(), self.bench, self.bench_model()
+        spec = {"model": m["id"], "test": B.TEST_KEYS[b["test"]], "at_once": B.AT_ONCE[b["at"]], "repeat": b["rounds"]}
+        tg = self.bench_toggle()
+        if tg:
+            vals = [b["flags"].strip()] if tg.get("text") else \
+                [v for v in tg["values"] if repr(v) in b["values"] and v != tg["current"]]
+            spec["variants"] = B.compare_variants(self.X, m, tg["key"], vals)
+        return spec
+
+    def bench_plan(self) -> str:
+        try:
+            spec = self.bench_spec()
+        except ValueError as ex:
+            return str(ex)
+        except Exception:
+            return ""
+        n = len(spec.get("variants") or [1])
+        m = self.bench_model()
+        on = {sn["running"]["id"] for sn in self.live_view["snaps"]}
+        restarts = n - 1 + (0 if m["id"] in on else 1)
+        return (f"{n} setting{'s' if n > 1 else ''} x {'/'.join(map(str, spec['at_once']))} at once" +
+                (f" x {spec['repeat']} rounds" if spec["repeat"] > 1 else "") +
+                (f"; the model restarts {restarts} time{'s' if restarts > 1 else ''}" if restarts else ""))
+
+    def key_bench(self, k, ch) -> None:
+        b = self.bench
+        js = [j for j in self.bench_jobs()]
+        n_rows = self.BENCH_START + 1 + len(js)
+        if k == 27:
+            self.focus = "side"
+            return
+        if k in (259, ord("k")):
+            b["row"] = max(0, b["row"] - 1)
+            if b["row"] == self.BENCH_VALUES and self.bench_toggle() is None:
+                b["row"] -= 1
+            return
+        if k in (258, ord("j")):
+            b["row"] = min(n_rows - 1, b["row"] + 1)
+            if b["row"] == self.BENCH_VALUES and self.bench_toggle() is None:
+                b["row"] += 1
+            return
+        if ch == "s":
+            a = self.bench_active()
+            if a is None:
+                self.jobs.say("no benchmark is running")
+                return
+            self.confirm("Stop the benchmark?", [f"{a['id']}: its requests end, then the model's settings are put "
+                                                 "back and what ran before runs again."], [("stop", "Stop", "bad")],
+                         lambda: self.jobs.note("stopping the benchmark" if self.bench_mod().stop(a["id"]) else
+                                                "it had finished", "ok"))
+            return
+        if b["row"] > self.BENCH_START:
+            i = b["row"] - self.BENCH_START - 1
+            if ch == "x" and 0 <= i < len(js):
+                j = js[i]
+                self.confirm(f"Remove the result {j['id']}?", ["Its figures and log are deleted."],
+                             [("del", "Remove", "bad")],
+                             lambda: (self.bench_mod().remove(j["id"]), self._bench_cache.update(t=0.0),
+                                      self.jobs.note("result removed", "ok")))
+            elif k in (260, ord("h")):
+                self.focus = "side"
+            return
+        d = -1 if k in (260, ord("h")) else 1 if k in (261, ord("l")) else 0
+        r = b["row"]
+        B = self.bench_mod()
+        if r == 0 and d:
+            ms = self.bench_models()
+            if ms:
+                cur = self.bench_model()
+                b["model"] = ms[(ms.index(cur) + d) % len(ms)]["id"]
+                b["cmp"], b["values"], b["vi"] = 0, set(), 0
+        elif r == 1 and d:
+            b["test"] = (b["test"] + d) % len(B.TEST_KEYS)
+        elif r == 2 and d:
+            b["at"] = (b["at"] + d) % len(B.AT_ONCE)
+        elif r == 3 and d:
+            b["rounds"] = (b["rounds"] - 1 + d) % 3 + 1
+        elif r == 4 and d:
+            b["cmp"] = (b["cmp"] + d) % (len(self.bench_toggles()) + 1)
+            b["values"], b["vi"] = set(), 0
+        elif r == self.BENCH_VALUES:
+            tg = self.bench_toggle()
+            if tg is None:
+                return
+            if tg.get("text"):
+                if k in (10, 13):
+                    self.ask_input("Engine flags", "flags for the second run (the first runs as it is):", b["flags"],
+                                   lambda v: b.update(flags=v), "flags: {}")
+                return
+            if d:
+                b["vi"] = (b["vi"] + d) % len(tg["values"])
+            elif ch == " " or k in (10, 13):
+                v = tg["values"][b["vi"]]
+                if v == tg["current"]:
+                    self.jobs.say("that is the current setting: the first run measures it")
+                else:
+                    b["values"] ^= {repr(v)}
+        elif r == self.BENCH_START and k in (10, 13):
+            self.ask_bench()
+        elif k in (10, 13):
+            b["row"] = min(self.BENCH_START, r + 1)
+            if b["row"] == self.BENCH_VALUES and self.bench_toggle() is None:
+                b["row"] += 1
+        elif r <= 4 and k in (260, ord("h")) and not d:
+            self.focus = "side"
+
+    def ask_bench(self) -> None:
+        if self.bench_active():
+            self.jobs.say("! a benchmark is running: wait for it, or stop it (s)")
+            return
+        m = self.bench_model()
+        if m is None:
+            self.jobs.say("! no model is installed")
+            return
+        try:
+            spec = self.bench_spec()
+        except ValueError as ex:
+            self.jobs.say(f"! {ex}")
+            return
+        lines = [self.bench_plan(), "",
+                 "The model's own settings are put back at the end, and what runs now runs again.",
+                 "Chats to the model pause while it restarts."]
+
+        def go():
+            try:
+                jid = self.bench_mod().start(self.X, spec)
+            except (ValueError, OSError) as ex:
+                self.jobs.say(f"! {ex}")
+                return
+            self._bench_cache["t"] = 0.0
+            self.bench["row"] = self.BENCH_START + 1
+            self.jobs.note(f"benchmark {jid} started: it carries on if the TUI closes", "ok")
+        self.confirm(f"Benchmark {self.name_of(m['id'])}?", lines, [("go", "Start", "accent")], go)
 
     # -------------------------------------------------------------------------------------------- the wizard
     def open_wizard(self, model=None, preset=None, e=None, t=None) -> None:
