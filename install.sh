@@ -5,6 +5,7 @@
 #   ./install.sh --check          only check the machine (drivers, groups, tools); changes nothing
 #   ./install.sh --deps           also install missing system packages (apt or dnf, asks for sudo)
 #   ./install.sh --link           only link ~/.local/bin/xpuway (the engine is already built)
+#   ./install.sh --build          checks and build only, no link (CI: .github/workflows/installer.yml)
 #   ./install.sh --uninstall      remove the link (built releases and models stay)
 #   ./install.sh --monitoring     optional: start Intel's XPU Manager + Prometheus + Grafana stack (Docker)
 #
@@ -46,6 +47,7 @@ while [ $# -gt 0 ]; do
         --check)      DO_BUILD=0; DO_LINK=0 ;;
         --deps)       DEPS=1 ;;
         --link)       DO_CHECK=0; DO_BUILD=0 ;;
+        --build)      DO_LINK=0 ;;
         --uninstall)  UNINSTALL=1 ;;
         --intel-llvm) INTEL_LLVM="$(cd "${2:?--intel-llvm needs a folder}" && pwd -P)"; shift ;;
         --only)       GEOMETRIES="${2:?--only needs flash_next or qwen4_35b_a3b}"; shift ;;
@@ -53,7 +55,7 @@ while [ $# -gt 0 ]; do
         --rebuild)    REBUILD=1 ;;
         --system)     BIN="/usr/local/bin"; [ "$(id -u)" -eq 0 ] || SUDO_LINK="sudo" ;;
         --monitoring) DO_MON=1; DO_CHECK=0; DO_BUILD=0; DO_LINK=0 ;;
-        -h|--help)    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)            die "unknown option $1 (see --help)" ;;
     esac
     shift
