@@ -9,7 +9,7 @@ $ xpuway start xpuway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.0.3** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+Version **1.0.4** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
 
 ---
 
@@ -321,7 +321,7 @@ XPUWay/
 ├── xpuway_router.py  the router: one address for every running model (xpuway router on)
 ├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xpuway
-├── VERSION           1.0.3
+├── VERSION           1.0.4
 ├── LICENSE           MIT (XPUWay's own files)
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XPUWay changes; LGPL-3.0-or-later)
