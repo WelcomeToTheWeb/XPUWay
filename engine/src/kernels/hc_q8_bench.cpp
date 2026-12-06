@@ -4,6 +4,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "parity_device.hpp"
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <random>
@@ -36,6 +37,11 @@ int main(int argc, char** argv) {
     { FILE* wf = std::fopen("w_up.bin", "wb"); std::fwrite(h_up.data(), 1, h_up.size(), wf); std::fclose(wf); }
     std::vector<uint16_t> inj((size_t) HC * D); for (auto& x : inj) { float f = 0.01f * g(rng); uint32_t u; std::memcpy(&u, &f, 4); x = (uint16_t) (u >> 16); }
     uint16_t* d_inj = up(inj);
+    // HCB_BF16=1: the BF16 path instead (w_down / w_up, gr_read + gr_up or gr_up_fast with STRATA_GR_FAST)
+    const bool bf = std::getenv("HCB_BF16") != nullptr;
+    auto bf16v = [&](size_t n, float sc) { std::vector<uint16_t> v(n); for (auto& x : v) { float f = sc * g(rng); uint32_t u; std::memcpy(&u, &f, 4); x = (uint16_t) (u >> 16); } return v; };
+    uint16_t* d_wdown = bf ? up(bf16v((size_t) LR * D, 0.02f)) : nullptr;
+    uint16_t* d_wup = bf ? up(bf16v((size_t) D * LR, 0.05f)) : nullptr;
     FILE* out = std::fopen(argv[1], "wb");
     void* st = P::stream();
     for (int apply = 0; apply < 2; ++apply)
@@ -51,6 +57,7 @@ int main(int argc, char** argv) {
             auto& x = a[t]; x.R = R[t]; x.R_out = Ro[t]; x.apply = apply; x.bo_prev = bo[t]; x.inj_prev = ip[t]; x.w_norm = d_wn;
             x.w_inject = d_inj; x.lo = lo[t]; x.rs = rs[t]; x.inject_out = io[t]; x.mixed = mixed[t];
             x.q8_down = d_down; x.q8_up = d_up; x.q8_mixed = qm[t];
+            if (bf) { x.q8_down = nullptr; x.q8_up = nullptr; x.q8_mixed = nullptr; x.w_down = d_wdown; x.w_up = d_wup; }
         }
         float* scratch = up(std::vector<float>((size_t) T * D * 2, 0.f));
         k::fused_gr_read_multi(a.data(), T, scratch, st); P::sync();
@@ -59,7 +66,7 @@ int main(int argc, char** argv) {
             w(down(lo[t], LR)); w(down(rs[t], HC)); w(down(io[t], HC)); w(down(mixed[t], N)); w(down(qm[t], N / 32 * 36));
             w(down(Ro[t], D));
         }
-        if (apply == 0) {   // timing as in a window: 40 layers' own weights in turn (no L2 reuse), apply off
+        if (apply == 0 && !bf) {   // timing as in a window: 40 layers' own weights in turn (no L2 reuse), apply off
             static std::vector<std::pair<uint8_t*, uint8_t*>> layers;
             if (layers.empty()) {
                 std::mt19937 r2(7);
@@ -75,7 +82,7 @@ int main(int argc, char** argv) {
             double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
             std::printf("T=%d  read (down + up), 40 layers' weights in turn: %.2f us a call (launch included)\n", T, us);
         }
-        if (false) {
+        if (apply == 0 && bf) {
             for (int i = 0; i < 50; ++i) k::fused_gr_read_multi(a.data(), T, scratch, st);
             P::sync();
             const int reps = 2000; auto t0 = std::chrono::steady_clock::now();
