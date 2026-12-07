@@ -226,6 +226,32 @@ bool row_layout(sycl::queue& q, void* stream, const void* weights, const void* x
     }) != 0;
 }
 
+// XPUWay: launch_row, or launch_row_fixed (unrolled, the same bits) for a window of one or two columns whose rows
+// take a whole number of steps of 2, 4, 8 or 16.  Measured on the B70 over Qwen4-35B-A3B's dense Q8_0 products of a
+// layer-split card (layers 20-39, k/v and the shared expert's gate/up as pairs): the window's products 1513 -> 1464 us
+// at one column, 1551 -> 1526 at two, mostly the small matrices (the 2048 x 512 pairs, the 64-row GDN gate), whose few
+// sub-groups otherwise wait out one step's load latency after another.  From three columns on the unrolled kernel
+// lost (4 columns 1622 -> 1668, 6: 1760 -> 1804, its registers per lane growing with the columns), so it is not built
+// for them.  Not measured on other makers' GPUs.  XESTRATA_MMVQ_UNROLL=0: launch_row always.
+template<typename F, int NCOLS>
+void launch_rows(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                 const void* weights2 = nullptr, float* y2 = nullptr) {
+    if constexpr (NCOLS <= 2) {
+        static const bool unroll = !env_off("MMVQ_UNROLL");
+        constexpr int STEP = WARP / F::T;
+        if (unroll && (n_in / F::DIV) % STEP == 0) {
+            switch (n_in / F::DIV / STEP) {
+                case 2: launch_row_fixed<F, NCOLS, 8, 2>(q, weights, x_q8_1, y, n_in, n_out, weights2, y2); return;
+                case 4: launch_row_fixed<F, NCOLS, 8, 4>(q, weights, x_q8_1, y, n_in, n_out, weights2, y2); return;
+                case 8: launch_row_fixed<F, NCOLS, 8, 8>(q, weights, x_q8_1, y, n_in, n_out, weights2, y2); return;
+                case 16: launch_row_fixed<F, NCOLS, 8, 16>(q, weights, x_q8_1, y, n_in, n_out, weights2, y2); return;
+                default: break;
+            }
+        }
+    }
+    launch_row<F, NCOLS, 8>(q, weights, x_q8_1, y, n_in, n_out, weights2, y2);
+}
+
 template<typename F, int NCOLS>
 void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, bool row) {
     if (NCOLS > 1 && !g_multi_exact) {
@@ -233,7 +259,7 @@ void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y,
         launch_kernel<F, NCOLS, NW, 2>(q, weights, x_q8_1, y, n_in, n_out, (std::size_t(n_out) + 1) / 2);
         return;
     }
-    if (row) launch_row<F, NCOLS, 8>(q, weights, x_q8_1, y, n_in, n_out);
+    if (row) launch_rows<F, NCOLS>(q, weights, x_q8_1, y, n_in, n_out);
     else launch_group<F, NCOLS>(q, weights, x_q8_1, y, n_in, n_out);
 }
 
@@ -317,14 +343,14 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     auto& q = validate_stream(stream);
     if ((ncols > 1 && !g_multi_exact) || !row_layout<F>(q, stream, w1, x_q8_1, y1, n_in, n_out)) return false;
     switch (ncols) {
-        case 1: launch_row<F, 1, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 2: launch_row<F, 2, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 3: launch_row<F, 3, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 4: launch_row<F, 4, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 5: launch_row<F, 5, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 6: launch_row<F, 6, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 7: launch_row<F, 7, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 8: launch_row<F, 8, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 1: launch_rows<F, 1>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 2: launch_rows<F, 2>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 3: launch_rows<F, 3>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 4: launch_rows<F, 4>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 5: launch_rows<F, 5>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 6: launch_rows<F, 6>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 7: launch_rows<F, 7>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 8: launch_rows<F, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
         default: return false;   // (a wider window: the two products' own launches)
     }
     return true;
