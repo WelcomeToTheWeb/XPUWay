@@ -3274,7 +3274,10 @@ LAYOUT_WORDS = {"one": "one card", "split": "layer split", "tensor": "tensor par
 # the layer split at its start.
 TP_ENGINE = "xestrata-engine-tp2"
 TP_ENV = {"STRATA_ADAPT_NOWAIT": "0", "STRATA_ADAPT_LAG": "0", "STRATA_PIPED_MTP": "1", "STRATA_PREFILL_MMQ": "1",
-          "STRATA_PREFILL_GPU_GROUP": "2048", "STRATA_XMX_SPLITK": "1"}
+          "STRATA_PREFILL_GPU_GROUP": "2048", "STRATA_XMX_SPLITK": "1",
+          # the exchanges between the cards in bf16 (both cards round their own half too, so both hold the same sum):
+          # +3-4% at 4-6 chats, the quality probe unchanged (21/24 both, 2026-12-07); the owner's choice of drift
+          "XESTRATA_TP_BF16": "1"}
 HELPER_MIB = 4000                 # the helper card's expert cache (the 2026-12-04 trial's)
 _LAYERS: dict = {}
 
@@ -4641,7 +4644,8 @@ def main(argv: list[str]) -> int:
         except ValueError as e:
             print(f"not saved: {e}")
             return 1
-        cfg = m["cfg"]
+        # as saved: a layout change writes the config anew, and m["cfg"] may be the copy from before it
+        cfg = next((x["cfg"] for x in models() if x["id"] == m["id"]), m["cfg"])
         print(f"{m['id']}: port {port_of(cfg)}, {'network (0.0.0.0)' if network_of(cfg) else 'this machine only (127.0.0.1)'}, "
               f"aliases {', '.join(cfg.get('aliases') or []) or 'none'}, context {fmt_ctx(ctx_of(cfg))}, "
               f"concurrency {par_of(cfg)}, {gpus_words(gpus_of(cfg))} ({cards_words(cards_of(cfg))}), vision {vision_words(vision_mode(cfg), video_opts(cfg))}")

@@ -347,6 +347,12 @@ public:
     /// Commit an accepted prefix in each contiguous slot group of the last window (--batch-mtp, upstream 8cfb3fd7):
     /// `keep` has one entry per slot (indexed by slot), each in 1..that slot's group length.
     bool commit_slot_prefixes(const int* keep, std::string& err);
+  private:
+    /// commit_slot_prefixes in two halves, so the tensor-parallel pair's commits run at once: the commit graph
+    /// launched, then waited for (and the PLE history moved on)
+    bool commit_prefixes_launch(const int* keep, std::string& err);
+    bool commit_prefixes_finish(const int* keep, std::string& err);
+  public:
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU).  0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
 
@@ -586,6 +592,7 @@ private:
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second half's up-stamp
                                                      // at slot 32 = the next layer's slot 0: upstream e5b47dd)
     bool prof_on_ = false;
+    std::chrono::steady_clock::time_point commit_t0_{};   ///< commit_prefixes_launch's start (ms_commit)
     void accumulate_profile(const unsigned long long* stamps);   ///< one window's stamps (host copy) into prof_sum_
     // pipelined windows (pl_launch ...)
     strata::gpu::Stream ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)

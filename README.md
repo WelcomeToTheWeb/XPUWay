@@ -9,7 +9,7 @@ $ xeway start xeway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.1.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+Version **1.1.1** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
 
 ---
 
@@ -231,9 +231,10 @@ anyway, the count that leaves the least of it in RAM. A split over N cards takes
 each later card (`split:16,32` for three cards; none shares the layers evenly).
 
 **Tensor parallel** (`layout tensor`, Qwen4-35B-A3B on two cards): both cards run every layer, each its half of
-every projection, and add their results twice a layer. One chat decodes faster than on the layer split (about 200
-against 160 tok/s on two B70s); prompts read about half as fast (the cards' link carries the exchange), pictures are
-off, and several chats at once decode without drafts, so the split serves more under load. The first switch cuts the
+every projection, and add their results twice a layer (sent between the cards in bf16). One chat decodes faster
+than on the layer split (about 200 against 160 tok/s on two B70s), two chats too (about 210 against 166); prompts
+read about half as fast (the cards' link carries the exchange) and pictures are off. Chats at once draft on both
+cards, but from four chats the split serves more (6 chats: about 250 against 310 tok/s). The first switch cuts the
 model's file in two (`xeway halves ID`, about as much disk again). A start that fails on it goes back to the layer
 split. The router's **Settings** page (`http://HOST:32123/settings`) changes the layout, chats at once and context of
 each model from a browser, as the UI's setup does.
@@ -329,7 +330,7 @@ XeWay/
 ├── xeway_router.py  the router: one address for every running model (xeway router on)
 ├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xeway
-├── VERSION           1.1.0
+├── VERSION           1.1.1
 ├── LICENSE           MIT (XeWay's own files)
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XeWay changes; LGPL-3.0-or-later)

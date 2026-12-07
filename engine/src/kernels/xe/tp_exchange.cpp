@@ -7,9 +7,11 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/platform/env.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::kernels {
@@ -31,6 +33,23 @@ constexpr uint32_t kSpinMax = 1u << 26;
 constexpr int kWg = 256;
 // work-groups an exchange spreads over: enough lanes that each moves a few 16-byte pieces of a wide window's rows
 constexpr size_t kMaxLanes = (size_t) 64 * kWg;
+
+// XESTRATA_TP_BF16=1: the partials cross as BF16 (half the bytes over the link).  Each GPU rounds its own partial to
+// BF16 in place too, so both add the same two BF16 values (in FP32) and hold the same sum to the bit.
+bool tp_bf16() {
+    static const bool on = [] {
+        const char* v = strata::env_get("TP_BF16");
+        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+inline uint16_t to_bf16(float x) {   // round to nearest even (finite values; a NaN keeps a payload bit)
+    uint32_t u = sycl::bit_cast<uint32_t>(x);
+    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t) ((u >> 16) | ((u & 0xffffu) ? 0x40u : 0u));
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+inline float from_bf16(uint16_t h) { return sycl::bit_cast<float>((uint32_t) h << 16); }
 
 }  // namespace
 
@@ -142,6 +161,30 @@ void tp_allreduce(float* v, size_t n, int gpu, const TpRing& r, void* stream) {
     const bool vec = n % 4 == 0 && reinterpret_cast<uintptr_t>(v) % 16 == 0;
     const size_t items = vec ? n / 4 : n;
     const size_t lanes = std::max<size_t>(kWg, std::min(kMaxLanes, (items + kWg - 1) / kWg * kWg));
+    const bool half = tp_bf16();
+    if (half) {   // XESTRATA_TP_BF16: steps 1 and 3 with BF16 partials (the buffers' first half of each parity)
+        q.parallel_for(sycl::nd_range<1>(lanes, kWg), [=](sycl::nd_item<1> it) {
+            const uint32_t k = *counter + 1;
+            uint16_t* m = reinterpret_cast<uint16_t*>(mine + (size_t) (k & 1) * cap);
+            const size_t step = it.get_global_range(0);
+            if (vec) {
+                auto* m4 = reinterpret_cast<sycl::vec<uint16_t, 4>*>(m);
+                auto* v4 = reinterpret_cast<sycl::float4*>(v);
+                for (size_t i = it.get_global_id(0); i < items; i += step) {
+                    const sycl::float4 x = v4[i];
+                    const sycl::vec<uint16_t, 4> h(to_bf16(x.x()), to_bf16(x.y()), to_bf16(x.z()), to_bf16(x.w()));
+                    m4[i] = h;
+                    v4[i] = sycl::float4(from_bf16(h.x()), from_bf16(h.y()), from_bf16(h.z()), from_bf16(h.w()));
+                }
+            } else {
+                for (size_t i = it.get_global_id(0); i < items; i += step) {
+                    const uint16_t h = to_bf16(v[i]);
+                    m[i] = h;
+                    v[i] = from_bf16(h);
+                }
+            }
+        });
+    } else
     // 1. the partial into this GPU's buffer of the exchange's parity (16-byte stores where the rows allow)
     q.parallel_for(sycl::nd_range<1>(lanes, kWg), [=](sycl::nd_item<1> it) {
         const uint32_t k = *counter + 1;
@@ -178,7 +221,19 @@ void tp_allreduce(float* v, size_t n, int gpu, const TpRing& r, void* stream) {
         sycl::group_barrier(it.get_group());
         sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
         const size_t step = it.get_global_range(0);
-        if (vec) {
+        if (half) {
+            const uint16_t* o16 = reinterpret_cast<const uint16_t*>(o);
+            if (vec) {
+                const auto* o4 = reinterpret_cast<const sycl::vec<uint16_t, 4>*>(o16);
+                auto* v4 = reinterpret_cast<sycl::float4*>(v);
+                for (size_t i = it.get_global_id(0); i < items; i += step) {
+                    const sycl::vec<uint16_t, 4> h = o4[i];
+                    v4[i] += sycl::float4(from_bf16(h.x()), from_bf16(h.y()), from_bf16(h.z()), from_bf16(h.w()));
+                }
+            } else {
+                for (size_t i = it.get_global_id(0); i < items; i += step) v[i] += from_bf16(o16[i]);
+            }
+        } else if (vec) {
             const auto* o4 = reinterpret_cast<const sycl::float4*>(o);
             auto* v4 = reinterpret_cast<sycl::float4*>(v);
             for (size_t i = it.get_global_id(0); i < items; i += step) v4[i] += o4[i];

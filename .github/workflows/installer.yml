@@ -1,6 +1,6 @@
 # Builds XeWay's installer for a new version and publishes it as a GitHub Release.
 #
-# Start it by pushing a version tag that matches the VERSION file:   git tag v1.1.0 && git push origin v1.1.0
+# Start it by pushing a version tag that matches the VERSION file:   git tag v1.1.1 && git push origin v1.1.1
 #
 # It runs on the self-hosted runner labelled xpuway-build (the XeWay build machine), because building needs the
 # DPC++ 7.2.1 compiler (15-40 minutes to build itself, kept on that machine) and Ubuntu 26.04's glibc 2.43.

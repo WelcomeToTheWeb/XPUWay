@@ -767,7 +767,7 @@ void usage() {
                  "                       built for the halved geometry): --pack/--native/--mtp are GPU 0's half of the\n"
                  "                       model (tools/tp_shard.py), these GPU 1's (engine number or PCI address); every\n"
                  "                       layer on both GPUs, their partial sums exchanged through host memory; --batch\n"
-                 "                       slots run there too (a session on each GPU), without their drafts\n"
+                 "                       slots run there too (a session and, with --batch-mtp, a drafter on each GPU)\n"
                  "  --spec N|auto        the MTP drafter's verify window: how many tokens it proposes per check (--suffix-\n"
                  "                       draft lets it grow by 2, up to 8, where a repeat is likely); auto (setup's): 4 or\n"
                  "                       2, measured at the --serve start.  Past 8 (up to 16): the MTP's own windows\n"
@@ -5002,19 +5002,14 @@ int main(int argc, char** argv) {
         }
         // not yet: the pipelined windows, and the caches that copy a session in and out (each would need GPU 1's
         // session alike); the prompt cache's checkpoints are turned off.  --batch runs: every slot has a session on
-        // both GPUs and each batch window runs on both (Verifier::run_slot_rows), without the slots' drafts
+        // both GPUs and each batch window runs on both (Verifier::run_slot_rows); with --batch-mtp each slot's
+        // drafter has its half on GPU 1 (tp_slot_mtp), in one group (the serial windows, one proposal a slot)
         if (o.pipeline_windows > 0 || o.conversation_cache_mib > 0 || !o.conversation_save.empty()) {
             std::fprintf(stderr, "xestrata generate: the tensor-parallel layout does not take --pipeline-windows or the "
                                  "conversation cache yet\n");
             return 2;
         }
-        if (o.batch > 0) {
-            if (o.batch_mtp > 0)
-                std::fprintf(stderr, "xestrata generate: tensor parallel: --batch-mtp is off (the slots run no drafts "
-                                     "there yet)\n");
-            o.batch_mtp = 0;
-            o.batch_groups = 1;
-        }
+        if (o.batch > 0) o.batch_groups = 1;   // the pipelined slot groups: not yet
         o.conversation_cache_mib = 0;
         o.no_prefill_borrow = true;   // each prompt path its own buffers: both GPUs' caches keep every expert
         if (o.prompt_cache > 0)
@@ -5244,6 +5239,7 @@ int main(int argc, char** argv) {
     const std::string df2_vocab = o.draft_model.empty() ? std::string()
         : o.draft_model.substr(0, o.draft_model.find_last_of('/')) + "/draft_vocab.bin";
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;   // --batch-mtp: one a slot
+    std::vector<std::unique_ptr<strata::core::MtpDrafter>> tp_slot_mtp;   // tensor parallel: their halves on GPU 1
     // the draft layer is the canonical model's MTP head (all its experts) even when the target is pruned, so it always sees
     // the canonical geometry; `static` because MtpDrafter keeps a reference (the batch slots' draft K/V copies too)
     static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
@@ -5386,6 +5382,7 @@ int main(int argc, char** argv) {
         if (keep < 2) keep = 0;
         strata::gpu::stream_sync(main_cs);
         while ((int) slot_mtp.size() > keep) slot_mtp.pop_back();
+        while ((int) tp_slot_mtp.size() > keep) tp_slot_mtp.pop_back();
         while ((int) bslot_ss.size() > keep) {
             strata::gpu::free(bslot_buf.back());
             bslot_buf.pop_back();
@@ -5422,6 +5419,15 @@ int main(int argc, char** argv) {
     };
     // a batch window's rows: 16 where it has more than 8 slots and the wide windows are not off (window_rows.hpp)
     const int batch_rows = strata::core::window_rows_for(o.batch > (int) strata::kernels::kVerifyNarrowT);
+    // the serial batch windows: up to this many proposals a slot (the rows a window holds shared by its live slots,
+    // the same number for each).  1: in the tensor-parallel layout a window's time grows with its rows (~3 ms a row
+    // on two B70s) and later proposals are accepted less often, so 2 or 3 a slot measured no better than 1
+    // (2026-12-07; wide windows of 16 rows worse).  XESTRATA_TP_SLOT_DRAFTS=N tries N there (A/B)
+    int slot_drafts_max = 1;
+    if (tp_st && batch_mtp)
+        if (const char* v = strata::env_get("TP_SLOT_DRAFTS"))
+            slot_drafts_max = std::clamp((int) std::strtol(v, nullptr, 10), 1,
+                                         std::max(1, std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) - 1));
     if (o.batch != 0) {
         const char* why = !o.serve ? "it needs --serve"
                         : o.batch < 2 ? "it needs at least 2 slots"
@@ -5632,6 +5638,20 @@ int main(int argc, char** argv) {
                 break;
             }
             d->set_max_drafts(piped_mtp ? pm_drafts : 1);   // the serial windows verify one proposal per slot
+            if (tp_st) {   // tensor parallel: the slot's half of the draft layer on GPU 1, on GPU 1's drafter's weights
+                const strata::core::OnDevice on_tp(tp_st->dev);
+                auto t = std::make_unique<strata::core::MtpDrafter>();
+                t->set_hnorm_per_stream(o.mtp_hnorm_stream);
+                if (!t->load(o.tp_mtp, draft_geometry, *tp_st->bslots[(size_t) b], o.spec, err, o.mtp_window,
+                             &tp_mtp)) {
+                    std::fprintf(stderr, "xestrata generate: --batch: tensor parallel, CUDA%d: slot %d's drafter does "
+                                         "not fit (%s)\n", tp_st->dev, b, err.c_str());
+                    drop_slots(b, "their drafters", true);
+                    break;
+                }
+                t->set_max_drafts(1);
+                tp_slot_mtp.push_back(std::move(t));
+            }
             slot_mtp.push_back(std::move(d));
         }
         // the drafters that did not fit gave slots back: one group left runs the serial windows, one proposal a slot
@@ -8552,6 +8572,7 @@ int main(int argc, char** argv) {
             vs.h_res = tp_host_res.data();
             st.ver.set_stream(st.stream);
             st.ver.set_tp(&tp_ring, 1);
+            if (batch_mtp) st.ver.set_batch_graph_limit(64);   // as GPU 0's: the same slot layouts
             if (!st.ver.init(st.wt, g, st.ss, vs, st.head.loaded() ? &st.head : nullptr, max_rows, err)) {
                 std::fprintf(stderr, "xestrata serve: tensor parallel, CUDA%d: %s\n", st.dev, err.c_str());
                 return 1;
@@ -8647,9 +8668,45 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        // tensor parallel: each slot drafter's half on GPU 1 binds there and runs every call beside it (set_tp_peer),
+        // reading its own copy of the slot's two rows (tp_slot_rows) and GPU 1's verifier rows at an admission
+        std::vector<float*> tp_slot_rows;
+        SlotRowsFree tp_rows_free{&tp_slot_rows};
+        if (tp_st && !tp_slot_mtp.empty()) {
+            GpuStage& st = *tp_st;
+            const size_t rows_bytes = (size_t) o.spec * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
+            for (size_t b = 0; b < tp_slot_mtp.size(); ++b) {
+                {
+                    const strata::core::OnDevice on(st.dev);
+                    float* r = nullptr;
+                    if (!strata::gpu::alloc_device(&r, rows_bytes)) {
+                        std::fprintf(stderr, "xestrata serve: tensor parallel, CUDA%d: batch MTP slot %zu's residual "
+                                             "buffer does not fit\n", st.dev, b);
+                        return 1;
+                    }
+                    tp_slot_rows.push_back(r);
+                    tp_slot_mtp[b]->set_parkable_head(false);
+                    if (!tp_slot_mtp[b]->bind(st.wt, &st.head, r, err, &tp_mtp)) {
+                        std::fprintf(stderr, "xestrata serve: tensor parallel, CUDA%d: batch MTP slot %zu: %s\n", st.dev,
+                                     b, err.c_str());
+                        return 1;
+                    }
+                }
+                // one exchange ring for every drafter: their calls never overlap (each waits for its drafts)
+                tp_slot_mtp[b]->set_tp(&tp_ring_mtp, 1);
+                slot_mtp[b]->set_tp(&tp_ring_mtp, 0);
+                slot_mtp[b]->set_tp_peer(tp_slot_mtp[b].get(), tp_worker.get(), slot_mtp_rows[b], tp_slot_rows[b],
+                                         rows_bytes);
+                slot_mtp[b]->set_tp_peer_rows(ver.final_R_all(), st.ver.final_R_all(),
+                                              (size_t) batch_rows * (size_t) g.hc * (size_t) g.n_embd * sizeof(float));
+            }
+        }
         if (batch_mtp && !piped_mtp)
-            std::fprintf(stderr, "xestrata serve: --batch-mtp: %d slots, each verifying one MTP proposal a window\n",
-                         o.batch);
+            std::fprintf(stderr, "xestrata serve: --batch-mtp: %d slots, each verifying one MTP proposal a window%s\n",
+                         o.batch, tp_st ? " (each drafter on both GPUs)" : "");
+        if (slot_drafts_max > 1)
+            std::fprintf(stderr, "xestrata serve: tensor parallel: up to %d proposals a slot in windows of %d rows "
+                                 "(fewer slots, more each)\n", slot_drafts_max, batch_rows);
         if (o.batch > 0) {   // the verifier gets the slot sessions; one that cannot take them runs without slots
             std::vector<strata::core::SessionState*> ptrs;
             ptrs.reserve(bslot_ss.size());
@@ -10655,7 +10712,7 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> bgram_rows;
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0, bt_wait0 = 0, bt_pool0 = 0;
-        int64_t bt_windows = 0, bt_rows = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+        int64_t bt_windows = 0, bt_rows = 0, bt_accepted = 0, bt_proposed = 0;   // --batch-mtp proposals taken / checked
         // the adaptive VRAM tier in batch windows (upstream e989c671): the windows seen (--adapt-every counts them),
         // and since the last timing line its rounds, the experts it swapped in and the ms a window waited for it
         int64_t ba_window = 0, bt_adapt_rounds = 0, bt_adapt_swaps = 0;
@@ -10701,6 +10758,15 @@ int main(int argc, char** argv) {
                                                            false, e) ||
                     !strata::gpu::device_sync())
                     return false;
+                if (!tp_slot_mtp.empty()) {   // tensor parallel: GPU 1's halves alike
+                    const strata::core::OnDevice on_tp(tp_st->dev);
+                    strata::core::ConversationKv tp_image;
+                    if (!strata::core::conversation_kv_save(tp_image, tp_mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(tp_image, tp_slot_mtp[(size_t) b]->kv_state(),
+                                                               draft_geometry, upto, false, e) ||
+                        !strata::gpu::device_sync())
+                        return false;
+                }
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
             return true;
@@ -10759,6 +10825,16 @@ int main(int argc, char** argv) {
                     !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
                     !strata::gpu::device_sync())
                     return false;
+                if (!tp_slot_mtp.empty()) {   // tensor parallel: GPU 1's halves alike
+                    const strata::core::OnDevice on_tp(tp_st->dev);
+                    strata::core::ConversationKv tp_image;
+                    if (!strata::core::conversation_kv_save(tp_image, tp_slot_mtp[(size_t) b]->kv_state(), draft_geometry,
+                                                            upto, false, e) ||
+                        !strata::core::conversation_kv_restore(tp_image, tp_mtp.kv_state(), draft_geometry, upto, false,
+                                                               e) ||
+                        !strata::gpu::device_sync())
+                        return false;
+                }
                 mtp.set_prompt_len(upto);
             }
             return true;
@@ -10819,6 +10895,14 @@ int main(int argc, char** argv) {
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds (#465)
+        // the proposals a slot verifies each window: the rows a window holds shared by the live slots, up to
+        // slot_drafts_max (1 outside the tensor-parallel layout)
+        auto slot_window_drafts = [&]() -> int {
+            if (slot_drafts_max <= 1) return 1;
+            int live_slots = 0;
+            for (const BSlot& x : bs) live_slots += x.active ? 1 : 0;
+            return std::clamp(batch_rows / std::max(1, live_slots) - 1, 1, slot_drafts_max);
+        };
         auto batch_step = [&]() -> bool {
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -10829,24 +10913,31 @@ int main(int argc, char** argv) {
             int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
             static size_t next_slot = 0;
             int A = 0;
-            const int per = batch_mtp ? 2 : 1;
-            for (size_t offset = 0; offset < bs.size() && S + per <= batch_rows; ++offset) {
+            int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows of active slot a: its token and its proposals
+            // every slot of a window the same number of proposals (the rows shared by the live slots): its layouts
+            // are then few, each captured once (a slot whose chain drafted fewer repeats its last proposal: the
+            // window verifies it like any other, so a row that matches is kept)
+            const int wd = batch_mtp ? slot_window_drafts() : 0;
+            for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = batch_mtp ? (int) ((next_slot + offset) % bs.size()) : (int) offset;
                 if (!bs[(size_t) b].active) continue;
+                const int nd = wd;
+                if (S + 1 + nd > batch_rows) break;
+                if (batch_mtp && !bs[(size_t) b].draft_ready) {
+                    std::printf("ERR batch MTP: a live slot has no draft\n");
+                    return false;
+                }
                 first[A] = S;
+                nrow[A] = 1 + nd;
                 active[A++] = b;
                 rows[S] = b;
                 tok[S] = bs[(size_t) b].x;
                 pos[S] = bs[(size_t) b].p;
                 ++S;
-                if (batch_mtp) {
-                    if (!bs[(size_t) b].draft_ready) {
-                        std::printf("ERR batch MTP: a live slot has no draft\n");
-                        return false;
-                    }
+                for (int j = 0; j < nd; ++j) {
                     rows[S] = b;
-                    tok[S] = bs[(size_t) b].draft[0];
-                    pos[S] = bs[(size_t) b].p + 1;
+                    tok[S] = bs[(size_t) b].draft[(size_t) std::min(j, std::max(1, bs[(size_t) b].n_drafts) - 1)];
+                    pos[S] = bs[(size_t) b].p + 1 + j;
                     ++S;
                 }
             }
@@ -10889,12 +10980,12 @@ int main(int argc, char** argv) {
                 bgram_rows.assign((size_t) S * words, 0xFFFFFFFFu);
                 for (int a = 0; a < A; ++a) {
                     strata::core::Grammar& gr = bgram[(size_t) active[a]];
-                    if (gr.active() && !gr.fill(tok + first[a], per, bgram_rows.data() + (size_t) first[a] * words)) {
+                    if (gr.active() && !gr.fill(tok + first[a], nrow[a], bgram_rows.data() + (size_t) first[a] * words)) {
                         std::fprintf(stderr, "xestrata batch: slot %d: the grammar failed: the rest of its reply is not "
                                              "constrained\n", active[a]);
                         gr.stop();
                         std::fill_n(bgram_rows.begin() + (std::ptrdiff_t) ((size_t) first[a] * words),
-                                    (size_t) per * words, 0xFFFFFFFFu);
+                                    (size_t) nrow[a] * words, 0xFFFFFFFFu);
                     }
                 }
                 if (!ver.set_allowed(bgram_rows.data(), S, err)) {
@@ -10938,14 +11029,18 @@ int main(int argc, char** argv) {
                     strata::platform::name_this_thread("xs-adapt");
                     adapt_run.ok = adapt();
                 });
-            // --batch-mtp: a proposal is kept when the target picked it and there is room to emit both tokens
+            // --batch-mtp: proposal j is kept when the target picked it after the rows before it (none of them an end
+            // token) and there is room to emit every token kept
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
                 const int b = active[a], i = first[a];
                 const BSlot& sl = bs[(size_t) b];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                keep[(size_t) b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
-                                   sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
+                int k = 1;
+                while (batch_mtp && k < nrow[a] && !sl.stop && outb[i + k - 1] == tok[i + k] &&
+                       std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + k - 1]) == o.eos_ids.end() &&
+                       sl.produced + k + 1 <= sl.max_new && sl.p + k + 2 <= o.max_context)
+                    ++k;
+                keep[(size_t) b] = k;
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
@@ -10959,12 +11054,13 @@ int main(int argc, char** argv) {
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[(size_t) active[a]];
                 bt_accepted += keep[(size_t) active[a]] - 1;
+                bt_proposed += nrow[a] - 1;
             }
             for (int a = 0; a < A; ++a) {
                 const int b = active[a];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[a]; r < first[a] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
+                for (int r = first[a]; r < first[a] + nrow[a]; ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "xestrata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -11007,13 +11103,26 @@ int main(int argc, char** argv) {
                     // the last stage's final rows (final_R_all follows the chain): on the drafter's GPU
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                    if (!strata::gpu::copy(slot_mtp_rows[(size_t) b], ver.final_R_all() + (size_t) first[a] * stride,
-                                           2 * stride * sizeof(float)) ||
-                        !slot_mtp[(size_t) b]->draft(2, outb + first[a], pos[first[a]], keep[(size_t) b] - 1,
-                                                     sl.draft.data(), err)) {
+                    bool rows_ok = true;
+                    if (!tp_slot_mtp.empty()) {   // tensor parallel: GPU 1's half drafts from GPU 1's rows
+                        const strata::core::OnDevice on_tp(tp_st->dev);
+                        rows_ok = strata::gpu::copy(tp_slot_rows[(size_t) b],
+                                                    tp_st->ver.final_R_all() + (size_t) first[a] * stride,
+                                                    (size_t) nrow[a] * stride * sizeof(float));
+                    }
+                    // the next window's proposals: the rows a window holds shared by the live slots
+                    int nd = 1;
+                    if (slot_drafts_max > 1) slot_mtp[(size_t) b]->set_max_drafts(slot_window_drafts());
+                    if (!rows_ok ||
+                        !strata::gpu::copy(slot_mtp_rows[(size_t) b], ver.final_R_all() + (size_t) first[a] * stride,
+                                           (size_t) nrow[a] * stride * sizeof(float)) ||
+                        !slot_mtp[(size_t) b]->draft(nrow[a], outb + first[a], pos[first[a]], keep[(size_t) b] - 1,
+                                                     sl.draft.data(), err, nullptr, {},
+                                                     slot_drafts_max > 1 ? &nd : nullptr)) {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                         return false;
                     }
+                    sl.n_drafts = std::max(1, nd);
                     sl.draft_ready = true;
                 }
             }
@@ -11055,13 +11164,13 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "xestrata batch GPU stages, stage %d, avg %.2f rows (M ticks/window):%s\n", st,
                                      (double) bt_rows / w, pr.c_str());
                 }
-                // each slot-window offers one proposal and yields 1 + (accepted) tokens (upstream 70fc0ba4)
+                // each slot-window offers its proposals and yields 1 + (accepted) tokens (upstream 70fc0ba4)
                 if (batch_mtp)
                     std::fprintf(stderr, "xestrata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
-                                 (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
-                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                                 (long long) bt_accepted, (long long) bt_proposed,
+                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_proposed, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
-                bt_windows = bt_rows = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
+                bt_windows = bt_rows = bt_accepted = bt_proposed = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
             return true;
         };

@@ -2506,10 +2506,19 @@ bool Verifier::commit_slots(std::string& err) {
 }
 
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
+    // the tensor-parallel pair: both GPUs' commits in flight before either is waited for
+    if (!commit_prefixes_launch(keep, err)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->commit_prefixes_launch(keep, err)) return false;   // the same prefixes there
+    if (!commit_prefixes_finish(keep, err)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->commit_prefixes_finish(keep, err)) return false;
+    return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
+}
+
+bool Verifier::commit_prefixes_launch(const int* keep, std::string& err) {
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     const int S = last_t_;
-    const Clock::time_point t0 = Clock::now();
+    commit_t0_ = Clock::now();
     const int64_t CB = 2 + max_t_;
     for (int t = 0; t < S;) {   // one prefix a slot: rejected draft rows must not enter the recurrent state
         const int first = t;
@@ -2525,8 +2534,17 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
         for (int j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!strata::gpu::graph_launch(commit_bm_[batch_key(last_rows_, S, row_base_)], cs_) ||
-        !strata::gpu::stream_sync(cs_)) {
+    if (!strata::gpu::graph_launch(commit_bm_[batch_key(last_rows_, S, row_base_)], cs_)) {
+        err = std::string("verify: batch commit: ") + strata::gpu::last_error();
+        return false;
+    }
+    return true;
+}
+
+bool Verifier::commit_prefixes_finish(const int* keep, std::string& err) {
+    const OnDevice on_device(device_);
+    const int S = last_t_;
+    if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("verify: batch commit: ") + strata::gpu::last_error();
         return false;
     }
@@ -2540,9 +2558,8 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
                 sx.ple_prev[1] = last_tokens_[u];
             }
         }
-    ms_commit += ms_since(t0);
-    if (tp_peer_ != nullptr && !tp_peer_->commit_slot_prefixes(keep, err)) return false;   // the same prefixes there
-    return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
+    ms_commit += ms_since(commit_t0_);
+    return true;
 }
 
 bool Verifier::window_exec(const int* rows, int S, int hbase, std::string& err) {

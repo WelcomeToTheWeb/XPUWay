@@ -77,6 +77,11 @@ public:
     void set_tp_peer(MtpDrafter* peer, TpWorker* worker, const float* my_R, const float* peer_R, size_t R_bytes) {
         tp_peer_ = peer; tp_worker_ = worker; tp_R_[0] = my_R; tp_R_[1] = peer_R; tp_R_bytes_ = R_bytes;
     }
+    /// One more pair of row ranges tp_map translates (a slot drafter's draft_first reads the verifier's final rows,
+    /// not its own buffer): `my_R` on GPU 0, `peer_R` its counterpart on GPU 1.
+    void set_tp_peer_rows(const float* my_R, const float* peer_R, size_t R_bytes) {
+        tp_R2_[0] = my_R; tp_R2_[1] = peer_R; tp_R2_bytes_ = R_bytes;
+    }
     int max_drafts() const { return max_drafts_; }
     int max_t() const { return max_t_; }
     /// --mtp-hnorm stream (opt-in; before the first draft or prefill): pre_fc_norm_hidden normalizes each
@@ -243,9 +248,12 @@ private:
     const float* tp_R_[2] = {nullptr, nullptr};
     size_t tp_R_bytes_ = 0;
     bool tp_in_ = false;                ///< inside a mirrored call: this drafter's own part
+    const float* tp_R2_[2] = {nullptr, nullptr};
+    size_t tp_R2_bytes_ = 0;
     const float* tp_map(const float* x) const {
-        const uintptr_t a = (uintptr_t) x, b = (uintptr_t) tp_R_[0];
-        return a >= b && a < b + tp_R_bytes_ ? tp_R_[1] + (a - b) / sizeof(float) : x;
+        const uintptr_t a = (uintptr_t) x, b = (uintptr_t) tp_R_[0], c = (uintptr_t) tp_R2_[0];
+        if (a >= b && a < b + tp_R_bytes_) return tp_R_[1] + (a - b) / sizeof(float);
+        return a >= c && a < c + tp_R2_bytes_ ? tp_R2_[1] + (a - c) / sizeof(float) : x;
     }
     int tp_gpu_ = 0;
     bool hnorm_stream_ = false;
