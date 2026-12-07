@@ -25,12 +25,16 @@
                            one address for every running model (default port 32123): a request goes to the model its
                            "model" field names; a server set to that port moves behind it at its next start
     xpuway set ID port N | alias NAME[,NAME..] | access local|network | context N | concurrency N | gpus N |
-                           card xpuN | vision MODE | apikey on|off | kv TYPE | flags "--flag value" | images on|off
+                           card xpuN | vision MODE | apikey on|off | kv TYPE | flags "--flag value" | images on|off |
+                           release pin|follow
                            a model's port, its aliases (none: "alias -"), who may connect, its context (tokens,
                            e.g. 131072 or 128k), how many requests run together, its cards (1 when it fits the
                            first card and RAM; 2 restores the layer split), which card a one-card
                            model runs on (xpu0, xpu1 or a PCI address), and what it reads besides text
-                           (off, images, or video - Qwen3.8-Flash-Next: video_url parts as timestamped frames)
+                           (off, images, or video - Qwen3.8-Flash-Next: video_url parts as timestamped frames).
+                           release: at each start a model moves to the newest release built for its shape, a newer
+                           engine too (follow, the default); should it not start there it goes back and that release
+                           is not tried again for it. pin keeps its release; follow tries the skipped ones again
     xpuway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs KEY=VALUE[,KEY=VALUE]]...]
                            a benchmark of model ID on this machine's cards (TUI section 6, web page /bench through the
                            router): the model as it is, then once for each --vs (settings: layout, shared on|off, gpus,
@@ -785,60 +789,168 @@ def _sha(p: Path) -> str | None:
     return _SHA[k]
 
 
-def newer_release(cfg: dict) -> Path | None:
-    """The newest release a config can move to without changing its engine: same shape (release_geometry), a server
-    of its own, and every file of the config's release engine/ (binaries, lib/) byte for byte the same there; such a
-    move changes only the server and the web page.  None: none newer, or the config says "release_pin": true
-    (in its "xpuway" section) to keep its own."""
+_FLAGS: dict = {}
+
+
+def release_flags(rel: Path) -> set | None:
+    """The engine options a release's engine names in its --help (cached a run).  Not every option it takes is listed
+    there, so only a comparison of two releases' lists means anything (release_dropped).  None: it could not say."""
+    exe = rel / "engine/strata"
+    try:
+        key = (str(rel), exe.stat().st_mtime)
+    except OSError:
+        return None
+    if key not in _FLAGS:
+        env = dict(os.environ, LD_LIBRARY_PATH=str(rel / "engine/lib"))
+        try:
+            r = subprocess.run([str(exe), "--help"], capture_output=True, text=True, env=env, timeout=30,
+                               stdin=subprocess.DEVNULL)
+            import re
+            _FLAGS[key] = set(re.findall(r"--[a-z0-9][a-z0-9-]+", r.stdout + r.stderr)) or None
+        except (OSError, subprocess.SubprocessError):
+            _FLAGS[key] = None
+    return _FLAGS[key]
+
+
+def release_dropped(cfg: dict, old: Path, new: Path) -> list:
+    """The config's engine options that the old release's engine lists and the new one's no longer does: the new
+    engine would refuse to start with them.  [] when nothing is known to be gone (or the lists cannot be read)."""
+    mine = {a for a in cfg.get("args") or [] if isinstance(a, str) and a.startswith("--")}
+    was, now = release_flags(old), release_flags(new)
+    if not mine or was is None or now is None:
+        return []
+    return sorted((mine & was) - now)
+
+
+def release_skips(cfg: dict) -> dict:
+    """{release name: why} - the releases this config failed to start on (start() writes them; never tried again)."""
+    s = (cfg.get("xpuway") or {}).get("release_skip") or {}
+    return s if isinstance(s, dict) else {}
+
+
+def newer_release(cfg: dict, why: list | None = None) -> Path | None:
+    """The newest release a config moves to at its next start: same model shape (release_geometry), newer (BUILDINFO
+    time), a server of its own, not one it failed on before (release_skip), and none of its engine options dropped
+    (release_dropped).  The engine may differ: start() takes the config back should it not start there.  None: none
+    newer, or the config says "release_pin": true (in its "xpuway" section) to keep its own.  `why` collects the
+    reasons newer releases were passed over, for the caller to show."""
     if (cfg.get("xpuway") or {}).get("release_pin"):
         return None
     rel = release_of(cfg)
+    skip = release_skips(cfg)
     def made(r: Path) -> float:
         return (r / "BUILDINFO").stat().st_mtime if (r / "BUILDINFO").is_file() else 0.0
-    if not (rel / "engine").is_dir():
-        # its release is gone (a deb/rpm upgrade replaces the releases): the newest of the same shape, named by the
-        # release's name as BUILDINFO went with it (release_name in install.sh: -qwen4 for Qwen4-35B-A3B)
-        g = "qwen4_35b_a3b" if rel.name.endswith("-qwen4") else "flash_next"
-        live = [r for r in (HERE / "release").glob("*") if r.is_dir() and release_geometry(r) == g
-                and (r / "engine/strata").exists() and (r / "serve/server.py").is_file()
-                and (r / ".venv/bin/python").exists()] if (HERE / "release").is_dir() else []
-        return max(live, key=lambda r: (made(r), str(r))) if live else None
-    mine = [p for p in (rel / "engine").rglob("*") if p.is_file() and not p.is_symlink()]
-    links = {p.relative_to(rel): os.readlink(p) for p in (rel / "engine").rglob("*") if p.is_symlink()}
+    def usable(r: Path) -> bool:
+        return (r / "engine/strata").exists() and (r / "serve/server.py").is_file() and (r / ".venv/bin/python").exists()
+    if not (HERE / "release").is_dir():
+        return None
+    gone = not (rel / "engine").is_dir()
+    # a release that is gone (a deb/rpm upgrade replaces the releases) is known by its name, as BUILDINFO went with it
     g = release_geometry(rel)
     cands = sorted((r for r in (HERE / "release").iterdir() if r.is_dir() and r.resolve() != rel
-                    and made(r) > made(rel) and release_geometry(r) == g
-                    and (r / "serve/server.py").is_file() and (r / ".venv/bin/python").exists()),
+                    and (gone or made(r) > made(rel)) and release_geometry(r) == g and usable(r)),
                    key=lambda r: (made(r), str(r)), reverse=True)
     for r in cands:
-        if all((r / k).is_symlink() and os.readlink(r / k) == v for k, v in links.items()) and \
-                all(_sha(r / p.relative_to(rel)) == _sha(p) for p in mine):
-            return r
+        if r.name in skip:
+            if why is not None:
+                why.append(f"{r.name}: it did not start there before ({skip[r.name]})")
+            continue
+        dropped = [] if gone else release_dropped(cfg, rel, r)
+        if dropped:
+            if why is not None:
+                why.append(f"{r.name}: its engine no longer takes {', '.join(dropped)}")
+            continue
+        return r
     return None
+
+
+def same_engine(a: Path, b: Path) -> bool:
+    """Whether two releases' engine/ folders (programs, libraries, links) are byte for byte the same."""
+    try:
+        mine = [p for p in (a / "engine").rglob("*") if p.is_file() and not p.is_symlink()]
+        links = {p.relative_to(a): os.readlink(p) for p in (a / "engine").rglob("*") if p.is_symlink()}
+        return all((b / k).is_symlink() and os.readlink(b / k) == v for k, v in links.items()) and \
+            all(_sha(b / p.relative_to(a)) == _sha(p) for p in mine)
+    except OSError:
+        return False
 
 
 def follow_release(m: dict, say=print) -> dict:
     """Move config `m` to newer_release() before it starts (its file rewritten, the old one kept once as
-    <config>.bak-<old release>), so an update's server and web page are the ones that run.  Returns `m`, reread."""
-    new = newer_release(m["cfg"])
+    <config>.bak-<old release>), so an update's engine, server and web page are the ones that run.  Returns `m`,
+    reread; when it moved, m["moved"] = {"from", "to", "text" (the config before), "engine" (the engine changed),
+    "gone" (the old release is no longer installed)}, which start() uses to take it back should it not start."""
+    why: list = []
+    new = newer_release(m["cfg"], why)
+    for w in why:
+        say(f"{m['id']}: stays off release {w}")
     if new is None:
         return m
     old = release_of(m["cfg"])
     gone = not (old / "engine").is_dir()
+    engine = gone or not same_engine(old, new)
     prefix = str(Path(m["cfg"]["exe"]).parent.parent)       # as the config spells it
     path = Path(m["path"])
     text = path.read_text()
     bak = path.with_name(f"{path.name}.bak-{old.name}")
     if not bak.exists():
         bak.write_text(text)
-    text = text.replace(prefix + "/", str(new) + "/").replace(str(old) + "/", str(new) + "/")
-    json.loads(text)
+    out = text.replace(prefix + "/", str(new) + "/").replace(str(old) + "/", str(new) + "/")
+    json.loads(out)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(out)
     tmp.replace(path)
-    say(f"{m['id']}: moved from release {old.name} to {new.name} " +
-        ("(its release is no longer installed)" if gone else "(the same engine; a newer server and web page)"))
-    return {**m, "cfg": json.loads(text)}
+    if gone:
+        say(f"{m['id']}: moved from release {old.name} to {new.name} (its release is no longer installed)")
+    elif engine:
+        say(f"{m['id']}: moved from release {old.name} to {new.name} (a newer engine; should it not start there, "
+            f"it goes back to {old.name})")
+    else:
+        say(f"{m['id']}: moved from release {old.name} to {new.name} (the same engine; a newer server and web page)")
+    return {**m, "cfg": json.loads(out),
+            "moved": {"from": old.name, "to": new.name, "text": text, "engine": engine, "gone": gone}}
+
+
+def save_release_policy(m: dict, pin: bool) -> None:
+    """xpuway set ID release pin|follow: "release_pin" in the config's "xpuway" section; follow also forgets the
+    releases it failed on (release_skip), so its next start tries the newest again."""
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    xp = cfg.setdefault("xpuway", {})
+    if pin:
+        xp["release_pin"] = True
+    else:
+        xp.pop("release_pin", None)
+        xp.pop("release_skip", None)
+    path.write_text(json.dumps(cfg, indent=2))
+    m["cfg"] = cfg
+
+
+def release_back(m: dict, code, say=print) -> dict | None:
+    """After a moved config's server exited before it was ready on the new engine: the config as it was (its old
+    release), the new release written into its "release_skip" so the next starts do not try it again, and that try's
+    log kept beside the log as <log>.<release>.failed.  Returns the restored `m`, or None (nothing to go back to)."""
+    mv = m.get("moved") or {}
+    if not mv or mv.get("gone") or not mv.get("engine"):
+        return None
+    path = Path(m["path"])
+    cfg = json.loads(mv["text"])
+    xp = cfg.setdefault("xpuway", {})
+    skip = xp.get("release_skip") if isinstance(xp.get("release_skip"), dict) else {}
+    skip[mv["to"]] = f"exited with code {code} on {time.strftime('%Y-%m-%d %H:%M')}"
+    xp["release_skip"] = skip
+    out = json.dumps(cfg, indent=1) + "\n"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(out)
+    tmp.replace(path)
+    lp = log_path(m["id"])
+    try:
+        shutil.copyfile(lp, lp.with_name(f"{lp.name}.{mv['to']}.failed"))
+    except OSError:
+        pass
+    say(f"{m['id']}: it did not start on release {mv['to']} (code {code}; that log is kept as "
+        f"{lp.name}.{mv['to']}.failed): back on {mv['from']}, and {mv['to']} is not tried again for it")
+    return {k: v for k, v in m.items() if k != "moved"} | {"cfg": cfg}
 
 
 def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
@@ -876,17 +988,43 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
         try:
             proc = launch(m)
         except (OSError, KeyError) as e:
-            say(f"cannot start {m['id']}: {e}")
-            return False
+            back = release_back(m, "-", say)
+            if back is None:
+                say(f"cannot start {m['id']}: {e}")
+                return False
+            m = back
+            try:
+                proc = launch(m)
+            except (OSError, KeyError) as e2:
+                say(f"cannot start {m['id']}: {e2}")
+                return False
     finally:
         lock.close()
     if router_settings()["on"]:
         ensure_router(say)
-    if not wait:
+    # a move to another engine is watched to its end even when the caller does not wait: release_back needs to see
+    # whether the server comes up there
+    if not wait and not (m.get("moved") or {}).get("engine"):
         return True
     t0 = time.monotonic()
     while time.monotonic() - t0 < READY_TIMEOUT_S:
         if proc.poll() is not None:
+            back = release_back(m, proc.returncode, say)
+            if back is not None:
+                lock = _lock()
+                if lock is None:
+                    say(f"! another start or stop is under way: not starting {m['id']} again on its old release")
+                    return False
+                try:
+                    m = back
+                    proc = launch(m)
+                except (OSError, KeyError) as e:
+                    say(f"cannot start {m['id']}: {e}")
+                    return False
+                finally:
+                    lock.close()
+                t0 = time.monotonic()
+                continue
             say(f"{m['id']}: the server exited (code {proc.returncode}): see {log_path(m['id'])}")
             return False
         if loaded(port):
@@ -1977,14 +2115,15 @@ def geometry_mtp(rel: Path, native: str, pack: Path, say):
 
 def release_geometry(rel: Path) -> str:
     """The model shape a release's engine is compiled for: BUILDINFO's "geometry:" line (make_release.sh writes it for
-    a -DSTRATA_GEOMETRY build), else Flash-Next's, the default build."""
+    a -DSTRATA_GEOMETRY build), else its name's (install.sh's release_name: -qwen4 for Qwen4-35B-A3B; the only clue
+    once a release is gone), else Flash-Next's, the default build."""
     try:
         for line in (rel / "BUILDINFO").read_text().splitlines():
             if line.startswith("geometry:"):
                 return line.split(":", 1)[1].strip().split()[0]
     except (OSError, IndexError):
         pass
-    return "flash_next"
+    return "qwen4_35b_a3b" if rel.name.endswith("-qwen4") else "flash_next"
 
 
 def release_for(e: dict) -> Path | None:
@@ -4119,11 +4258,13 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "set":
         if len(argv) < 5 or argv[3] not in ("port", "alias", "access", "context", "concurrency", "gpus", "card",
-                                            "cards", "vision", "apikey", "images", "kv", "flags", "layout", "shared"):
+                                            "cards", "vision", "apikey", "images", "kv", "flags", "layout", "shared",
+                                            "release"):
             print("usage: xpuway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
                   "concurrency N | gpus N | card xpuN | cards xpu0,xpu2[,..] | vision off|images|video | "
                   "apikey on|off | images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | "
-                  "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]]|helper[:MiB] | shared on|off")
+                  "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]]|helper[:MiB] | shared on|off | "
+                  "release pin|follow")
             return 2
         m = next((m for m in models() if m["id"] == argv[2]), None)
         if m is None:
@@ -4187,6 +4328,14 @@ def main(argv: list[str]) -> int:
                 set_layout(m, kind, split_at=num if kind == "split" and num else None,
                            helper_mib=int(num) if kind == "helper" and num else None,
                            cards=keep if kind in ("split", "replicas") else None)
+            elif what == "release":
+                if val not in ("pin", "follow"):
+                    raise ValueError("release is pin or follow")
+                save_release_policy(m, pin=val == "pin")
+                new = newer_release(m["cfg"])
+                print(f"{m['id']}: release {release_of(m['cfg']).name}, " +
+                      ("pinned: it stays there" if val == "pin" else
+                       f"follows: moves to {new.name} at its next start" if new else "follows: it is on the newest"))
             elif what == "port":
                 save_settings(m, port=int(val))
             elif what == "alias":
