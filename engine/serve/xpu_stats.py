@@ -284,7 +284,7 @@ def layer_roles(config_path: str | None, first_pci: str | None, cards: list[str]
     def arg(flag):
         return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
     split, dev = arg("--layer-split"), arg("--split-device")
-    # XPUWay: a one-card config names its card (gpu_pci); without it the first card below would be taken for it
+    # XeWay: a one-card config names its card (gpu_pci); without it the first card below would be taken for it
     pin = str(cfg.get("gpu_pci") or "")
     if not first_pci and pin:
         first_pci = pin if pin.count(":") == 2 else f"0000:{pin}"
@@ -374,7 +374,7 @@ class Sampler:
             order = sorted(cards)
             roles = layer_roles(config_path, first_pci, order)
             # the processor's own graphics beside cards: shown only when it runs something of this server's (it
-            # serves nothing otherwise, and leaving it out keeps xpuN the Nth card, as Level Zero counts them)
+            # serves nothing otherwise, and leaving it out keeps xeN the Nth card, as Level Zero counts them)
             if any(not integrated(p) for p in order):
                 order = [p for p in order if not integrated(p) or p in roles]
             out = []
@@ -388,12 +388,12 @@ class Sampler:
                 "interval_s": 1, "cards": out, "history": hist}
 
 
-def xpuway_info(root) -> dict:
-    """XPUWay's name and version for the web pages (GET /api/xpuway), from the release's BUILDINFO
-    ("release:      xpuway-r5 (2026-11-26T10:31:07-05:00)", "engine says:  xestrata xe0.2.20-1"); a source tree has none."""
-    out = {"name": "XPUWay", "release": None, "version": None, "built": None, "engine": None}
-    # XPUWay's own version ("1.0.1"), which xpuway passes when it starts the server, over the release ("r12-qwen4")
-    own = (envvars.get("XPUWAY_VERSION") or "").strip() or None
+def xeway_info(root) -> dict:
+    """XeWay's name and version for the web pages (GET /api/xeway), from the release's BUILDINFO
+    ("release:      xeway-r5 (2026-11-26T10:31:07-05:00)", "engine says:  xestrata xe0.2.20-1"); a source tree has none."""
+    out = {"name": "XeWay", "release": None, "version": None, "built": None, "engine": None}
+    # XeWay's own version ("1.0.1"), which xeway passes when it starts the server, over the release ("r12-qwen4")
+    own = (envvars.get("XEWAY_VERSION") or envvars.get("XPUWAY_VERSION") or "").strip() or None   # (the name before 2026-12-07)
     try:
         with open(os.path.join(str(root), "BUILDINFO")) as f:
             text = f.read()
@@ -403,7 +403,7 @@ def xpuway_info(root) -> dict:
     m = re.search(r"^release:\s+(\S+)(?:\s+\(([^)]*)\))?", text, re.M)
     if m:
         out["release"], out["built"] = m.group(1), m.group(2)
-        out["version"] = m.group(1).removeprefix("xpuway-")
+        out["version"] = m.group(1).removeprefix("xeway-").removeprefix("xpuway-")   # (releases named before 2026-12-07)
     m = re.search(r"^engine says:\s+(?:\S+\s+)?(\S+)\s*$", text, re.M)
     if m:
         out["engine"] = m.group(1)

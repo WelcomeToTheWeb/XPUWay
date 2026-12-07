@@ -1,20 +1,20 @@
-"""One address for every running model: a small HTTP router in front of XPUWay's model servers.
+"""One address for every running model: a small HTTP router in front of XeWay's model servers.
 
 A request goes to the server whose model it names: the "model" field of its JSON body (OpenAI and Anthropic requests),
-matched against each server's model names and aliases (its /v1/models) and the name XPUWay shows for it (its label).
+matched against each server's model names and aliases (its /v1/models) and the name XeWay shows for it (its label).
 A request that names none (the web page's own traffic: its status, Monitor, About, pictures) goes to the model its
-X-XPUWay-Model header names (the Monitor reads every model's figures so), else to the one chosen in the page's picker
-(the cookie xpuway_model), else to the oldest running server.  A name no running server answers to goes there too, as
+X-XeWay-Model header names (the Monitor reads every model's figures so), else to the one chosen in the page's picker
+(the cookie xeway_model), else to the oldest running server.  A name no running server answers to goes there too, as
 a server on its own takes any name (clients keep the model id they saw first).  GET /v1/models lists every running
 model; GET /api/router lists them for the web page's picker.
 
-The benchmark (xpuway_bench.py) lives here too, as the router keeps running while a benchmark restarts the models:
+The benchmark (xeway_bench.py) lives here too, as the router keeps running while a benchmark restarts the models:
 GET /bench is its page, GET /api/bench/options and /api/bench/state what it shows, POST /api/bench/start|stop|remove
-run it.  Starting restarts models, so a POST must come from this machine (or the network after `xpuway bench lan on`)
-and carry the header X-XPUWay-Bench (a page of another site cannot send it without the router's leave).
+run it.  Starting restarts models, so a POST must come from this machine (or the network after `xeway bench lan on`)
+and carry the header X-XeWay-Bench (a page of another site cannot send it without the router's leave).
 
 It holds no key of its own: a request's Authorization goes to the server, which checks it as it does on its own port.
-Standard library only: it runs with the system's python3, as xpuway does."""
+Standard library only: it runs with the system's python3, as xeway does."""
 import http.client
 import http.server
 import json
@@ -24,8 +24,9 @@ import threading
 import time
 import urllib.parse
 
-COOKIE = "xpuway_model"
-HEADER = "X-XPUWay-Model"
+COOKIE = "xeway_model"
+HEADER = "X-XeWay-Model"
+OLD_HEADER = "X-XPUWay-Model"   # the web pages of releases built before the rename (2026-12-07)
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding",
        "upgrade", "host", "content-length"}
 REFRESH_S = 3.0              # how often the list of servers and their model names is read again
@@ -91,16 +92,17 @@ def cookie_model(header: str | None) -> str | None:
     return None
 
 
-BENCH_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xpuway_bench.html")
+BENCH_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeway_bench.html")
+SETTINGS_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeway_settings.html")
 LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
 
 def make_handler(table: Table, fetch_models, bench=None):
     """`fetch_models(port, auth)`: a server's /v1/models body (dict) with the client's Authorization, or None.
-    `bench`: xpuway_bench.Api (options, state, start, stop) with .lan() saying whether the network may start runs."""
+    `bench`: xeway_bench.Api (options, state, start, stop) with .lan() saying whether the network may start runs."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        server_version = "xpuway-router"
+        server_version = "xeway-router"
         protocol_version = "HTTP/1.0"        # a body runs to the end of the connection: streams pass as they come
 
         def log_message(self, fmt, *args):   # one line per request on the router's log is noise; errors only
@@ -123,7 +125,7 @@ def make_handler(table: Table, fetch_models, bench=None):
 
         def _pick(self, body: bytes) -> tuple[dict | None, str | None]:
             """The server for this request, and the name it asked for (None: the page's choice or the first)."""
-            asked = model_of(body, self.headers.get("Content-Type", "")) or self.headers.get(HEADER) or None
+            asked = model_of(body, self.headers.get("Content-Type", "")) or self.headers.get(HEADER) or self.headers.get(OLD_HEADER) or None
             if asked:
                 b = table.find(asked)
                 if b is not None:
@@ -150,6 +152,8 @@ def make_handler(table: Table, fetch_models, bench=None):
                 return self._models()
             if bench is not None and (path in ("/bench", "/bench/") or path.startswith("/api/bench/")):
                 return self._bench(path, body)
+            if bench is not None and (path in ("/settings", "/settings/") or path.startswith("/api/settings")):
+                return self._settings(path, body)
             b, asked = self._pick(body)
             if b is None:
                 log(f"{self.client_address[0]} {self.command} {self.path}: 503, no model server is running")
@@ -177,8 +181,8 @@ def make_handler(table: Table, fetch_models, bench=None):
                     ok, why = self._may_start()
                     if not ok:
                         return self._json(403, {"error": why})
-                    if not self.headers.get("X-XPUWay-Bench") or "json" not in (self.headers.get("Content-Type") or ""):
-                        return self._json(400, {"error": "a benchmark request needs JSON and the X-XPUWay-Bench header"})
+                    if not self.headers.get("X-XeWay-Bench") or "json" not in (self.headers.get("Content-Type") or ""):
+                        return self._json(400, {"error": "a benchmark request needs JSON and the X-XeWay-Bench header"})
                     req = json.loads(body or b"{}")
                     if not isinstance(req, dict):
                         return self._json(400, {"error": "a JSON object, please"})
@@ -187,8 +191,45 @@ def make_handler(table: Table, fetch_models, bench=None):
                         return self._json(200, {"id": bench.start(req)})
                     if path.endswith("/stop"):
                         return self._json(200, {"stopping": bench.stop(req.get("id"))})
-                    import xpuway_bench
-                    return self._json(200, {"removed": xpuway_bench.remove(str(req.get("id") or ""))})
+                    import xeway_bench
+                    return self._json(200, {"removed": xeway_bench.remove(str(req.get("id") or ""))})
+                return self._json(404, {"error": f"no {self.command} {path}"})
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            except OSError as e:
+                log(f"{self.client_address[0]} {self.command} {path}: {e}")
+                return self._json(500, {"error": str(e)})
+
+        def _settings(self, path: str, body: bytes) -> None:
+            """The web page /settings and its API: GET /api/settings (each model's settings), POST
+            /api/settings/apply {model, settings, restart} (JSON with the X-XeWay-Settings header, from this machine
+            or with the network allowed, as a benchmark's start)."""
+            try:
+                if self.command == "GET" and path in ("/settings", "/settings/"):
+                    with open(SETTINGS_PAGE, "rb") as fh:
+                        page = fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(page)
+                    return
+                ok, why = self._may_start()
+                if self.command == "GET" and path == "/api/settings":
+                    return self._json(200, {**bench.settings(), "may_change": ok,
+                                            "why_not": why.replace("a benchmark restarts models, so it is started",
+                                                                   "settings restart models, so they are changed")})
+                if self.command == "POST" and path == "/api/settings/apply":
+                    if not ok:
+                        return self._json(403, {"error": why})
+                    if not self.headers.get("X-XeWay-Settings") or "json" not in (self.headers.get("Content-Type") or ""):
+                        return self._json(400, {"error": "a settings change needs JSON and the X-XeWay-Settings header"})
+                    req = json.loads(body or b"{}")
+                    if not isinstance(req, dict):
+                        return self._json(400, {"error": "a JSON object, please"})
+                    log(f"{self.client_address[0]} changes the settings of {req.get('model')}: {req.get('settings')}")
+                    return self._json(200, bench.apply(req, say=lambda m: log(f"settings: {m}")))
                 return self._json(404, {"error": f"no {self.command} {path}"})
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
@@ -200,7 +241,7 @@ def make_handler(table: Table, fetch_models, bench=None):
             if self.client_address[0] in LOOPBACK or (hasattr(bench, "lan") and bench.lan()):
                 return True, ""
             return False, ("a benchmark restarts models, so it is started from the machine itself "
-                           "(or allow the network there: xpuway bench lan on)")
+                           "(or allow the network there: xeway bench lan on)")
 
         def _models(self) -> None:
             data, seen = [], set()

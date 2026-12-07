@@ -728,6 +728,7 @@ const std::vector<int>& gdn_chunk_forms(sycl::queue& q, int64_t h_k, int64_t h_v
     if (h_k == 16 && h_v == 48) return chunk_dev<16, 48>(q).forms;
     if (h_k == 16 && h_v == 32) return chunk_dev<16, 32>(q).forms;
     if (h_k == 16 && h_v == 16) return chunk_dev<16, 16>(q).forms;
+    if (h_k == 8 && h_v == 16) return chunk_dev<8, 16>(q).forms;   // one GPU's half of Qwen4-35B-A3B (tensor parallel)
     return kNone;
 }
 
@@ -736,6 +737,7 @@ bool gdn_chunk_run(sycl::queue& q, int form, int64_t h_k, int64_t h_v, float* st
     if (T <= 0) return false;
     if (h_k == 16 && h_v == 48) return run_shape<16, 48>(q, form, state, h, gate, beta, y, norm, T);
     if (h_k == 16 && h_v == 32) return run_shape<16, 32>(q, form, state, h, gate, beta, y, norm, T);
+    if (h_k == 8 && h_v == 16) return run_shape<8, 16>(q, form, state, h, gate, beta, y, norm, T);
     return run_shape<16, 16>(q, form, state, h, gate, beta, y, norm, T);
 }
 

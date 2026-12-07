@@ -226,7 +226,7 @@ bool row_layout(sycl::queue& q, void* stream, const void* weights, const void* x
     }) != 0;
 }
 
-// XPUWay: launch_row, or launch_row_fixed (unrolled, the same bits) for a window of one or two columns whose rows
+// XeWay: launch_row, or launch_row_fixed (unrolled, the same bits) for a window of one or two columns whose rows
 // take a whole number of steps of 2, 4, 8 or 16.  Measured on the B70 over Qwen4-35B-A3B's dense Q8_0 products of a
 // layer-split card (layers 20-39, k/v and the shared expert's gate/up as pairs): the window's products 1513 -> 1464 us
 // at one column, 1551 -> 1526 at two, mostly the small matrices (the 2048 x 512 pairs, the 64-row GDN gate), whose few

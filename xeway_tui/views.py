@@ -23,7 +23,7 @@ def sym(g, kind: str) -> str:
 def draw(app, cv) -> None:
     h, w = cv.h, cv.w
     if w < MIN_W or h < MIN_H:
-        msg = [f"XPUWay needs at least {MIN_W} x {MIN_H}", f"this terminal is {w} x {h}: make it bigger",
+        msg = [f"XeWay needs at least {MIN_W} x {MIN_H}", f"this terminal is {w} x {h}: make it bigger",
                "q quits"]
         for i, line in enumerate(msg):
             cv.put(h // 2 - 1 + i, max(0, (w - len(line)) // 2), line, "accent" if i == 0 else "mute")
@@ -50,7 +50,7 @@ def draw(app, cv) -> None:
 
 def header(app, cv) -> None:
     g, lv = app.g, app.live_view
-    x = cv.put(0, 0, " XPUWay ", "sel")
+    x = cv.put(0, 0, " XeWay ", "sel")
     x = cv.put(0, x + 1, app.version, "mute")
     crumb = app.crumb()
     if crumb:
@@ -68,8 +68,8 @@ def header(app, cv) -> None:
         for c in lv["cards"]:
             t, p = c.get("temp"), c.get("power")
             hot = isinstance(t, (int, float)) and t >= 90
-            bits.append((f"xpu{c.get('idx', '?')} {t:.0f}{g.deg}C {p:.0f} W" if isinstance(t, (int, float)) and
-                         isinstance(p, (int, float)) else f"xpu{c.get('idx', '?')}", "warn" if hot else "mute"))
+            bits.append((f"xe{c.get('idx', '?')} {t:.0f}{g.deg}C {p:.0f} W" if isinstance(t, (int, float)) and
+                         isinstance(p, (int, float)) else f"xe{c.get('idx', '?')}", "warn" if hot else "mute"))
     text = "  ".join(b for b, _ in bits)
     x = max(x + 2, cv.w - len(text) - 1)
     for b, st in bits:
@@ -230,7 +230,7 @@ def layout_words(X, p) -> str:
 
 
 def label_of(app, m, fallback=""):
-    """xpuway's model_label with this terminal's dot (ASCII terminals get "-")."""
+    """xeway's model_label with this terminal's dot (ASCII terminals get "-")."""
     label, tag = app.X.model_label(m, fallback)
     return label.replace(" · ", f" {app.g.dot} "), tag
 
@@ -246,7 +246,7 @@ def running(app, cv, top, bottom, x0, cw) -> None:
     heading(cv, y, x0, cw, "Servers", f"{len(snaps)}" if snaps else "")
     y += 1
     rt = lv.get("router") or {}
-    if rt.get("on"):          # one address for every model (xpuway router): its line, ✓ when it answers
+    if rt.get("on"):          # one address for every model (xeway router): its line, ✓ when it answers
         cv.segs(y, x0, [(f"{g.on if rt.get('running') else g.warn} ", "ok" if rt.get("running") else "warn"),
                         (rt.get("words", ""), "text"), ("   o", "key"), (" turns it off", "mute")], cw)
         y += 2
@@ -366,7 +366,7 @@ def xpu_panel(app, cv, y, x0, cw, bottom) -> None:
             if y + 1 > bottom:
                 return
             pci = c.get("pci", "?")
-            cv.segs(y, x0, [(f"xpu{c.get('idx', '?')}", "accent"), (f"  {c.get('name', '')}", "text"),
+            cv.segs(y, x0, [(f"xe{c.get('idx', '?')}", "accent"), (f"  {c.get('name', '')}", "text"),
                             (f"  {c.get('link_short', '')}", "warn" if c.get("link_below") else "mute"),
                             (f"  {', '.join(by.get(pci, [])) or 'free'}", "mute")], cw)
             busy, mt, mu = c.get("busy"), c.get("mem_total"), c.get("mem_used")
@@ -392,7 +392,7 @@ def xpu_panel(app, cv, y, x0, cw, bottom) -> None:
         if y > bottom:
             return
         pci = c.get("pci", "?")
-        cv.segs(y, x0, [(f"xpu{c.get('idx', '?')}", "accent"), (f"  {c.get('name', '')}", "text"),
+        cv.segs(y, x0, [(f"xe{c.get('idx', '?')}", "accent"), (f"  {c.get('name', '')}", "text"),
                         (f"  {pci}", "mute"), (f"  {c.get('link_short', '')}", "warn" if c.get("link_below") else "mute"),
                         (f"  {', '.join(by.get(pci, [])) or 'free'}", "text" if by.get(pci) else "mute")], cw)
         y += 1
@@ -699,7 +699,7 @@ def bench(app, cv, top, bottom, x0, cw) -> None:
     g, b = app.g, app.bench
     try:
         B = app.bench_mod()
-    except Exception as ex:                       # xpuway_bench.py missing beside xpuway
+    except Exception as ex:                       # xeway_bench.py missing beside xeway
         empty_state(cv, top, bottom, x0, cw, "The benchmark is not available", [str(ex)])
         return
     m = app.bench_model()
@@ -756,7 +756,7 @@ def bench(app, cv, top, bottom, x0, cw) -> None:
     js = app.bench_jobs()
     if not js:
         cv.put(y + 1, x0 + 2, "No results yet: pick a test and Start. Results are kept in "
-               "~/.local/state/xpuway/bench and show on the web page /bench too.", "mute", cw - 4)
+               "~/.local/state/xeway/bench and show on the web page /bench too.", "mute", cw - 4)
         return
     rows = []
     for j in js:
@@ -827,7 +827,7 @@ def bench_detail(app, cv, y, bottom, x0, cw, B, j) -> None:
     if y <= bottom and env:
         cards = sorted({c.get("name") or "?" for c in env.get("cards") or []})
         cv.put(y, x0, f"kernel {env.get('kernel', '?')}, {len(env.get('cards') or [])} x {', '.join(cards)}"
-               f", XPUWay {env.get('xpuway', '')}", "mute", cw)
+               f", XeWay {env.get('xeway', '')}", "mute", cw)
 
 
 def wizard_steps(app, cv, top, bottom, sb) -> None:
@@ -930,7 +930,11 @@ def wiz_rows(app, wz) -> list[dict]:
                                   "split": "One engine whose layers are split between the cards: for a model too big "
                                            "for one, or more context. The split point is set on Parameters.",
                                   "helper": "The model on the first card; the second keeps more of its experts (a "
-                                            "helper cache, size on Parameters) and is free for image jobs."}
+                                            "helper cache, size on Parameters) and is free for image jobs.",
+                                  "tensor": "Both cards run every layer, each half of it: one chat decodes faster "
+                                            "than on the split, prompts read slower, no pictures, and chats at once "
+                                            "decode without drafts. A card pair that cannot run it goes back to the "
+                                            "split."}
                          .get(opt.get("layout"), "One card leaves the others free for another model.")})
     elif step == "params":
         rc, rp = wz.recommend_now()

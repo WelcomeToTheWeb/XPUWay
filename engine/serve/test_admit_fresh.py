@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 XPUWay
+# SPDX-FileCopyrightText: 2026 XeWay
 # SPDX-License-Identifier: MIT
 """serve/test_admit_fresh.py - P3.4a STRATA_ADMIT_FRESH=1: a request waits for the control lines by the tokens the
 engine will read (its prompt less what a slot holds or the engine parked), not by its whole length (no process, no GPU).

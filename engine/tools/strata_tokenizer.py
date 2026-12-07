@@ -172,7 +172,7 @@ INKLING2_PATTERN = (
 # listed is refused: tokenizing it with another type's pattern gives plausible tokens the model was not trained on.
 PRE_TYPES = {
     "qwen35": (QWEN35_PATTERN, False, ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
-    # Qwen4 (XPUWay 2026-12-04): upstream llama.cpp (master, llama-vocab.cpp) maps "qwen4" to LLAMA_VOCAB_PRE_TYPE_QWEN35;
+    # Qwen4 (XeWay 2026-12-04): upstream llama.cpp (master, llama-vocab.cpp) maps "qwen4" to LLAMA_VOCAB_PRE_TYPE_QWEN35;
     # Qwen4-35B-A3B's vocabulary and merges are Flash-Next's, byte for byte
     "qwen4": (QWEN35_PATTERN, False, "llama.cpp master src/llama-vocab.cpp: tokenizer_pre \"qwen4\" -> QWEN35, 2026-12-04"),
     "qwen2": (QWEN2_PATTERN, False, "llama.cpp de7fa0a3 src/llama-vocab.cpp L389 (LLAMA_VOCAB_PRE_TYPE_QWEN2)"),
@@ -775,7 +775,7 @@ def extract(gguf_path, out_dir) -> dict:
     return write_bpe(Tokenizer.from_gguf(gguf_path), out, md.get("tokenizer.chat_template"))
 
 
-# XPUWay P4.1 (from the IntelAIWay release): Hy4-Flash packs whose chat template sets HYTK = ':opensource' name their
+# XeWay P4.1 (from the IntelAIWay release): Hy4-Flash packs whose chat template sets HYTK = ':opensource' name their
 # specials with that suffix (`</think:opensource>`, `<｜hy_start:opensource｜>`, 24 tokens), while the server's Hy4
 # support expects the bare names (HTTP 200 with `content` empty otherwise).  Same ids, bare names, the template's HYTK ''.
 _HY4_SUFFIX = ":opensource"

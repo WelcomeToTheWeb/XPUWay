@@ -573,6 +573,15 @@ Runtime& Runtime::at(int ordinal) {
 Runtime* Runtime::owner(const void* pointer) {
     if (!pointer) return nullptr;
     std::lock_guard<std::mutex> lock(g_runtimes_mutex);
+    // the current device's first: Level Zero reports a host allocation as known to every context, so the first
+    // runtime asked would otherwise own every pinned buffer - and its free would drain that device's queues, which
+    // another thread's GPU may be waiting on (the tensor-parallel layout's prompt paths, one per GPU and thread)
+    if (t_current >= 0 && (size_t) t_current < runtimes().size() && runtimes()[(size_t) t_current]) {
+        Runtime* cur = runtimes()[(size_t) t_current].get();
+        try {
+            if (sycl::get_pointer_type(pointer, cur->context_) != sycl::usm::alloc::unknown) return cur;
+        } catch (const std::exception&) {}
+    }
     for (auto& r : runtimes()) {
         if (!r) continue;
         // ROCm (RX 9060 XT) sometimes refuses the query (UR_RESULT_ERROR_UNKNOWN) with a large streamed KV host

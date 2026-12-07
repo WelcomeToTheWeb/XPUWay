@@ -96,13 +96,13 @@ class ChatTemplate:
         # GLM's templates (GLM-5.3-Flash): a call is `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
         # </tool_call>`, read through GlmCallRewriter; the thinking always opened, its effort low, high or max
         # XeMaya: DeepSeek-V4.1's templates: a call is a `<｜DSML｜ calls>` block, read through serve/dsml.py
-        # XPUWay: Hy4-flash's template builds its tags as '<arg_key{}>'.format(HYTK), so the literal tag is not in it
+        # XeWay: Hy4-flash's template builds its tags as '<arg_key{}>'.format(HYTK), so the literal tag is not in it
         glm = re.search(r"<arg_key(?:\{\})?>", self.source) is not None
         self.call_form = "glm" if glm else "dsml" if "｜DSML｜" in self.source else "qwen"
         # XeMaya: Hy4-flash's templates (hy_start / hy_middle turns): its `</think>` is one special token written
         # straight before the answer or a call, no line break, so #537's quoted-tag rule does not apply to it
         self.think_end_glued = "hy_start_token" in self.source
-        # XPUWay: GLM-5.3-Flash's thinking efforts (low/high/max, its always-open <think>); Hy4-flash writes GLM's
+        # XeWay: GLM-5.3-Flash's thinking efforts (low/high/max, its always-open <think>); Hy4-flash writes GLM's
         # calls but keeps its own efforts (no_think/high/max, read from the template's reasoning_effort as before)
         self.glm_thinking = self.call_form == "glm" and not self.think_end_glued
         # Inkling-2-Mini's template: its replies are channel tokens (serve/inkling_dialect.py reads them), its calls'
@@ -157,7 +157,7 @@ class ChatTemplate:
             effort = kwargs.get("reasoning_effort")
             kwargs = {**kwargs, "reasoning_effort": {"low": "low", "medium": "high", "high": "high"}.get(str(effort))}
         elif self.think_end_glued and ("reasoning_effort" in kwargs or kwargs.get("enable_thinking") is False):
-            # XPUWay: Hy4-flash's template takes no_think, high and max only (it raises on any other name, None too:
+            # XeWay: Hy4-flash's template takes no_think, high and max only (it raises on any other name, None too:
             # left out, it uses its own default, high), and has no enable_thinking: thinking off is its no_think
             effort = "no_think" if kwargs.get("enable_thinking") is False else kwargs.pop("reasoning_effort")
             if effort is not None:

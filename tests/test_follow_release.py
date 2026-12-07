@@ -13,9 +13,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.argv = ["xpuway"]
-_loader = importlib.machinery.SourceFileLoader("xpuway_cli", str(ROOT / "xpuway"))
-_spec = importlib.util.spec_from_loader("xpuway_cli", _loader)
+sys.argv = ["xeway"]
+_loader = importlib.machinery.SourceFileLoader("xeway_cli", str(ROOT / "xeway"))
+_spec = importlib.util.spec_from_loader("xeway_cli", _loader)
 X = importlib.util.module_from_spec(_spec)
 _loader.exec_module(X)
 
@@ -56,7 +56,7 @@ class FollowRelease(unittest.TestCase):
         if args:
             c["args"] = args
         if xp:
-            c["xpuway"] = xp
+            c["xeway"] = xp
         p = self.root / "configs" / "m.json"
         p.parent.mkdir(exist_ok=True)
         p.write_text(json.dumps(c))
@@ -123,7 +123,7 @@ class FollowRelease(unittest.TestCase):
             b = X.release_back(m, 134, say=said.append)
             on_disk = json.loads(m["path"].read_text())
             self.assertEqual(on_disk["exe"], str(old / "engine/strata"))
-            self.assertIn("134", on_disk["xpuway"]["release_skip"]["r15"])
+            self.assertIn("134", on_disk["xeway"]["release_skip"]["r15"])
             self.assertEqual(b["cfg"]["exe"], str(old / "engine/strata"))
             self.assertNotIn("moved", b)
             self.assertIn("boom", (self.root / "state" / (X.log_path("m").name + ".r15.failed")).read_text())
@@ -171,7 +171,7 @@ class FollowRelease(unittest.TestCase):
             said = []
             self.assertTrue(X.start(m0, say=said.append))
             self.assertEqual([Path(e).parent.parent.name for e in launched], ["r15", "r9"])
-            self.assertIn("r15", json.loads(m0["path"].read_text())["xpuway"]["release_skip"])
+            self.assertIn("r15", json.loads(m0["path"].read_text())["xeway"]["release_skip"])
             self.assertTrue(any("back on r9" in s for s in said))
         finally:
             for k, v in saved.items():
@@ -196,17 +196,17 @@ class FollowRelease(unittest.TestCase):
         self.assertIsNone(X.newer_release(self.cfg(new)["cfg"]))
 
     def test_gone_release_moves_to_newest_of_its_shape(self):
-        # a deb/rpm upgrade replaced xpuway-1.0.3-qwen4 by 1.0.4's: the config follows, its engine differs or not
-        old = self.root / "release" / "xpuway-1.0.3-qwen4"
-        self.rel("xpuway-1.0.4", engine=b"F")
-        q = self.rel("xpuway-1.0.4-qwen4", engine=b"Q", geometry="qwen4_35b_a3b")
+        # a deb/rpm upgrade replaced xeway-1.0.3-qwen4 by 1.0.4's: the config follows, its engine differs or not
+        old = self.root / "release" / "xeway-1.0.3-qwen4"
+        self.rel("xeway-1.0.4", engine=b"F")
+        q = self.rel("xeway-1.0.4-qwen4", engine=b"Q", geometry="qwen4_35b_a3b")
         said = []
         m = X.follow_release(self.cfg(old), say=said.append)
         self.assertEqual(m["cfg"]["exe"], str(q / "engine/strata"))
         self.assertIn("no longer installed", said[0])
         self.assertIsNone(X.newer_release(self.cfg(old, release_pin=True)["cfg"]))
-        f = self.root / "release" / "xpuway-1.0.3"
-        self.assertEqual(X.newer_release(self.cfg(f)["cfg"]), self.root / "release" / "xpuway-1.0.4")
+        f = self.root / "release" / "xeway-1.0.3"
+        self.assertEqual(X.newer_release(self.cfg(f)["cfg"]), self.root / "release" / "xeway-1.0.4")
 
 
 if __name__ == "__main__":

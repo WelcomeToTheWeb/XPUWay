@@ -101,13 +101,13 @@ class MonitorLinks(unittest.TestCase):
     def test_chat_settings_link_to_api_monitor(self):
         web = Path(__file__).parent / "web"
         html = (web / "index.html").read_text(encoding="utf-8")
-        self.assertIn('<a href="#monitor/requests" data-i18n="about.monitorLink">', html)   # XPUWay: in the Monitor tab
+        self.assertIn('<a href="#monitor/requests" data-i18n="about.monitorLink">', html)   # XeWay: in the Monitor tab
         for code in ("en", "ja", "de", "es", "fr", "ko", "pt", "ru", "zh"):
             catalog = json.loads((web / "locales" / f"{code}.json").read_text(encoding="utf-8"))
             self.assertIn("about.monitorLink", catalog, code)
 
     def test_api_monitor_opens_the_monitor_tab(self):
-        # XPUWay: the request monitor is the Monitor tab's Requests part; its old address opens it there
+        # XeWay: the request monitor is the Monitor tab's Requests part; its old address opens it there
         html = (Path(__file__).parent / "web" / "monitor.html").read_text(encoding="utf-8")
         self.assertIn('location.replace("./#monitor/requests")', html)
         self.assertIn('url=./#monitor/requests', html)

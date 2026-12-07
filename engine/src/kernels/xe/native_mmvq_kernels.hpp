@@ -616,7 +616,7 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
     });
 }
 
-// XPUWay: launch_row with the row's step count fixed at compile time (STEPS, every lane taking a block at every step),
+// XeWay: launch_row with the row's step count fixed at compile time (STEPS, every lane taking a block at every step),
 // so the loop unrolls and a lane's loads for all its steps can be in flight together instead of one step's latency
 // after another.  The same loads, products and adds in the same order: launch_row's bits (byte-compared on the B70
 // for every Qwen4-35B-A3B dense Q8_0 shape and pair, 1 to 8 columns).

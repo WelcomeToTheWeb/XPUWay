@@ -370,7 +370,7 @@ sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int 
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) nb * SPLIT_T}, {1, (size_t) SPLIT_T}),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), j = (int) it.get_group(1), tid = (int) it.get_local_id(1);
-            // XPUWay: a batch window's rows each with its own parameters (sample_token_rows; a row whose
+            // XeWay: a batch window's rows each with its own parameters (sample_token_rows; a row whose
             // penalty_last_n is negative keeps the window's argmax: nothing to list); its masks are its own (row 0)
             const SamplerParams pp = rows ? rows[t] : pp_all;
             if (rows && pp.penalty_last_n < 0) return;
@@ -511,7 +511,7 @@ void* split_scratch(sycl::queue& q, size_t bytes) {
     return sc.p;
 }
 
-// XPUWay: sample_token_rows' lists, its own and one per device: a prompt read beside the batch (the shared pass)
+// XeWay: sample_token_rows' lists, its own and one per device: a prompt read beside the batch (the shared pass)
 // samples its first token with sample_tokens on another thread while a batch window samples its rows
 void* rows_scratch(sycl::queue& q, size_t bytes) {
     static std::mutex mu;
@@ -598,7 +598,7 @@ void sample_token_rows(const float* logits, int n_tokens, int n_vocab, const int
                        const SamplerParams* params, int* out, void* stream, int k_max) {
     if (n_tokens <= 0 || n_vocab <= 0) return;
     auto& q = core::Runtime::get().stream(stream);
-    // XPUWay: the split path (sample_tokens'), each row with its own parameters: k_max is the largest top_k of the rows
+    // XeWay: the split path (sample_tokens'), each row with its own parameters: k_max is the largest top_k of the rows
     // (0: not known - the one-group kernel).  Each row's list is the first k_max of its row, so its own first top_k.
     // STRATA_OLD_SAMPLER=1: the one-group kernel (A/B and reference)
     static const bool old_rows = strata::env_get("OLD_SAMPLER") != nullptr;

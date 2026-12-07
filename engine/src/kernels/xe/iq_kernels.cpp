@@ -1510,7 +1510,7 @@ template<int TD, int LPR>
 sycl::event launch_native_down_grid(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                     const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                     const block_q8_1* hq, NativeExpertLayout L, float* out) {
-    // XPUWay: upstream's launch_native_down (its fixed-point sums, NVFP4's tail scale) with the codebook copied into
+    // XeWay: upstream's launch_native_down (its fixed-point sums, NVFP4's tail scale) with the codebook copied into
     // local memory first.  XeMaya's version passed the codebook where upstream's seg_dot_multi now takes `fx`, so the
     // kernel read its grid from address 0 (the R4 GPU fault).
     using GT = typename GridOf<TD>::T;

@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
-# XPUWay's packaged installer (it runs from the unpacked xpuway-VERSION-linux-x86_64.run; build_package.sh makes it).
+# XeWay's packaged installer (it runs from the unpacked xeway-VERSION-linux-x86_64.run; build_package.sh makes it).
 # One installer for Linux on its own and for Linux inside Windows' WSL2: the engines come prebuilt, nothing compiles.
 #
-#   sh xpuway-VERSION-linux-x86_64.run              check this machine, install or upgrade, link the xpuway command
-#   sh xpuway-...run --deps                         also install missing system packages (apt; asks for sudo)
-#   sh xpuway-...run --check                        only check this machine; change nothing
-#   sh xpuway-...run --prefix DIR                   install into DIR (default ~/.local/share/xpuway)
-#   sh xpuway-...run --router                       also turn on the router: one address for every model, on the
+#   sh xeway-VERSION-linux-x86_64.run              check this machine, install or upgrade, link the xeway command
+#   sh xeway-...run --deps                         also install missing system packages (apt; asks for sudo)
+#   sh xeway-...run --check                        only check this machine; change nothing
+#   sh xeway-...run --prefix DIR                   install into DIR (default ~/.local/share/xeway)
+#   sh xeway-...run --router                       also turn on the router: one address for every model, on the
 #                                                   network (Windows reaches it at http://localhost:32123)
-#   sh xpuway-...run --uninstall [--purge]          remove the program and the link (--purge: also your configs and
+#   sh xeway-...run --uninstall [--purge]          remove the program and the link (--purge: also your configs and
 #                                                   presets; downloaded models in ~/.local/share/xestrata always stay)
-#   sh xpuway-...run --yes                          answer yes to the questions (for scripts: the Windows installer)
+#   sh xeway-...run --yes                          answer yes to the questions (for scripts: the Windows installer)
 #
 # An upgrade keeps configs/ and presets/ and every release already installed (a model keeps running the engine it
-# was set up with until xpuway moves it on); it replaces the program files and adds the new releases.
+# was set up with until xeway moves it on); it replaces the program files and adds the new releases.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"      # the unpacked package
 VERSION="$(cat "$SRC/VERSION")"
-PREFIX="${XPUWAY_PREFIX:-$HOME/.local/share/xpuway}"
+PREFIX="${XEWAY_PREFIX:-${XPUWAY_PREFIX:-$HOME/.local/share/xeway}}"   # (XPUWAY_PREFIX: the name before 2026-12-07)
+OLD_PREFIX="$HOME/.local/share/xpuway"                                 # where XPUWay installed by default
 BIN="$HOME/.local/bin"
 DO_CHECK_ONLY=0 DEPS=0 ROUTER=0 UNINSTALL=0 PURGE=0 YES=0
 
@@ -48,22 +49,22 @@ done
 # Uninstall
 # ---------------------------------------------------------------------------------------------------------------------
 if [ "$UNINSTALL" -eq 1 ]; then
-    if ! { [ -f "$PREFIX/VERSION" ] && [ -f "$PREFIX/xpuway" ]; }; then
+    if ! { [ -f "$PREFIX/VERSION" ] && [ -f "$PREFIX/xeway" ]; }; then
         # only configs and presets left from an earlier uninstall: --purge removes those
         if [ "$PURGE" -eq 1 ] && [ -d "$PREFIX/configs" ] && [ -z "$(ls -A "$PREFIX" | grep -vxE 'configs|presets')" ]; then
             ask "Delete your configs and presets in $PREFIX?" || die "left as it is"
             rm -rf "$PREFIX"; ok "removed $PREFIX"; exit 0
         fi
-        die "no XPUWay installed in $PREFIX (--prefix DIR?)"
+        die "no XeWay installed in $PREFIX (--prefix DIR?)"
     fi
-    say "Removing XPUWay $(cat "$PREFIX/VERSION") from $PREFIX"
-    # only what THIS install runs: `xpuway stop` alone stops every model server on the machine (another checkout's
+    say "Removing XeWay $(cat "$PREFIX/VERSION") from $PREFIX"
+    # only what THIS install runs: `xeway stop` alone stops every model server on the machine (another checkout's
     # too), so the servers whose config is in $PREFIX/configs, and the router if it runs from $PREFIX
     python3 - "$PREFIX" <<'PY' || true
 import importlib.machinery, importlib.util, os, sys
 prefix = os.path.realpath(sys.argv[1])
-loader = importlib.machinery.SourceFileLoader("xpuway_cli", os.path.join(prefix, "xpuway"))
-spec = importlib.util.spec_from_loader("xpuway_cli", loader)
+loader = importlib.machinery.SourceFileLoader("xeway_cli", os.path.join(prefix, "xeway"))
+spec = importlib.util.spec_from_loader("xeway_cli", loader)
 X = importlib.util.module_from_spec(spec)
 loader.exec_module(X)
 for sv in X.servers():
@@ -75,10 +76,11 @@ if r is not None:
         argv = open(f"/proc/{r['pid'] if isinstance(r, dict) else r}/cmdline", "rb").read().split(b"\0")
     except OSError:
         argv = []
-    if any(os.path.realpath(a.decode(errors="replace")) == os.path.join(prefix, "xpuway") for a in argv if a):
+    if any(os.path.realpath(a.decode(errors="replace")) == os.path.join(prefix, "xeway") for a in argv if a):
         X.stop_router(say=lambda m: print("  " + m))
 PY
-    if [ -L "$BIN/xpuway" ] && [ "$(readlink "$BIN/xpuway")" = "$PREFIX/xpuway" ]; then rm -f "$BIN/xpuway"; ok "removed $BIN/xpuway"; fi
+    if [ -L "$BIN/xeway" ] && [ "$(readlink "$BIN/xeway")" = "$PREFIX/xeway" ]; then rm -f "$BIN/xeway"; ok "removed $BIN/xeway"; fi
+    if [ -L "$BIN/xpuway" ] && [ "$(readlink "$BIN/xpuway")" = "$PREFIX/xeway" ]; then rm -f "$BIN/xpuway"; ok "removed $BIN/xpuway"; fi
     if [ "$PURGE" -eq 1 ]; then
         ask "Delete $PREFIX entirely, your configs and presets too?" || die "left as it is"
         rm -rf "$PREFIX"
@@ -96,7 +98,7 @@ PY
     exit 0
 fi
 
-echo "XPUWay $VERSION installer"
+echo "XeWay $VERSION installer"
 
 # ---------------------------------------------------------------------------------------------------------------------
 # 1. Checks: the same for native Linux and WSL2, except how the GPU is reached
@@ -169,20 +171,26 @@ if [ "${#PKGS[@]}" -gt 0 ]; then
 fi
 
 if [ "$FAIL" -ne 0 ]; then die "fix the items marked 'miss' above, then run the installer again"; fi
-if [ "$DO_CHECK_ONLY" -eq 1 ]; then say "This machine can run XPUWay (the GPUs themselves are checked after installing)"; exit 0; fi
+if [ "$DO_CHECK_ONLY" -eq 1 ]; then say "This machine can run XeWay (the GPUs themselves are checked after installing)"; exit 0; fi
 
 # ---------------------------------------------------------------------------------------------------------------------
 # 2. Install or upgrade into PREFIX
 # ---------------------------------------------------------------------------------------------------------------------
+# XPUWay's install (the name before 2026-12-07) moves to XeWay's folder, configs and releases with it; a link keeps the
+# old folder's paths (the configs name their engines by absolute path) working
+if [ "$PREFIX" = "$HOME/.local/share/xeway" ] && [ ! -e "$PREFIX" ] && [ ! -L "$OLD_PREFIX" ] && [ -f "$OLD_PREFIX/VERSION" ]; then
+    mv "$OLD_PREFIX" "$PREFIX" && ln -s "$PREFIX" "$OLD_PREFIX"
+    ok "$OLD_PREFIX moved to $PREFIX (the old path links there)"
+fi
 OLD=""
 [ -f "$PREFIX/VERSION" ] && OLD="$(cat "$PREFIX/VERSION")"
-if [ -n "$OLD" ]; then say "Upgrading XPUWay $OLD to $VERSION in $PREFIX (configs, presets and releases stay)"
-else say "Installing XPUWay $VERSION into $PREFIX"; fi
+if [ -n "$OLD" ]; then say "Upgrading XeWay $OLD to $VERSION in $PREFIX (configs, presets and releases stay)"
+else say "Installing XeWay $VERSION into $PREFIX"; fi
 if [ -e "$PREFIX" ] && [ -z "$OLD" ] && [ -n "$(ls -A "$PREFIX" 2>/dev/null)" ]; then
-    die "$PREFIX holds something that is not XPUWay: choose another folder with --prefix"
+    die "$PREFIX holds something that is not XeWay: choose another folder with --prefix"
 fi
 mkdir -p "$PREFIX"
-if [ -n "$OLD" ] && [ -x "$PREFIX/xpuway" ] && "$PREFIX/xpuway" status 2>/dev/null | grep -q 'server pid'; then
+if [ -n "$OLD" ] && [ -x "$PREFIX/xeway" ] && "$PREFIX/xeway" status 2>/dev/null | grep -q 'server pid'; then
     warn "models are running: they keep running on the old program until they are restarted"
 fi
 
@@ -195,7 +203,7 @@ if [ -f "$PREFIX/.installed-files" ]; then
 fi
 ( cd "$SRC" && tar -cf - --files-from="$NEWLIST" ) | ( cd "$PREFIX" && tar -xf - )
 cp "$NEWLIST" "$PREFIX/.installed-files"
-chmod +x "$PREFIX/xpuway" "$PREFIX/install.sh" 2>/dev/null || true
+chmod +x "$PREFIX/xeway" "$PREFIX/install.sh" 2>/dev/null || true
 mkdir -p "$PREFIX/configs" "$PREFIX/presets" "$PREFIX/release"
 ok "program files ($(wc -l < "$NEWLIST") files)"
 
@@ -253,7 +261,7 @@ if [ "$NGPU" -eq 0 ]; then
     else
         echo "    Check that the card's driver (xe) is loaded and that you are in the render group (log out and in)."
     fi
-    warn "XPUWay is installed, but no model can start until the engine sees a GPU"
+    warn "XeWay is installed, but no model can start until the engine sees a GPU"
 else
     ok "$NGPU Intel GPU(s) ready"
 fi
@@ -262,23 +270,25 @@ fi
 # 4. The command, the router, what next
 # ---------------------------------------------------------------------------------------------------------------------
 mkdir -p "$BIN"
-if [ -e "$BIN/xpuway" ] && [ ! -L "$BIN/xpuway" ]; then die "$BIN/xpuway exists and is not a link: move it away first"; fi
-ln -sfn "$PREFIX/xpuway" "$BIN/xpuway"
-ok "$BIN/xpuway -> $PREFIX/xpuway"
+if [ -e "$BIN/xeway" ] && [ ! -L "$BIN/xeway" ]; then die "$BIN/xeway exists and is not a link: move it away first"; fi
+ln -sfn "$PREFIX/xeway" "$BIN/xeway"
+ok "$BIN/xeway -> $PREFIX/xeway"
+# the command's name before the rename (2026-12-07), for scripts and habits that still call it
+if [ ! -e "$BIN/xpuway" ] || [ -L "$BIN/xpuway" ]; then ln -sfn "$PREFIX/xeway" "$BIN/xpuway"; fi
 case ":$PATH:" in
     *":$BIN:"*) ;;
     *) warn "$BIN is not on your PATH yet: open a new terminal (Ubuntu adds it at login), or add to ~/.bashrc:"
        echo "      export PATH=\"$BIN:\$PATH\"" ;;
 esac
 if [ "$ROUTER" -eq 1 ]; then
-    "$PREFIX/xpuway" router on 32123 network >/dev/null && ok "router on: every model at http://localhost:32123 (it starts with the first model)"
+    "$PREFIX/xeway" router on 32123 network >/dev/null && ok "router on: every model at http://localhost:32123 (it starts with the first model)"
 fi
 
 echo
-echo "XPUWay $VERSION is installed. Next:"
-echo "    xpuway              the terminal UI: press n for a new setup (it picks, downloads and starts a model)"
-echo "    xpuway families     the model families it runs (MODELS.md)"
-echo "    xpuway bench        benchmark a model on your cards (also the TUI's section 6)"
+echo "XeWay $VERSION is installed. Next:"
+echo "    xeway              the terminal UI: press n for a new setup (it picks, downloads and starts a model)"
+echo "    xeway families     the model families it runs (MODELS.md)"
+echo "    xeway bench        benchmark a model on your cards (also the TUI's section 6)"
 if [ $WSL -eq 1 ]; then
     echo "From Windows, once a model runs: the chat at http://localhost:32123 (router on) or the model's own port;"
     echo "keep models inside WSL (~/.local/share/xestrata), not under /mnt/c: Windows' drives are much slower here."

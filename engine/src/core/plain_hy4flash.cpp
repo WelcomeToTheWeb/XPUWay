@@ -418,7 +418,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
         if (b.heads <= 0 || b.heads > HM) { err = "plain model: the MTP block's heads"; return false; }
         if (!load_hblock(*mm, L, b, err, true)) return false;
         n_snap_ = opt_.spec - 1;
-        n_mtp_ = n_snap_;   // (XPUWay: upstream's drafts() reads n_mtp_, XeMaya's read n_snap_)
+        n_mtp_ = n_snap_;   // (XeWay: upstream's drafts() reads n_mtp_, XeMaya's read n_snap_)
     }
 
     // the per-sequence state: a sliding-window layer's ring, a sparse layer's cells, indexer rows and pools

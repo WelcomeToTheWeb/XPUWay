@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """The README's TUI screenshots: the real TUI on this machine's servers, drawn on a Canvas and rendered to PNG in the
 TUI's own 256-colour theme.  Nothing it presses changes anything (the setup stops at step 5).  Two chats go to the
-router (:32123, model WebAI-Max, or XPUWAY_SHOT_MODEL) so the Running screen shows a model at work.
+router (:32123, model WebAI-Max, or XEWAY_SHOT_MODEL) so the Running screen shows a model at work.
 
     python3 tools/screenshots/tui_shot.py [OUTDIR]      (default docs/screenshots)"""
 import importlib.machinery, importlib.util, os, sys, time
 from pathlib import Path
 X_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(X_DIR))
-loader = importlib.machinery.SourceFileLoader("xpuway", str(X_DIR / "xpuway"))
-spec = importlib.util.spec_from_loader("xpuway", loader)
-X = importlib.util.module_from_spec(spec); sys.modules["xpuway"] = X; loader.exec_module(X)
-from xpuway_tui import app as A, views as V
-from xpuway_tui.canvas import Canvas
-from xpuway_tui.theme import Glyphs
+loader = importlib.machinery.SourceFileLoader("xeway", str(X_DIR / "xeway"))
+spec = importlib.util.spec_from_loader("xeway", loader)
+X = importlib.util.module_from_spec(spec); sys.modules["xeway"] = X; loader.exec_module(X)
+from xeway_tui import app as A, views as V
+from xeway_tui.canvas import Canvas
+from xeway_tui.theme import Glyphs
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 132, 38
@@ -83,7 +83,7 @@ def busy(n_chats=2, tokens=3000):
     """Chats through the router while the Running screen is taken, so it shows a model at work."""
     import json, threading, urllib.request
     def one(i):
-        body = {"model": os.environ.get("XPUWAY_SHOT_MODEL", "WebAI-Max"), "max_tokens": tokens, "temperature": 0.7,
+        body = {"model": os.environ.get("XEWAY_SHOT_MODEL", "WebAI-Max"), "max_tokens": tokens, "temperature": 0.7,
                 "messages": [{"role": "user", "content": ["Write a long, detailed guide to brewing coffee at home.",
                                                          "Explain in depth how GPUs run neural networks."][i % 2]}]}
         try:

@@ -1,6 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors */
 /* SPDX-License-Identifier: LGPL-3.0-or-later */
-/* XPUWay's theme over the shared tokens (tokens.css), the terminal UI's look: graphite with one electric-blue accent
+/* XeWay's theme over the shared tokens (tokens.css), the terminal UI's look: graphite with one electric-blue accent
    (#0087ff, the TUI's colour 33). Green, amber and red only ever mean a status. Loaded after tokens.css and app.css on
    every page. On a wide screen the header becomes a side rail, as the TUI's sidebar: the name, the views, and what runs
    at its foot. */

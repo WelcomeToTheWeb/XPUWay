@@ -3,7 +3,7 @@
 // include/strata/core/geometries/qwen4_35b_a3b.hpp - Qwen4-35B-A3B (qwen4exp, 2026-12-03).
 // From unsloth/Qwen4-35B-A3B-GGUF's header (and Qwen/Qwen4-35B-A3B's config.json): the Flash-Next layer design at a
 // smaller size.  block_count is 41 there: 40 trunk layers and the MTP layer (nextn_predict_layers = 1).
-// Build with -DSTRATA_GEOMETRY=qwen4_35b_a3b (plan/QWEN4.md in XPUWay).
+// Build with -DSTRATA_GEOMETRY=qwen4_35b_a3b (plan/QWEN4.md in XeWay).
 #pragma once
 
 namespace strata::core {

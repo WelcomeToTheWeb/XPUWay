@@ -40,7 +40,7 @@ class HybridPlan(unittest.TestCase):
         args = server.engine_args(self.cfg)
         self.assertEqual(args[:2], ["--native", "m.gguf"])
         want = ["--segment-last", "45", "--remote-segment", "10.0.0.7:7411", "--segment-wire", "f16"]
-        # (XPUWay: 0.2.20's engine_args adds its own options after the config's, so the run is found, not taken last)
+        # (XeWay: 0.2.20's engine_args adds its own options after the config's, so the run is found, not taken last)
         self.assertTrue(any(args[i:i + len(want)] == want for i in range(len(args))), args)
         self.assertNotIn("s3cret", args)
         self.assertEqual(os.environ["XEMAYA_SEGMENT_TOKEN"], "s3cret")

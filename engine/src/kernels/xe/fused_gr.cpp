@@ -77,7 +77,7 @@ inline float sigmoidf_(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 // Upstream's latency-hidden norm and up kernels (aaa323fe: gfx906's, which upstream runs on sm_70 too; V100-SXM2: 50.9
 // -> 46.7 us a read at T 1, hc-read0's up 1.08 -> 0.96 ms a window, bitwise), on every GPU: Qwen3.8-Flash-Next's
 // decode on the RTX 4070 23.75 -> 24.8 tok/s, on the B70 and the RX 9060 XT the same (2026-11-07), the same tokens.
-// XPUWay: off by default (STRATA_GR_FAST=1 on): on the B70 gr_up_fast is about twice as slow as the default up kernel
+// XeWay: off by default (STRATA_GR_FAST=1 on): on the B70 gr_up_fast is about twice as slow as the default up kernel
 // with the same bits - hc_q8_bench HCB_BF16=1, the read (norm + down + up) T 1 17.5 -> 31.2 us, T 4 21.4 -> 49.5, T 8
 // 35.0 -> 90.9 (2026-12-06; prod runs the BF16 read in the MTP pass).  The switch only picks the up kernel.
 bool gr_fast(sycl::queue&) {
@@ -301,7 +301,7 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
     });
 }
 
-// XPUWay: gr_up_q8 with 8 lanes a row (gr_up_fast's layout) instead of a sub-group walking 16 rows one after another;
+// XeWay: gr_up_q8 with 8 lanes a row (gr_up_fast's layout) instead of a sub-group walking 16 rows one after another;
 // on by default for T <= 7, STRATA_GR_UP_Q8_FAST=0 the default kernel.  Lane j of a row's 8 computes the default
 // kernel's lanes j, j + 8, j + 16 and j + 24 (each its own fma chain over its two steps of 4 values, as the default
 // lane does) and adds them as the xor tree's stages 16 and 8 do - (a_j + a_j+16) + (a_j+8 + a_j+24).  The 8 sums go

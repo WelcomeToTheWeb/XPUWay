@@ -2126,7 +2126,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
                 : !b.int8 || (tier_whole_ && b.int8_below != INT64_MAX && (int64_t) TK >= b.int8_below * (int64_t) E);
     const uint64_t f16 = b.f16 ? 1 : 0;
     // (XeMaya: Hy4-flash's gu and parts lie in its attention's regions, below: the FFN comes after the attention;
-    // NE its experts' width.  XPUWay: hh for every model - upstream's SwiGLU then quantize, the fused kernel is gone)
+    // NE its experts' width.  XeWay: hh for every model - upstream's SwiGLU then quantize, the fused kernel is gone)
     take(b.xs16, f16 * TK * NE * 2); take(b.gu, gen * TK * 2 * FF * 4); take(b.hh, TK * FF * 4);
     take(b.h16, f16 * TK * FF * 2);
     take(b.dm, f16 * TK * NE * 4); take(b.parts, gen * TK * NE * 4); take(b.moe_out, U * N * 4);
@@ -2693,7 +2693,7 @@ bool PlainModel::open_experts(std::string& err) {
                      (long long) filled);
     // XeMaya: a stage whose tier has a slot for every expert of its layers, and whose prompt buffers stand beside the
     // tier, holds every expert from the load on; its decode windows plan the experts on the GPU from the router's ids
-    // and a table of the slots (MoeWindow::direct): one graph a window.  XPUWay: for XeMaya's model paths only
+    // and a table of the slots (MoeWindow::direct): one graph a window.  XeWay: for XeMaya's model paths only
     // (DeepSeek-V4.1); upstream's resident plan (res_rec_) does the same for the others.  XEMAYA_DIRECT_EXPERTS=0: off
     direct_ = false;
     {
@@ -4064,7 +4064,7 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens, bool 
     if (hy_) return hy4flash_parts(tokens);   // XeMaya
     if (ds_) {   // XeMaya: the rings and open blocks, a KV-source layer's compressed rows of the tokens, the tokens
         for (const StatePart& p : ds41_recurrent_parts()) parts.push_back(p);
-        if (recurrent_only) return parts;   // (XPUWay: upstream's checkpoints take the recurrent parts alone)
+        if (recurrent_only) return parts;   // (XeWay: upstream's checkpoints take the recurrent parts alone)
         const int64_t D = s.key_length, ID = s.idx_key_length;
         for (int64_t l = 0; l < le_; ++l)   // the stage's own caches and its copy of a carried one
             if (d_comp_[(size_t) l] != nullptr)
@@ -5504,7 +5504,7 @@ void PlainModel::res_count() {
 // without the host saved (B70, 32 tokens after a 4K prompt: Qwen3.6-35B-A3B 120 -> 114 tok/s with both recorded,
 // 123 with one; 2026-11-12).
 bool PlainModel::res_window(int64_t rings, const int64_t* layers, std::string& err) {
-    // XPUWay: not for XeMaya's model paths (DeepSeek-V4.1, Hy4-flash): their windows record their own routing
+    // XeWay: not for XeMaya's model paths (DeepSeek-V4.1, Hy4-flash): their windows record their own routing
     // (moe_publish_x / moe_experts_x, or direct_ when every expert has its slot), not this resident plan.
     // GLM-5.3-Flash too: XeMaya ran it without this plan, and with it the window's capture crashed (SIGSEGV in
     // launch_res) on a layer split whose second stage holds every expert (2x B70, auto split 35/10, 2026-12-03)

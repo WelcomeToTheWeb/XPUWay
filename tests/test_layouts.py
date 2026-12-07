@@ -1,4 +1,4 @@
-"""xpuway's layouts and fit figures, without a GPU: the cards and the layer count are given.
+"""xeway's layouts and fit figures, without a GPU: the cards and the layer count are given.
 Run: python3 -m unittest discover -s tests"""
 import importlib.machinery
 import importlib.util
@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.argv = ["xpuway"]
-_loader = importlib.machinery.SourceFileLoader("xpuway_cli", str(ROOT / "xpuway"))
-_spec = importlib.util.spec_from_loader("xpuway_cli", _loader)
+sys.argv = ["xeway"]
+_loader = importlib.machinery.SourceFileLoader("xeway_cli", str(ROOT / "xeway"))
+_spec = importlib.util.spec_from_loader("xeway_cli", _loader)
 X = importlib.util.module_from_spec(_spec)
 _loader.exec_module(X)
 
@@ -23,7 +23,7 @@ def base_cfg(images=False):
            "args": ["--native", "/m/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", "--max-context", "131072",
                     "--expert-profile-save", "/s/expert-profile-x.bin", "--conversation-save", "/s/conv-save-x",
                     "--vram-reserve-mib", "5632" if images else "512", "--vision"],
-           "env": {"STRATA_PIPED_MTP": "0"}, "xpuway": {"family": "qwen4-35b-unsloth"}}
+           "env": {"STRATA_PIPED_MTP": "0"}, "xeway": {"family": "qwen4-35b-unsloth"}}
     if images:
         cfg["images"] = {"quant": "Q8_0"}
     return cfg
@@ -75,7 +75,7 @@ class Layouts(unittest.TestCase):
         self.assertIsNone(X.arg_of(one, "--layer-split"))      # a new layout replaces the last one
 
     def test_cli_names_the_layouts(self):
-        self.assertEqual(X.LAYOUTS, ("one", "split", "replicas", "helper"))
+        self.assertEqual(X.LAYOUTS, ("one", "split", "tensor", "replicas", "helper"))
 
 
 class Fit(unittest.TestCase):
@@ -106,7 +106,7 @@ class Fit(unittest.TestCase):
         self.assertTrue(ft["fits"])
 
     def test_model_label(self):
-        m = {"id": "xpuway-qwen4-35b-a3b-ud-iq3-xxs-2gpu",
+        m = {"id": "xeway-qwen4-35b-a3b-ud-iq3-xxs-2gpu",
              "cfg": json.loads(json.dumps(base_cfg())) | {"aliases": ["WebAI"]}}
         self.assertEqual(X.model_label(m), ("WebAI · Qwen4-35B-A3B (Unsloth UD) UD-IQ3_XXS", "2 cards"))
 
@@ -129,7 +129,7 @@ class RouterSetting(unittest.TestCase):
         self.tmp.cleanup()
 
     def cfg(self, port, network=True):
-        return {"xpuway": {"port": port, "network": network}}
+        return {"xeway": {"port": port, "network": network}}
 
     def test_off_by_default(self):
         self.assertEqual(X.router_settings(), {"on": False, "port": 32123, "network": True, "bench_lan": False})
@@ -149,7 +149,7 @@ class RouterSetting(unittest.TestCase):
     def test_blocker_names_the_server(self):
         X.save_router(on=True)
         X.port_busy = lambda p: True
-        X.servers = lambda: [{"id": "xpuway-nope", "port": 32123}]
+        X.servers = lambda: [{"id": "xeway-nope", "port": 32123}]
         self.assertIn("still listens on port 32123: restart it", X.router_blocker())
         X.servers = lambda: []
         self.assertEqual(X.router_blocker(), "port 32123 is taken by another program")
@@ -168,7 +168,7 @@ class QuantFitPrefersLessRam(unittest.TestCase):
 
     def test_two_cards_plus_ram_beats_one_card_plus_ram(self):
         sys.path.insert(0, str(ROOT))
-        from xpuway_tui import model as M
+        from xeway_tui import model as M
         e = next(v for g in X.GROUPS for v in X.variants(g[0]) if v.get("arch") == "qwen")
         host = {"cards": 2, "card_vram": 32 * GiB, "vram": 64 * GiB, "vram_use": 61 * GiB, "ram": 92 * GiB,
                 "ram_use": 84 * GiB}
@@ -182,7 +182,7 @@ class QuantFitPrefersLessRam(unittest.TestCase):
         """Whatever the mix of cards and RAM: a quant that needs RAM on one card goes on all the cards when they hold
         more of it, and one that fits one card's VRAM stays on one card."""
         sys.path.insert(0, str(ROOT))
-        from xpuway_tui import model as M
+        from xeway_tui import model as M
         e = next(v for g in X.GROUPS for v in X.variants(g[0]) if v.get("arch") == "qwen")
         for n, card, ram in ((2, 16, 256), (2, 32, 32), (2, 32, 96), (4, 24, 64)):
             host = {"cards": n, "card_vram": card * GiB, "vram": n * card * GiB,
@@ -232,7 +232,7 @@ class ManyCards(unittest.TestCase):
         lay = X.layout_of(cfg)
         self.assertEqual((lay["layout"], lay["split_at"], lay["cards"]), ("split", "16,32", [A, C, D]))
         self.assertTrue(X.arg_of(cfg, "--expert-profile-save").endswith("-split3.bin"))
-        given = X.layout_cfg(base_cfg(), "split", cards=["xpu1", "xpu3"], split_at=30)
+        given = X.layout_cfg(base_cfg(), "split", cards=["xe1", "xe3"], split_at=30)
         self.assertEqual((X.arg_of(given, "--layer-split"), given["gpu_pci"]), ("30", B))
         with self.assertRaises(ValueError):
             X.layout_cfg(base_cfg(), "split", cards=[A, B, C], split_at=20)     # one point for three cards
@@ -274,7 +274,7 @@ class ManyCards(unittest.TestCase):
 
     def test_quant_fit_uses_only_the_cards_it_needs(self):
         sys.path.insert(0, str(ROOT))
-        from xpuway_tui import model as M
+        from xeway_tui import model as M
         e = next(v for g in X.GROUPS for v in X.variants(g[0]) if v.get("arch") == "qwen")
         host = {"cards": 4, "card_vram": 24 * GiB, "vram": 96 * GiB, "vram_use": 90 * GiB, "ram": 64 * GiB,
                 "ram_use": 56 * GiB}

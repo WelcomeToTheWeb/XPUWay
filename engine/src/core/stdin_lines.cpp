@@ -62,7 +62,7 @@ StdinLines::StdinLines(bool pin_aux) : st_(std::make_shared<Shared>()) {
                 continue;
             }
             std::lock_guard<std::mutex> lk(st->mu);
-            if (l.rfind("BYIELD", 0) == 0) st->yield_req.store(true);   // XPUWay P4.1 (queued as well)
+            if (l.rfind("BYIELD", 0) == 0) st->yield_req.store(true);   // XeWay P4.1 (queued as well)
             st->lines.push_back(l);
             st->cv.notify_all();
         }

@@ -6,10 +6,12 @@
 # MANIFEST.sha256.  Nothing in the release points back into engine/ or the build folder, so later builds cannot
 # change what a running server uses.  install.sh calls this; you rarely need to run it by hand.
 #
-#   NAME           release folder name, e.g. xpuway-1.0
+#   NAME           release folder name, e.g. xeway-1.0
 #   BUILD_DIR      the CMake build folder (holds xestrata-engine, xestrata-vision, ...)
 #   TOOLCHAIN_DIR  the DPC++ install the engine was built with (holds lib/libsycl.so.*)
 #   GEOMETRY       the model shape the engine was compiled for (default flash_next)
+#   TP_BUILD_DIR   (environment) a build of the same source for the halved shape (qwen4_35b_a3b_tp2): its engine goes
+#                  in as engine/xestrata-engine-tp2, the tensor layout's (xeway set ID layout tensor)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -29,6 +31,12 @@ for x in xestrata-engine xestrata-vision xestrata-image xestrata-device; do
     [ -f "$B/$x" ] && install -m 755 "$B/$x" "$D/engine/$x"
 done
 ln -s xestrata-engine "$D/engine/strata"
+FEATURES_TP=""
+if [ -n "${TP_BUILD_DIR:-}" ]; then
+    [ -x "$TP_BUILD_DIR/xestrata-engine" ] || { echo "$TP_BUILD_DIR/xestrata-engine not found" >&2; exit 1; }
+    install -m 755 "$TP_BUILD_DIR/xestrata-engine" "$D/engine/xestrata-engine-tp2"
+    FEATURES_TP=" tensor-parallel"
+fi
 
 # The libraries the programs load: oneDNN from the build, the SYCL runtime and its Level Zero adapters from the
 # toolchain.  The programs' RPATH is set to $ORIGIN/lib so they find them there.
@@ -73,15 +81,16 @@ echo "release/$N: creating the Python venv ..."
 VERSION=$(cat "$HERE/VERSION" 2>/dev/null || echo unknown)
 {
     echo "release:      $N ($(date -Is))"
-    echo "xpuway:       $VERSION"
+    echo "xeway:        $VERSION"
     echo "engine:       $(sha256sum "$D/engine/xestrata-engine" | cut -c1-64)"
     echo "engine says:  $(LD_LIBRARY_PATH="$D/engine/lib" "$D/engine/xestrata-engine" --version 2>/dev/null | head -1)"
-    echo "source:       engine/ (XeStrata xe0.2.20-1 + XeMaya + XPUWay patches)"
+    echo "source:       engine/ (XeStrata xe0.2.20-1 + XeMaya + XeWay patches)"
     echo "compiler:     $("$TC/bin/clang++" --version 2>/dev/null | head -1), free mode"
     echo "geometry:     $G"
-    # what xpuway may offer for this release (xpuway release_has): the engine's own strings tell
+    # what xeway may offer for this release (xeway release_has): the engine's own strings tell
     F=""
     grep -q STRATA_SHARE_PIECE "$D/engine/xestrata-engine" && F="$F shared-pass"
+    F="$F$FEATURES_TP"
     echo "features:    $F"
 } > "$D/BUILDINFO"
 ( cd "$D" && find engine serve tools data -type f ! -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256 )

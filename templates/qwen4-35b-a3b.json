@@ -43,8 +43,8 @@
     "--vision"
   ],
   "parallel": 2,
-  "cwd": "@XPUWAY@/configs/template-qwen4-35b-a3b",
-  "tokenizer": "@XPUWAY@/configs/template-qwen4-35b-a3b/tokenizer",
+  "cwd": "@XEWAY@/configs/template-qwen4-35b-a3b",
+  "tokenizer": "@XEWAY@/configs/template-qwen4-35b-a3b/tokenizer",
   "model_name": "template-qwen4-35b-a3b",
   "log": "@STATE@/template-qwen4-35b-a3b.engine.log",
   "env": {
@@ -57,7 +57,7 @@
     "temperature": 1
   },
   "reasoning_close_retry": true,
-  "xpuway": {
+  "xeway": {
     "description": "built-in template: Qwen4-35B-A3B on one card, 128K x 2, MTP drafts",
     "server_env": {
       "STRATA_ADMIT_SHORT_FIRST": "0",

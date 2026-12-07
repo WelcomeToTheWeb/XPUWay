@@ -1,4 +1,4 @@
-"""The benchmark (xpuway_bench.py): its prompts and settings, a whole run against a fake xpuway and a fake streaming
+"""The benchmark (xeway_bench.py): its prompts and settings, a whole run against a fake xeway and a fake streaming
 model server (figures, the config put back byte for byte, what is restarted), stopping, the router's /api/bench and
 the TUI's Bench section.  Nothing here touches a real server or ~/.local/state."""
 import http.client
@@ -14,8 +14,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import xpuway_bench as B            # noqa: E402
-import xpuway_router as R           # noqa: E402
+import xeway_bench as B            # noqa: E402
+import xeway_router as R           # noqa: E402
 
 
 def fake_model_server(delay=0.0):
@@ -52,11 +52,11 @@ def fake_model_server(delay=0.0):
 
 
 def fake_x(tmp: Path, port: int, running=True):
-    """Just enough of xpuway: one model config on disk, settings written into it, start/stop recorded."""
+    """Just enough of xeway: one model config on disk, settings written into it, start/stop recorded."""
     X = types.SimpleNamespace(calls=[], __version__="9.9", HERE=tmp, CONCURRENCY=[1, 2, 4], CONTEXTS=[65536, 131072],
                               KV_TYPES=("int8", "fp16"), LAYOUT_WORDS={"one": "one card", "split": "layer split"})
     path = tmp / "m1.json"
-    path.write_text(json.dumps({"parallel": 4, "args": ["--max-context", "131072"], "xpuway": {"port": port}},
+    path.write_text(json.dumps({"parallel": 4, "args": ["--max-context", "131072"], "xeway": {"port": port}},
                                indent=2))
     X.orig = path.read_bytes()
     X.on = {"m1"} if running else set()
@@ -90,7 +90,7 @@ def fake_x(tmp: Path, port: int, running=True):
     X.serve_port = lambda cfg: port
     X.config_key = lambda cfg: None
     X.preset_of = lambda m: {"concurrency": m["cfg"]["parallel"]}
-    X.release_of = lambda cfg: Path("/r/xpuway-r99")
+    X.release_of = lambda cfg: Path("/r/xeway-r99")
     X.xpus = lambda: ("sysfs", [{"name": "Arc Pro B70", "pci": "0000:03:00.0"}])
     X.model_label = lambda m, fb="": ("Test Model", "")
     X.fmt_ctx = lambda c: f"{c // 1024}K"
@@ -282,7 +282,7 @@ class RouterApi(unittest.TestCase):
     def test_page_and_reads(self):
         st, page = self.req("GET", "/bench")
         self.assertEqual(st, 200)
-        self.assertIn(b"XPUWay", page)
+        self.assertIn(b"XeWay", page)
         st, data = self.req("GET", "/api/bench/options")
         self.assertEqual(st, 200)
         self.assertTrue(json.loads(data)["may_start"])            # from this machine
@@ -292,7 +292,7 @@ class RouterApi(unittest.TestCase):
         st, _ = self.req("POST", "/api/bench/start", {"model": "m"}, {"Content-Type": "text/plain"})
         self.assertEqual(st, 400)
         self.assertEqual(self.started, [])
-        hdr = {"Content-Type": "application/json", "X-XPUWay-Bench": "1"}
+        hdr = {"Content-Type": "application/json", "X-XeWay-Bench": "1"}
         st, data = self.req("POST", "/api/bench/start", {"model": "m"}, hdr)
         self.assertEqual((st, json.loads(data)), (200, {"id": "job9"}))
         st, data = self.req("POST", "/api/bench/start", {"model": "bad"}, hdr)
@@ -313,9 +313,9 @@ class RouterApi(unittest.TestCase):
 class TuiSection(unittest.TestCase):
     def test_bench_section_draws_and_starts(self):
         from tests.test_tui import fake_backend
-        from xpuway_tui import app as A, views as V
-        from xpuway_tui.canvas import Canvas
-        from xpuway_tui.theme import Glyphs
+        from xeway_tui import app as A, views as V
+        from xeway_tui.canvas import Canvas
+        from xeway_tui.theme import Glyphs
         tmp = Path(tempfile.mkdtemp())
         old, B.DIR = B.DIR, tmp / "bench"
         try:

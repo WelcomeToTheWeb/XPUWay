@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: 2026 hiruhiru2005
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/native_dense.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/weights.hpp"
@@ -286,8 +287,13 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
 }
 
 namespace {
-// hc_bf16_view's scratch (drop_hc_bf16 allocates it): four matrices of the largest down / up size
-void* g_hc_scratch[4] = {nullptr, nullptr, nullptr, nullptr};
+// hc_bf16_view's scratch (drop_hc_bf16 allocates it): four matrices of the largest down / up size, on each device
+// that runs the layers (the tensor-parallel layout: both GPUs)
+constexpr int kHcScratchDevices = 16;
+void* g_hc_scratch_dev[kHcScratchDevices][4] = {};
+void** hc_scratch_of(int dev) {
+    return dev >= 0 && dev < kHcScratchDevices ? g_hc_scratch_dev[dev] : nullptr;
+}
 }
 
 NativeDense::~NativeDense() {
@@ -295,8 +301,10 @@ NativeDense::~NativeDense() {
     for (const Block& b : blocks_) strata::gpu::free(b.p);
     for (const Block& b : hc_blocks_) strata::gpu::free(b.p);
     for (void* p : host_) strata::gpu::free(p);
-    if (hc_side_)
-        for (void*& p : g_hc_scratch) { strata::gpu::free(p); p = nullptr; }
+    if (void** sc = hc_side_ ? hc_scratch_of(hc_dev_) : nullptr) {
+        const OnDevice on(hc_dev_);
+        for (int i = 0; i < 4; ++i) { strata::gpu::free(sc[i]); sc[i] = nullptr; }
+    }
 }
 
 bool NativeDense::hc_q8_wanted() { return hc_q8_requested(); }
@@ -432,7 +440,11 @@ bool NativeDense::drop_hc_bf16(WeightTable& table, std::string& err) {
         ref.data = nullptr;
         ref.resident = false;
     }
-    for (void*& p : g_hc_scratch) {
+    void** sc = hc_scratch_of(current_device());
+    if (sc == nullptr) { err = "native dense (XESTRATA_HC_Q8): no scratch for this device"; return false; }
+    hc_dev_ = current_device();
+    for (int i = 0; i < 4; ++i) {
+        void*& p = sc[i];
         if (p == nullptr && !strata::gpu::alloc_device(&p, largest)) {
             err = std::string("native dense (XESTRATA_HC_Q8): the BF16 scratch: ") + strata::gpu::last_error();
             return false;
@@ -442,9 +454,10 @@ bool NativeDense::drop_hc_bf16(WeightTable& table, std::string& err) {
 }
 
 const uint16_t* hc_bf16_view(const WeightRef* w, int slot, void* stream) {
-    if (w->data != nullptr || w->hc_q8 == nullptr || slot < 0 || slot > 3 || g_hc_scratch[slot] == nullptr)
+    void** sc = hc_scratch_of(current_device());
+    if (w->data != nullptr || w->hc_q8 == nullptr || slot < 0 || slot > 3 || sc == nullptr || sc[slot] == nullptr)
         return static_cast<const uint16_t*>(w->data);
-    auto* dst = static_cast<uint16_t*>(g_hc_scratch[slot]);
+    auto* dst = static_cast<uint16_t*>(sc[slot]);
     strata::kernels::fused_gr_q8_rows_to_bf16(static_cast<const uint8_t*>(w->hc_q8), dst, w->ne0, w->ne1, stream);
     return dst;
 }

@@ -1,15 +1,15 @@
-"""XPUWay's benchmark: how fast a model runs on this machine's cards, and how a setting changes it.
+"""XeWay's benchmark: how fast a model runs on this machine's cards, and how a setting changes it.
 
 A run takes one installed model, one test and the request counts to try at once (1, 2, 4 ...).  It can compare
 settings: the model as it is first, then once more for each change asked for (a layout, the shared pass, the
-concurrency, the context, the KV cache, the cards, engine flags).  Every change goes through xpuway's own settings
+concurrency, the context, the KV cache, the cards, engine flags).  Every change goes through xeway's own settings
 functions (apply_settings, as a preset does); at the end the model's config is put back byte for byte and the servers
 that ran before run again.
 
-A run is a process of its own (`xpuway bench _run DIR`), so it carries on when the TUI or the web page closes.  It
-writes its state to DIR/job.json as it goes (the TUI, the web page and `xpuway bench` read that), its requests'
+A run is a process of its own (`xeway bench _run DIR`), so it carries on when the TUI or the web page closes.  It
+writes its state to DIR/job.json as it goes (the TUI, the web page and `xeway bench` read that), its requests'
 figures to DIR/requests.jsonl, the machine's details to DIR/env.json and its log to DIR/run.log.  DIR is
-~/.local/state/xpuway/bench/<id>.  One run at a time.
+~/.local/state/xeway/bench/<id>.  One run at a time.
 
 Tests (prompts built in; each request carries the run's own tag, so no cache hands back an earlier answer):
   decode     4 writing prompts, 512 tokens each, thinking off: how fast tokens come out (about a minute a setting)
@@ -20,7 +20,7 @@ Figures for each request count: total tokens a second (all answers' tokens / the
 speed (tokens after the first / the time after the first), time to first token, the engine's decode and prompt
 speeds (its timings), MTP draft acceptance, and right answers where a test checks them.
 
-Standard library only: it runs with the system's python3, as xpuway does."""
+Standard library only: it runs with the system's python3, as xeway does."""
 import hashlib
 import http.client
 import json
@@ -35,7 +35,7 @@ import threading
 import time
 from pathlib import Path
 
-DIR = Path.home() / ".local/state/xpuway/bench"
+DIR = Path.home() / ".local/state/xeway/bench"
 
 TESTS = [
     ("decode", "Decode speed", "4 writing prompts, 512 tokens each, thinking off: how fast answers come out"),
@@ -127,7 +127,7 @@ def toggles(X, m: dict) -> list[dict]:
     out.append({"key": "kv", "title": "KV cache", "values": list(X.KV_TYPES), "current": X.arg_of(cfg, "--kv") or "int8",
                 "note": "the attention cache's number type"})
     out.append({"key": "extra_args", "title": "Engine flags", "values": [], "text": True,
-                "current": (cfg.get("xpuway") or {}).get("extra_args", "") or "",
+                "current": (cfg.get("xeway") or {}).get("extra_args", "") or "",
                 "note": "engine flags added for the second run, e.g. --prefill 4096"})
     for t in out:
         t["words"] = {json.dumps(v): value_words(t["key"], v, X) for v in t["values"]}
@@ -253,7 +253,7 @@ def start(X, spec: dict) -> str:
     if a:
         raise ValueError(f"a benchmark is running already ({a['id']}); stop it first")
     DIR.mkdir(parents=True, exist_ok=True)
-    short = re.sub(r"[^A-Za-z0-9]+", "-", m["id"].replace("xpuway-", ""))[:40].strip("-")
+    short = re.sub(r"[^A-Za-z0-9]+", "-", m["id"].replace("xeway-", ""))[:40].strip("-")
     jid = time.strftime("%Y%m%d-%H%M%S") + f"-{spec['test']}-{short}"
     d = DIR / jid
     d.mkdir()
@@ -262,7 +262,7 @@ def start(X, spec: dict) -> str:
                             "model_label": " · ".join(x for x in X.model_label(m, m["id"]) if x),
                             "created": time.strftime("%Y-%m-%d %H:%M:%S"), "results": [], "pid": None})
     log = open(d / "run.log", "ab")
-    p = subprocess.Popen([sys.executable, str(X.HERE / "xpuway"), "bench", "_run", str(d)], cwd=str(X.HERE),
+    p = subprocess.Popen([sys.executable, str(X.HERE / "xeway"), "bench", "_run", str(d)], cwd=str(X.HERE),
                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     j = _read(d / "job.json")
     if j.get("pid") is None:
@@ -311,7 +311,7 @@ def environment(X) -> dict:
             "ram_gib": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30, 1),
             "gpu_driver": sh("dpkg-query -W -f='${Package} ${Version}\\n' libze-intel-gpu1 intel-opencl-icd "
                              "intel-igc-core-2 libigc2 2>/dev/null"),
-            "cards": cards, "cards_source": source, "xpuway": getattr(X, "__version__", "")}
+            "cards": cards, "cards_source": source, "xeway": getattr(X, "__version__", "")}
 
 
 class Runner:
@@ -444,7 +444,7 @@ class Runner:
         self.save(status="running", pid=os.getpid(), started=time.strftime("%Y-%m-%d %H:%M:%S"))
         env = environment(X)
         _write(self.d / "env.json", env)
-        self.save(env={k: env[k] for k in ("kernel", "gpu_driver", "cards", "cpu", "ram_gib", "xpuway")})
+        self.save(env={k: env[k] for k in ("kernel", "gpu_driver", "cards", "cpu", "ram_gib", "xeway")})
         m = next(x for x in X.models() if x["id"] == self.spec["model"])
         path = Path(m["path"])
         orig = path.read_bytes()
@@ -624,7 +624,7 @@ def report(j: dict) -> list[str]:
 
 # ------------------------------------------------------------------------------------------------ the web API (router)
 class Api:
-    """What the router's /api/bench answers: options, runs, start and stop.  `X` is the xpuway module."""
+    """What the router's /api/bench answers: options, runs, start and stop.  `X` is the xeway module."""
 
     def __init__(self, X):
         self.X = X
@@ -672,3 +672,61 @@ class Api:
 
     def stop(self, jid: str | None) -> bool:
         return stop(jid)
+
+    # ---- the web page /settings: each model's settings as the TUI shows them, written through xeway's own functions
+    def settings(self) -> dict:
+        X = self.X
+        on = {sv["id"] for sv in X.servers()}
+        busy = (active() or {}).get("model")
+        ms = []
+        for m in X.models():
+            if m.get("error"):
+                continue
+            try:
+                tg = [t for t in toggles(X, m) if t["key"] != "extra_args"]
+                err = None
+            except Exception as e:
+                tg, err = [], str(e)
+            ms.append({"id": m["id"], "label": " · ".join(x for x in X.model_label(m, m["id"]) if x),
+                       "running": m["id"] in on, "toggles": tg, "error": err,
+                       "note": "a benchmark is running on it" if busy == m["id"] else ""})
+        ms.sort(key=lambda x: (not x["running"], x["label"]))
+        return {"models": ms}
+
+    def apply(self, req: dict, say=print) -> dict:
+        """Write `req["settings"]` ({key: value} from settings()) into model `req["model"]`'s config; with
+        req["restart"] and the model running, start it again in the background (it takes them then)."""
+        X = self.X
+        m = next((x for x in X.models() if x["id"] == req.get("model")), None)
+        if m is None:
+            raise ValueError(f"no installed model {req.get('model')!r}")
+        if active():
+            raise ValueError("a benchmark is running: its end puts the settings back, so change them after it")
+        p = dict(req.get("settings") or {})
+        allowed = {t["key"] for t in toggles(X, m)} - {"extra_args"}
+        bad = set(p) - allowed
+        if bad:
+            raise ValueError(f"settings this page writes for {m['id']}: {', '.join(sorted(allowed))}")
+        if not p:
+            raise ValueError("nothing changed")
+        if p.get("layout") == "tensor" and X.tp_missing(m["cfg"]):
+            # the halves take minutes: made, written and started in the background
+            def later():
+                try:
+                    X.apply_settings(m, p, say=say)
+                    self._opts = (0.0, None)
+                    if req.get("restart") and m["id"] in {sv["id"] for sv in X.servers()}:
+                        X.start(next(x for x in X.models() if x["id"] == m["id"]), say=say)
+                except Exception as e:      # noqa: BLE001 - the router's log tells
+                    say(f"! {m['id']}: tensor parallel: {e}")
+            threading.Thread(target=later, daemon=True).start()
+            return {"note": "making the model's halves for tensor parallel (a few minutes, about as much disk again as "
+                            "the model); the setting is written then" + (" and it restarts" if req.get("restart") else "")}
+        X.apply_settings(m, p)
+        self._opts = (0.0, None)
+        running = m["id"] in {sv["id"] for sv in X.servers()}
+        if req.get("restart") and running:
+            m2 = next(x for x in X.models() if x["id"] == m["id"])
+            threading.Thread(target=X.start, args=(m2,), kwargs={"say": say}, daemon=True).start()
+            return {"note": "saved; restarting it now (the Monitor shows when it is ready)"}
+        return {"note": "saved; it takes them at its next start" if running else "saved"}

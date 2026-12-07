@@ -169,20 +169,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include "strata/core/tp_worker.hpp"
+#include "strata/kernels/tp_exchange.hpp"
 #include <iterator>
 #include <sstream>
 #include <string>
 #include <set>
 #include <vector>
 
-namespace strata::prefill {   // XPUWay P3.5c: defined in src/prefill/prefill.cpp
+namespace strata::prefill {   // XeWay P3.5c: defined in src/prefill/prefill.cpp
 void p35c_handoff_enable(bool on);
 int64_t p35c_handoff_at();
 }  // namespace strata::prefill
 
 namespace {
 
-// XPUWay shared pass (STRATA_SHARE=1): a stage's meeting point between the prompt read (its MoE layers) and the decode
+// XeWay shared pass (STRATA_SHARE=1): a stage's meeting point between the prompt read (its MoE layers) and the decode
 // windows on the same device.  A window at layer l announces its rows and waits until the prompt's piece has taken them
 // into that layer's expert products (the next piece, if this one is past l) or the read ends; the prompt never waits.
 // Events by layer parity: one is re-recorded only two layers on, after the wait on it was queued.
@@ -463,6 +465,9 @@ struct Options {
     std::string window_hashes;
     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
     std::string mtp;
+    /// The tensor-parallel layout (tools/tp_shard.py's halves, the engine built for the halved geometry): --pack,
+    /// --native and --mtp are GPU 0's half; these GPU 1's, on --tp-device.  Every layer runs on both GPUs.
+    std::string tp_pack, tp_native, tp_mtp, tp_device;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
@@ -758,6 +763,11 @@ void usage() {
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
+                 "  --tp-pack DIR --tp-native GGUF --tp-mtp DIR --tp-device D  the tensor-parallel layout (an engine\n"
+                 "                       built for the halved geometry): --pack/--native/--mtp are GPU 0's half of the\n"
+                 "                       model (tools/tp_shard.py), these GPU 1's (engine number or PCI address); every\n"
+                 "                       layer on both GPUs, their partial sums exchanged through host memory; --batch\n"
+                 "                       slots run there too (a session on each GPU), without their drafts\n"
                  "  --spec N|auto        the MTP drafter's verify window: how many tokens it proposes per check (--suffix-\n"
                  "                       draft lets it grow by 2, up to 8, where a repeat is likely); auto (setup's): 4 or\n"
                  "                       2, measured at the --serve start.  Past 8 (up to 16): the MTP's own windows\n"
@@ -2708,6 +2718,10 @@ int main(int argc, char** argv) {
         else if (a == "--spec-corrupt") o.spec_corrupt = (int) std::strtol(next("--spec-corrupt"), nullptr, 10);
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--mtp") o.mtp = next("--mtp");
+        else if (a == "--tp-pack") o.tp_pack = next("--tp-pack");
+        else if (a == "--tp-native") o.tp_native = next("--tp-native");
+        else if (a == "--tp-mtp") o.tp_mtp = next("--tp-mtp");
+        else if (a == "--tp-device") o.tp_device = next("--tp-device");
         else if (a == "--mtp-window") o.mtp_window = std::strtoll(next("--mtp-window"), nullptr, 10);
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -4960,6 +4974,200 @@ int main(int argc, char** argv) {
                      st.dev, last ? " and head" : "", (double) fb / 1073741824.0);
     }
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
+
+    // ---- the tensor-parallel layout (--tp-pack): GPU 1 holds the other half of every layer, built as a stage of its
+    // own (weights, native projections, head, session, PLE), its cache filled and its verifier and drafter linked to
+    // GPU 0's below; the rest of the engine sees one GPU.  The window exchanges the partial sums (tp_exchange.hpp).
+    std::unique_ptr<GpuStage> tp_st;
+    strata::core::WeightTable tp_hc_wt;
+    strata::kernels::TpRing tp_ring;
+    strata::kernels::TpRing tp_ring_mtp;
+    strata::kernels::TpRing tp_ring_pf;    // the prompt paths' (their own streams)
+    std::unique_ptr<strata::core::TpWorker> tp_pf_worker;   // GPU 1's prompt path (the drafter's worker may be busy)   // the drafter's own: it runs on its own stream, beside the windows
+    std::unique_ptr<strata::core::TpWorker> tp_worker;
+    float* tp_ple_emb = nullptr;
+    float* tp_ple_scratch = nullptr;
+    // a path of GPU 0's half -> the same file name in GPU 1's half's folder (tools/tp_shard.py writes both alike)
+    auto tp_path = [&](const std::string& p0) {
+        const size_t a0 = o.tp_native.find_last_of('/'), b0 = p0.find_last_of('/');
+        return (a0 == std::string::npos ? std::string() : o.tp_native.substr(0, a0 + 1)) +
+               (b0 == std::string::npos ? p0 : p0.substr(b0 + 1));
+    };
+    if (!o.tp_pack.empty()) {
+        if (o.tp_native.empty() || o.tp_device.empty() || (!o.mtp.empty() && o.tp_mtp.empty()) || multi_gpu ||
+            !native_pack) {
+            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout needs --tp-native, --tp-device (and "
+                                 "--tp-mtp with --mtp), a native pack and no layer split\n");
+            return 2;
+        }
+        // not yet: the pipelined windows, and the caches that copy a session in and out (each would need GPU 1's
+        // session alike); the prompt cache's checkpoints are turned off.  --batch runs: every slot has a session on
+        // both GPUs and each batch window runs on both (Verifier::run_slot_rows), without the slots' drafts
+        if (o.pipeline_windows > 0 || o.conversation_cache_mib > 0 || !o.conversation_save.empty()) {
+            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout does not take --pipeline-windows or the "
+                                 "conversation cache yet\n");
+            return 2;
+        }
+        if (o.batch > 0) {
+            if (o.batch_mtp > 0)
+                std::fprintf(stderr, "xestrata generate: tensor parallel: --batch-mtp is off (the slots run no drafts "
+                                     "there yet)\n");
+            o.batch_mtp = 0;
+            o.batch_groups = 1;
+        }
+        o.conversation_cache_mib = 0;
+        o.no_prefill_borrow = true;   // each prompt path its own buffers: both GPUs' caches keep every expert
+        if (o.prompt_cache > 0)
+            std::fprintf(stderr, "xestrata generate: tensor parallel: the prompt cache off (its checkpoints hold one "
+                                 "GPU's session)\n");
+        o.prompt_cache = 0;
+        if (strata::core::kCompiledGeometry.n_head_kv * strata::core::kCompiledGeometry.head_dim != 256) {
+            std::fprintf(stderr, "xestrata generate: --tp-pack needs the engine built for a halved geometry "
+                                 "(-DSTRATA_GEOMETRY=qwen4_35b_a3b_tp2)\n");
+            return 2;
+        }
+        int tdev = -1;
+        if (o.tp_device.find_first_not_of("0123456789") == std::string::npos) {
+            tdev = (int) std::strtol(o.tp_device.c_str(), nullptr, 10);
+        } else {
+            std::string t = o.tp_device;
+            for (auto& c : t) c = (char) std::tolower((unsigned char) c);
+            for (int d = 0; d < strata::core::Runtime::count() && tdev < 0; ++d)
+                if (strata::core::device_info(d).pci == t) tdev = d;
+        }
+        if (tdev <= 0 || tdev >= strata::core::Runtime::count()) {
+            std::fprintf(stderr, "xestrata generate: --tp-device %s: no second GPU there\n", o.tp_device.c_str());
+            return 2;
+        }
+        tp_st = std::make_unique<GpuStage>();
+        GpuStage& st = *tp_st;
+        st.dev = tdev;
+        st.lb = 0;
+        st.le = g.n_layers;
+        double free_gib = 0;
+        if (!strata::core::RemoteExperts::preflight(st.dev, free_gib, err)) {
+            std::fprintf(stderr, "xestrata generate: tensor parallel: %s\n", err.c_str());
+            return 1;
+        }
+        const strata::core::OnDevice on(st.dev);
+        uint64_t pool_t = 0;
+        void* arena_t = nullptr;
+        if (!strata::core::WeightTable::pool_bytes(o.tp_pack, pool_t, err, skip.empty() ? nullptr : &skip) ||
+            !strata::gpu::alloc_device(&arena_t, pool_t) ||
+            !st.wt.load(o.tp_pack, arena_t, pool_t, err, skip.empty() ? nullptr : &skip)) {
+            std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d weights: %s\n", st.dev,
+                         err.empty() ? "the weight arena does not fit" : err.c_str());
+            return 1;
+        }
+        // the hyper-connection projections beside the arena, as CUDA0's (STRATA_HC_Q8; whole on both halves)
+        void* hc_arena_t = nullptr;
+        if (hc_side_on) {
+            uint64_t hc_bytes = 0;
+            if (!strata::core::WeightTable::pool_bytes(o.tp_pack, hc_bytes, err, &hc_others) ||
+                !strata::gpu::alloc_device(&hc_arena_t, hc_bytes) ||
+                !tp_hc_wt.load(o.tp_pack, hc_arena_t, hc_bytes, err, &hc_others)) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d hyper-connection projections: %s\n",
+                             st.dev, err.empty() ? strata::gpu::last_error() : err.c_str());
+                return 1;
+            }
+            strata::core::NativeDense::adopt(st.wt, tp_hc_wt);
+        }
+        std::vector<std::string> shards_t;
+        for (const auto& p0 : o.native_dense_gguf) shards_t.push_back(tp_path(p0));
+        if (!shards_t.empty()) {
+            st.dense.set_hc_side(hc_side_on);
+            if (!st.dense.load(shards_t, st.wt, err, o.native_ple_key)) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d native projections: %s\n", st.dev,
+                             err.c_str());
+                return 1;
+            }
+            if (hc_side_on && st.dense.hc_q8_chosen()) {
+                if (!st.dense.drop_hc_bf16(st.wt, err)) {
+                    std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: %s\n", st.dev, err.c_str());
+                    return 1;
+                }
+                strata::gpu::free(hc_arena_t);
+            }
+        }
+        void* sbuf_t = nullptr;
+        const bool session_ok = strata::gpu::alloc_device(&sbuf_t, strata::core::session_bytes(g, o.max_context, K, 0, -1)) &&
+                                strata::core::session_init(g, o.max_context, K, sbuf_t, st.ss, 0, -1) != 0;
+        if (session_ok) st.stream = strata::gpu::stream_create();
+        if (session_ok && st.stream) st.adapt_stream = strata::gpu::stream_create();
+        if (!session_ok || !st.stream || !st.adapt_stream || !strata::gpu::event_create(&st.adapt_ev)) {
+            std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: the session state failed\n", st.dev);
+            return 1;
+        }
+        const strata::core::WeightRef* wo_t = st.wt.find("output.weight");
+        if (wo_t == nullptr ||
+            (!o.native_head_gguf.empty() && !st.head.load(tp_path(o.native_head_gguf), g.n_embd, wo_t->ne1, err))) {
+            std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d head: %s\n", st.dev,
+                         wo_t == nullptr ? "output.weight is missing" : err.c_str());
+            return 1;
+        }
+        if (!strata::kernels::cvec_replicate(err)) {
+            std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: %s\n", st.dev, err.c_str());
+            return 1;
+        }
+        if (o.vision) {
+            if (!strata::gpu::alloc_device(&st.mrope, mrope_host.size() * sizeof(int32_t)) ||
+                !strata::gpu::copy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t))) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: the image position table failed\n", st.dev);
+                return 1;
+            }
+            strata::kernels::mrope_table_set(st.mrope);
+        }
+        // its PLE: GPU 0's run (the host table, the constants) over its own copies of the weights and buffers
+        if (ss.ple.ready()) {
+            st.ss.ple = ss.ple;
+            const strata::core::WeightRef *wk = st.wt.find("blk.1.ple_key.weight"), *wv = st.wt.find("blk.1.ple_value.weight"),
+                                          *wnk = st.wt.find("blk.1.ple_norm_key.weight"),
+                                          *wnq = st.wt.find("blk.1.ple_norm_query.weight"),
+                                          *wnc = st.wt.find("blk.1.ple_norm_conv.weight"),
+                                          *wc = st.wt.find("blk.1.ple_conv1d.weight");
+            if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: the PLE weights are missing\n", st.dev);
+                return 1;
+            }
+            strata::kernels::PleWeights& w = st.ss.ple.w;
+            w.key_bf16 = nullptr; w.key_codes = nullptr; w.key_scales = nullptr;
+            if (!wk->quantized()) {
+                w.key_bf16 = (const uint16_t*) wk->data;
+            } else if (wk->data != nullptr) {
+                w.key_codes = (const uint8_t*) wk->data;
+                w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
+            }
+            if (ss.ple.w.key_native_data != nullptr) {
+                w.key_native_data = wk->native_data;
+                w.key_native_type = wk->native_type;
+                w.key_native_q8_1 = wk->native_q8_1;
+            }
+            w.value_bf16 = (const uint16_t*) wv->data;
+            w.norm_key = (const float*) wnk->data;
+            w.norm_query = (const float*) wnq->data;
+            w.norm_conv = (const float*) wnc->data;
+            w.conv1d_f16 = (const uint16_t*) wc->data;
+            st.ss.ple.token = &st.ss.ple_token;
+            st.ss.ple.prev = st.ss.ple_prev;
+            st.ss.ple.hist = st.ss.ple_hist;
+            if (!strata::gpu::alloc_device((void**) &tp_ple_emb, (size_t) strata::kernels::NG_N_EMBD * 4) ||
+                !strata::gpu::alloc_device((void**) &tp_ple_scratch, strata::core::ple_run_scratch_bytes())) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: the PLE buffers failed\n", st.dev);
+                return 1;
+            }
+            st.ss.ple.emb_dev = tp_ple_emb;
+            st.ss.ple.scratch = tp_ple_scratch;
+            if (!st.ss.ple.ready()) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: its PLE run is not ready\n", st.dev);
+                return 1;
+            }
+        }
+        size_t fb = 0, tb = 0;
+        strata::gpu::mem_info(&fb, &tb);
+        std::fprintf(stderr, "xestrata generate: tensor parallel: CUDA%d holds the other half (%s): weights, session, "
+                             "head; %.2f GiB free\n", st.dev, o.tp_pack.c_str(), (double) fb / 1073741824.0);
+        tp_worker = std::make_unique<strata::core::TpWorker>();
+    }
     // XESTRATA_BATCH_MTP_SERIAL: auto (the default) keeps the pipelined groups where a layer split runs them (measured
     // faster: Qwen3.6-35B-A3B on a B70 + RTX 4070 split, 4 slots, 89.3 tok/s in 2 groups against 69.2 in one group with
     // drafts, docs/BATCHING.md), 1 keeps --batch-mtp's serial windows, 0 the pipelined groups.
@@ -5029,6 +5237,7 @@ int main(int argc, char** argv) {
     int pm_drafts = 0;        // ... with up to this many proposals per slot and window
     // Allocate the MTP weights before registering the large host arena with both CUDA contexts.
     strata::core::MtpDrafter mtp;
+    strata::core::MtpDrafter tp_mtp;   // the tensor-parallel layout: GPU 1's half of the draft layer
     strata::core::Dflash2Drafter df2;   // --draft dflash2|auto: the DFlash2 block drafter
     bool df2_loaded = false;
     // the draft vocabulary subset beside the pack (setup writes it there), else the MTP's, else the whole head
@@ -5112,6 +5321,13 @@ int main(int argc, char** argv) {
                                                   : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "xestrata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
+        if (tp_st && !o.tp_mtp.empty()) {
+            const strata::core::OnDevice on(tp_st->dev);
+            if (!tp_mtp.load(o.tp_mtp, draft_geometry, tp_st->ss, mtp_t, err, o.mtp_window)) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: %s\n", tp_st->dev, err.c_str());
+                return 1;
+            }
+        }
     }
     if (want_df2 && !df2_deferred) {
         const strata::core::OnDevice on_df2(0);
@@ -5182,6 +5398,15 @@ int main(int argc, char** argv) {
                 strata::gpu::free(stp->bslot_buf.back());
                 stp->bslot_buf.pop_back();
                 stp->bslots.pop_back();
+            }
+        }
+        if (tp_st) {
+            const strata::core::OnDevice on(tp_st->dev);
+            strata::gpu::stream_sync(tp_st->stream);
+            while ((int) tp_st->bslots.size() > keep) {
+                strata::gpu::free(tp_st->bslot_buf.back());
+                tp_st->bslot_buf.pop_back();
+                tp_st->bslots.pop_back();
             }
         }
         o.batch = keep;
@@ -5259,6 +5484,31 @@ int main(int argc, char** argv) {
                 stp->bslot_buf.pop_back();
                 stp->bslots.pop_back();
             }
+        // the tensor-parallel layout: GPU 1 keeps every slot's half of the state in sessions of its own
+        if (tp_st) {
+            GpuStage& st = *tp_st;
+            const strata::core::OnDevice on(st.dev);
+            const uint64_t sbytes = strata::core::session_bytes(g, o.max_context, K, st.ss.layer_lo, st.ss.layer_hi);
+            while (st.bslots.size() < bslot_ss.size()) {
+                auto u = std::make_unique<strata::core::SessionState>();
+                void* buf = nullptr;
+                if (!strata::gpu::alloc_device(&buf, sbytes) ||
+                    strata::core::session_init(g, o.max_context, K, buf, *u, st.ss.layer_lo, st.ss.layer_hi) == 0) {
+                    if (buf) strata::gpu::free(buf);
+                    std::fprintf(stderr, "xestrata generate: --batch: tensor parallel, CUDA%d holds %zu slot sessions\n",
+                                 st.dev, st.bslots.size());
+                    break;
+                }
+                strata::core::session_zero(*u, g, nullptr, st.stream);
+                st.bslots.push_back(std::move(u));
+                st.bslot_buf.push_back(buf);
+            }
+            while (bslot_ss.size() > st.bslots.size()) {
+                strata::gpu::free(bslot_buf.back());
+                bslot_buf.pop_back();
+                bslot_ss.pop_back();
+            }
+        }
         if (o.batch > 0 && bslot_ss.size() < 2) {
             std::fprintf(stderr, "xestrata generate: --batch is off: not two slot sessions fit\n");
             for (void* b : bslot_buf) strata::gpu::free(b);
@@ -7402,6 +7652,56 @@ int main(int argc, char** argv) {
                              "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
         return true;
     };
+    // the tensor-parallel layout: GPU 1's cache holds every expert of its half (the window asks the host nothing), read
+    // from its half's files; its residency table on its device
+    strata::core::FileExpertSource tp_src;
+    std::vector<int32_t> tp_host_res;
+    int32_t* tp_d_res = nullptr;
+    if (tp_st) {
+        GpuStage& st = *tp_st;
+        const strata::core::OnDevice on(st.dev);
+        tp_src.set_gguf(o.tp_native);
+        if (!tp_src.open(o.tp_pack, g.n_layers, g.n_expert, err)) {
+            std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d experts: %s\n", st.dev, err.c_str());
+            return 1;
+        }
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        std::vector<int64_t> sized;
+        sized.reserve((size_t) (g.n_layers * g.n_expert));
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e) sized.push_back((int64_t) lay.blob_bytes(l, e));
+        if (!st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
+            std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: every expert of its half does not fit (%s)\n",
+                         st.dev, err.c_str());
+            return 1;
+        }
+        FillBuf tp_tmp;
+        bool tp_in_tmp = false;
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                const int32_t slot = st.cache.admit(l, e);
+                const uint8_t* b = slot == strata::core::kNotResident ? nullptr : blob_to_copy(&tp_src, l, e, tp_tmp, tp_in_tmp);
+                if (b == nullptr || !st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(l, e))) {
+                    std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: filling expert %lld of layer %lld "
+                                         "failed: %s\n", st.dev, (long long) e, (long long) l, err.c_str());
+                    return 1;
+                }
+            }
+        tp_host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e) tp_host_res[(size_t) (l * g.n_expert + e)] = st.cache.slot_of(l, e);
+        if (!strata::gpu::alloc_device((void**) &tp_d_res, tp_host_res.size() * sizeof(int32_t)) ||
+            !strata::gpu::copy(tp_d_res, tp_host_res.data(), tp_host_res.size() * sizeof(int32_t))) {
+            std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: its residency table failed\n", st.dev);
+            return 1;
+        }
+        st.d_res = tp_d_res;
+        size_t fb = 0, tb = 0;
+        strata::gpu::mem_info(&fb, &tb);
+        std::fprintf(stderr, "xestrata generate: tensor parallel: CUDA%d holds all %lld experts of its half (%.2f GiB); "
+                             "%.2f GiB free\n", st.dev, (long long) (g.n_layers * g.n_expert), st.cache.gib(),
+                     (double) fb / 1073741824.0);
+    }
     strata::core::TokenHits thits;
     const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
@@ -7934,6 +8234,30 @@ int main(int argc, char** argv) {
                                      "context, or read prompts in smaller chunks (--prefill 512)\n");
             return 1;
         }
+        // the tensor-parallel layout: GPU 1's prompt path (its half of every layer, its own buffers), run beside
+        // GPU 0's over the same chunks, their exchanges on a ring of their own
+        if (tp_st) {
+            GpuStage& st = *tp_st;
+            if (!strata::kernels::tp_ring_open(tp_ring_pf, (size_t) sp.chunk() * (size_t) g.n_embd, 0, st.dev, err) ||
+                !strata::kernels::tp_ring_bulk_prepare(tp_ring_pf, 0, st.dev, err)) {
+                std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
+                return 1;
+            }
+            {
+                const strata::core::OnDevice on(st.dev);
+                if (!st.sp.init(st.wt, g, st.ss, &tp_src, &st.cache, tp_host_res.data(), sp.chunk(), (void*) st.stream,
+                                err)) {
+                    std::fprintf(stderr, "xestrata serve: tensor parallel, CUDA%d prompt path: %s\n", st.dev, err.c_str());
+                    return 1;
+                }
+            }
+            st.sp.set_tp(&tp_ring_pf, 1);
+            sp.set_tp(&tp_ring_pf, 0);
+            tp_pf_worker = std::make_unique<strata::core::TpWorker>();
+            sp.set_tp_peer(&st.sp, tp_pf_worker.get());
+            std::fprintf(stderr, "xestrata serve: tensor parallel: the prompt path on both GPUs, %lld-token chunks\n",
+                         (long long) sp.chunk());
+        }
         if (drive.d.remote_count > 0 && o.batch <= 0 && !multi_gpu) attach_prompt_helper(sp, *drive.d.remote[0], "serve");
         // Upstream 3220dbc0e0, a5104df5bf: a GPU that shares the system RAM (the processor's own graphics, from the device's
         // report) with every expert in its cache: the pages the start read from the model file are a second copy of the
@@ -8209,6 +8533,32 @@ int main(int argc, char** argv) {
             park_head = larger > o.prefill_chunk;
         }
         mtp.set_parkable_head(park_head);
+        // the tensor-parallel layout: the exchange ring, GPU 1's verifier (every layer, its half) driven by GPU 0's
+        if (tp_st) {
+            const int max_rows = batch_mtp ? batch_rows : std::max(o.spec, o.batch);
+            if (!strata::kernels::tp_ring_open(tp_ring, (size_t) std::max(64, 2 * max_rows) * (size_t) g.n_embd, 0,
+                                               tp_st->dev, err)) {
+                std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
+                return 1;
+            }
+            GpuStage& st = *tp_st;
+            const strata::core::OnDevice on(st.dev);
+            strata::core::VerifyHits vs;
+            vs.d_res = st.d_res;
+            vs.cache_base = st.cache.device_slot(0);
+            vs.blob = thits.blob;
+            vs.slot_off = st.cache.slot_offsets();
+            vs.n_slots = st.cache.slots();
+            vs.h_res = tp_host_res.data();
+            st.ver.set_stream(st.stream);
+            st.ver.set_tp(&tp_ring, 1);
+            if (!st.ver.init(st.wt, g, st.ss, vs, st.head.loaded() ? &st.head : nullptr, max_rows, err)) {
+                std::fprintf(stderr, "xestrata serve: tensor parallel, CUDA%d: %s\n", st.dev, err.c_str());
+                return 1;
+            }
+            ver.set_tp(&tp_ring, 0);
+            ver.set_tp_peer(&st.ver);
+        }
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
                       batch_mtp ? batch_rows : std::max(o.spec, o.batch), err) ||
             (use_mtp &&
@@ -8217,6 +8567,30 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
             return 1;
         }
+        if (tp_st && use_mtp) {
+            GpuStage& st = *tp_st;
+            {
+                const strata::core::OnDevice on(st.dev);
+                tp_mtp.set_parkable_head(false);
+                if (!tp_mtp.bind(st.wt, &st.head, st.ver.final_R_all(), err)) {
+                    std::fprintf(stderr, "xestrata serve: tensor parallel, CUDA%d drafter: %s\n", st.dev, err.c_str());
+                    return 1;
+                }
+            }
+            const int max_rows = batch_mtp ? batch_rows : std::max(o.spec, o.batch);
+            if (!strata::kernels::tp_ring_open(tp_ring_mtp, (size_t) std::max<int64_t>(2048, 2 * max_rows) * (size_t) g.n_embd, 0,
+                                               st.dev, err)) {
+                std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
+                return 1;
+            }
+            tp_mtp.set_tp(&tp_ring_mtp, 1);
+            mtp.set_tp(&tp_ring_mtp, 0);
+            mtp.set_tp_peer(&tp_mtp, tp_worker.get(), ver.final_R_all(), st.ver.final_R_all(),
+                            (size_t) max_rows * (size_t) g.hc * (size_t) g.n_embd * sizeof(float));
+        }
+        if (tp_st)
+            std::fprintf(stderr, "xestrata serve: tensor parallel: every layer on CUDA0 and CUDA%d, each its half, two "
+                                 "exchanges a layer\n", tp_st->dev);
         double head_park_ms = 0.0;
         if (park_head && mtp.head_can_park()) {
             const auto t0 = Clock::now();
@@ -8289,6 +8663,12 @@ int main(int argc, char** argv) {
                     for (auto& u : stages[(size_t) st - 1]->bslots) sp_ptrs.push_back(u.get());
                 }
                 slots_ok = stage_ver(st).init_slots(sp_ptrs, err);
+            }
+            if (slots_ok && tp_st) {   // the tensor-parallel layout: GPU 1's verifier takes its own slot sessions
+                std::vector<strata::core::SessionState*> tp_ptrs;
+                for (auto& u : tp_st->bslots) tp_ptrs.push_back(u.get());
+                const strata::core::OnDevice on(tp_st->dev);
+                slots_ok = tp_st->ver.init_slots(tp_ptrs, err);
             }
             if (!slots_ok) {
                 std::fprintf(stderr, "xestrata serve: --batch is off: %s\n", err.c_str());
@@ -9005,6 +9385,12 @@ int main(int argc, char** argv) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
                 if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                // the tensor-parallel layout: the drafter's own pass on each GPU from its own rows (GPU 1's prompt
+                // path runs its own beside this one), not mirrored from GPU 0's
+                if (tp_st && use_mtp && mtp.loaded() && !batched && e.empty()) {
+                    if (!mtp.prefill_solo(R_rows, nxt.data(), T, p0, e)) return false;
+                    batched = true;
+                }
                 if (multi_gpu) {   // once per process: what the variable did
                     static bool said = false;
                     if (!said && (batched || (e.empty() && why != nullptr))) {
@@ -9072,6 +9458,17 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // the tensor-parallel layout: GPU 1's drafter takes its half of the prompt's draft K/V from its own rows
+        if (tp_st) {
+            tp_st->sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+                if (!use_mtp || !tp_mtp.loaded()) return true;
+                std::vector<int32_t> nxt((size_t) T);
+                for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
+                const char* why = nullptr;
+                if (tp_st->sp.draft_kv(tp_mtp, R_rows, nxt.data(), T, p0, e, &why)) return true;
+                return e.empty() && tp_mtp.prefill(R_rows, nxt.data(), T, p0, e);   // GPU 0's runs its own beside it
+            };
+        }
         // LAYER SPLIT, same process only: the conversation cache saves and restores every stage's session itself
         if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
             stages.back()->sp.on_chunk = std::move(sp.on_chunk);
@@ -10294,6 +10691,7 @@ int main(int argc, char** argv) {
             if (!one(0, ss, *bslot_ss[(size_t) b])) return false;
             for (auto& stp : stages)
                 if (!one(stp->dev, stp->ss, *stp->bslots[(size_t) b])) return false;
+            if (tp_st && !one(tp_st->dev, tp_st->ss, *tp_st->bslots[(size_t) b])) return false;   // GPU 1's half
             if (batch_mtp) {   // the prompt read built the main drafter's K/V: the slot's drafter continues from it
                 const strata::core::OnDevice on_mtp(mtp.device());   // both drafters' K/V (the last stage's GPU)
                 strata::core::ConversationKv image;
@@ -10314,6 +10712,25 @@ int main(int argc, char** argv) {
             // the main session's K/V is replaced by the slot's: K/V retained from a restore described the old one
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+            if (tp_st) {   // the tensor-parallel layout: a checkpoint holds GPU 0's half only
+                if (at != nullptr) { e = "tensor parallel: a slot's checkpoint holds one GPU's half"; return false; }
+                const strata::core::OnDevice on(tp_st->dev);
+                strata::core::SessionState& tf = *tp_st->bslots[(size_t) b];
+                if (!strata::gpu::device_sync()) { e = "batch slot restore: device sync failed"; return false; }
+                strata::core::ConversationCheckpoint ck;
+                ck.ids = bs[(size_t) b].ids;
+                const bool moved = strata::core::conversation_checkpoint_save(ck, tf, g, e) &&
+                                   strata::core::conversation_checkpoint_restore(ck, tp_st->ss, g, e);
+                strata::core::conversation_checkpoint_join(ck.gdn.data());
+                if (!moved) return false;
+                for (int64_t j = tf.qsa_ord0; j < tf.qsa_ord0 + tf.qsa_alloc; ++j) {
+                    strata::core::ConversationKv img;
+                    if (!strata::core::conversation_kv_save(img, tf.qsa_states[j], g, upto, true, e)) return false;
+                    if (!strata::gpu::device_sync()) { e = "batch slot restore: device sync failed"; return false; }
+                    if (!strata::core::conversation_kv_restore(img, tp_st->ss.qsa_states[j], g, upto, true, e)) return false;
+                }
+                if (!strata::gpu::device_sync()) { e = "batch slot restore: device sync failed"; return false; }
+            }
             strata::core::SessionState& from = *bslot_ss[(size_t) b];
             if (!strata::gpu::device_sync()) { e = "batch slot restore: device sync failed"; return false; }
             if (at != nullptr) {
@@ -10768,7 +11185,7 @@ int main(int argc, char** argv) {
             std::vector<strata::gpu::Event*>& v;
             ~PmEvents() { for (strata::gpu::Event* e : v) if (e) strata::gpu::event_destroy(e); }
         } pm_events{pm_copied};
-        // XPUWay STRATA_PIPED_DRAFT_FIRST (default on): the last stage's next window waits ON THE GPU for the chains the
+        // XeWay STRATA_PIPED_DRAFT_FIRST (default on): the last stage's next window waits ON THE GPU for the chains the
         // last verdict started (each slot's "drafted" event), so those few small kernels run first instead of beside a
         // whole window on the same card - the group they belong to is back on stage 0 a draft later, not a window later
         static const bool draft_first = [] {
@@ -12293,6 +12710,11 @@ int main(int argc, char** argv) {
                     strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
                     strata::gpu::stream_sync(st->stream);
                 }
+                if (tp_st) {   // the tensor-parallel layout: GPU 1's half of the session alike
+                    const strata::core::OnDevice on(tp_st->dev);
+                    strata::core::session_zero(tp_st->ss, g, nullptr, (void*) tp_st->stream);
+                    strata::gpu::stream_sync(tp_st->stream);
+                }
                 checks.clear();
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;
@@ -12704,7 +13126,7 @@ int main(int argc, char** argv) {
                     const uint64_t hb = mtp.parkable_head_bytes();
                     const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
                     size_t free = 0, total = 0;
-                    if (head_park_ms > 0 && mtp.head_can_park() && b0 - a0 > sp.chunk() && blob > 0 &&
+                    if (!tp_st && head_park_ms > 0 && mtp.head_can_park() && b0 - a0 > sp.chunk() && blob > 0 &&
                         strata::gpu::mem_info(&free, &total)) {
                         planned = true;
                         free = (size_t) strata::core::counted_free(free, start_free_b, o.vram_free_mib);
@@ -12787,7 +13209,7 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 const int64_t C = std::max<int64_t>(sp.chunk(), 1);
-                // XPUWay P3.5b (ported 2026-11-25 from IntelAIWay's p35b-one-run-yield-20261123; STRATA_P35B_ONE_RUN=0
+                // XeWay P3.5b (ported 2026-11-25 from IntelAIWay's p35b-one-run-yield-20261123; STRATA_P35B_ONE_RUN=0
                 // turns it off): with no slot decoding, the rest of the part goes to the prompt path as ONE run instead
                 // of one run per chunk, so a layer split's stages overlap (the next stage reads chunk c while this one
                 // reads chunk c + 1) instead of draining at every chunk, and the run stops at its next chunk boundary
@@ -12802,7 +13224,7 @@ int main(int argc, char** argv) {
                     return on;
                 }();
                 bool last_one_run = false;
-                // XPUWay STRATA_PROMPT_BESIDE=1 (implied by STRATA_SHARE=1): with slots decoding, the whole part
+                // XeWay STRATA_PROMPT_BESIDE=1 (implied by STRATA_SHARE=1): with slots decoding, the whole part
                 // is read on a thread of its own - the prompt path on its own streams (main_cs and each stage's), with
                 // its own buffers under --no-prefill-borrow - while this thread keeps the slots' windows going (the
                 // pipelined groups, or the serial windows).  The slots never stop for the read.  The adaptive tier stands
@@ -13014,7 +13436,7 @@ int main(int argc, char** argv) {
                     if (last_one_run) {
                         int calls = 0;
                         bool ystop = false;
-                        // XPUWay P3.5c (ported 2026-11-25 from p35c-handoff-stop-20261123; STRATA_P35C=0 turns it off):
+                        // XeWay P3.5c (ported 2026-11-25 from p35c-handoff-stop-20261123; STRATA_P35C=0 turns it off):
                         // with a layer split, stage 0 keeps its running state at the end of each chunk it reads (a
                         // checkpoint's copy), and a BYIELD also stops the run just before stage 0 hands a chunk on -
                         // stage 1 is then a chunk behind, so stage 0 is put back to that copy and the run ends where

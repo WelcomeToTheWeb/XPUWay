@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# packaging/build_package.sh - make XPUWay's installer for Linux x86-64 (native, and Linux in Windows' WSL2):
+# packaging/build_package.sh - make XeWay's installer for Linux x86-64 (native, and Linux in Windows' WSL2):
 #
-#   dist/xpuway-VERSION-linux-x86_64.run      one file: a shell header and the package (xz); `sh FILE --help`
-#   dist/xpuway_VERSION-1_amd64.deb           Ubuntu/Debian: sudo apt install ./xpuway_VERSION-1_amd64.deb
-#   dist/xpuway-VERSION-1.x86_64.rpm          Fedora/RHEL:   sudo dnf install ./xpuway-VERSION-1.x86_64.rpm
+#   dist/xeway-VERSION-linux-x86_64.run      one file: a shell header and the package (xz); `sh FILE --help`
+#   dist/xeway_VERSION-1_amd64.deb           Ubuntu/Debian: sudo apt install ./xeway_VERSION-1_amd64.deb
+#   dist/xeway-VERSION-1.x86_64.rpm          Fedora/RHEL:   sudo dnf install ./xeway-VERSION-1.x86_64.rpm
 #   dist/SHA256SUMS
-# The .run installs per user (~/.local/share/xpuway, no root); the deb and rpm install system-wide into /opt/xpuway
-# with /usr/bin/xpuway, and each user's configs go to ~/.local/share/xpuway (xpuway: SYSTEM_INSTALL).
+# The .run installs per user (~/.local/share/xeway, no root); the deb and rpm install system-wide into /opt/xeway
+# with /usr/bin/xeway, and each user's configs go to ~/.local/share/xeway (xeway: SYSTEM_INSTALL).
 #
 # The package holds the program files the repository tracks (git ls-files, plus new files not ignored; never configs/
 # or presets/, which are yours), the engine's source (LGPL: it goes with the binaries), the newest release of each
 # engine shape (release/NAME without its .venv, checked against its MANIFEST.sha256), Python wheels for those releases
-# (offline install) and packaging/setup.sh, which the .run starts.  Windows: packaging/windows/Install-XPUWay.ps1 takes
+# (offline install) and packaging/setup.sh, which the .run starts.  Windows: packaging/windows/Install-XeWay.ps1 takes
 # the .run into WSL.
 #
 #   packaging/build_package.sh [--formats run,deb,rpm] [--release NAME]... [--python 3.14] [--no-wheels] [--out DIR]
@@ -51,9 +51,9 @@ fi
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/xpuway-pkg.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/xeway-pkg.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-NAME="xpuway-$VERSION"
+NAME="xeway-$VERSION"
 S="$WORK/$NAME"
 mkdir -p "$S"
 
@@ -144,15 +144,15 @@ PSIZE=$(stat -c %s "$WORK/payload.tar.xz")
 USIZE=$(du -sk "$S" | cut -f1)
 cat > "$RUN" <<EOF
 #!/bin/sh
-# XPUWay $VERSION installer for Linux x86-64 - native, or Linux in Windows' WSL2.
+# XeWay $VERSION installer for Linux x86-64 - native, or Linux in Windows' WSL2.
 #   sh $NAME-linux-x86_64.run [--deps] [--router] [--prefix DIR] [--check] [--uninstall [--purge]] [--help]
 #   sh $NAME-linux-x86_64.run --extract DIR      only unpack it into DIR
-# Built $(date -u +%Y-%m-%d) from XPUWay $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo ?); releases: ${RELEASES[*]}
+# Built $(date -u +%Y-%m-%d) from XeWay $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo ?); releases: ${RELEASES[*]}
 set -e
 PSUM=$PSUM
 PSIZE=$PSIZE
 USIZE_KB=$USIZE
-SKIP=\$(awk '/^__XPUWAY_PAYLOAD__\$/ { print NR + 1; exit }' "\$0")
+SKIP=\$(awk '/^__XEWAY_PAYLOAD__\$/ { print NR + 1; exit }' "\$0")
 command -v xz >/dev/null 2>&1 || { echo "error: xz is needed to unpack: sudo apt install xz-utils" >&2; exit 1; }
 if [ "\$1" = "--extract" ]; then
     D="\${2:?--extract needs a folder}"; mkdir -p "\$D"
@@ -165,7 +165,7 @@ case "\$1" in -h|--help) ;; *)
         [ "\$(tail -n +"\$SKIP" "\$0" | sha256sum | cut -c1-64)" = "\$PSUM" ] || { echo "error: this file is damaged (checksum): download it again" >&2; exit 1; }
     fi ;;
 esac
-T=\$(mktemp -d "\${TMPDIR:-/tmp}/xpuway-install.XXXXXX")
+T=\$(mktemp -d "\${TMPDIR:-/tmp}/xeway-install.XXXXXX")
 trap 'rm -rf "\$T"' EXIT INT TERM
 FREE=\$(df -Pk "\$T" | awk 'NR == 2 { print \$4 }')
 [ "\${FREE:-0}" -gt "\$USIZE_KB" ] || { echo "error: \$((USIZE_KB / 1024)) MiB are needed in \$T to unpack (set TMPDIR to a larger folder)" >&2; exit 1; }
@@ -174,35 +174,36 @@ tail -n +"\$SKIP" "\$0" | xz -dc | tar -x -C "\$T"
 rc=0
 bash "\$T/$NAME/packaging/setup.sh" "\$@" || rc=\$?
 exit \$rc
-__XPUWAY_PAYLOAD__
+__XEWAY_PAYLOAD__
 EOF
 cat "$WORK/payload.tar.xz" >> "$RUN"
 chmod +x "$RUN"
 rm -f "$WORK/payload.tar.xz"
 ARCHIVES+=("$(basename "$RUN")")
-cp "$HERE/packaging/windows/Install-XPUWay.ps1" "$OUT/" 2>/dev/null || true
+cp "$HERE/packaging/windows/Install-XeWay.ps1" "$OUT/" 2>/dev/null || true
 fi
 
-# ---- deb and rpm: the same tree under /opt/xpuway, system-wide ------------------------------------------------------
+# ---- deb and rpm: the same tree under /opt/xeway, system-wide ------------------------------------------------------
 if want deb || want rpm; then
     ROOT="$WORK/root"
-    mkdir -p "$ROOT/opt" "$ROOT/usr/bin" "$ROOT/usr/share/doc/xpuway"
-    cp -a "$S" "$ROOT/opt/xpuway"
-    rm -f "$ROOT/opt/xpuway/packaging/installed-files.txt"
-    rm -rf "$ROOT/opt/xpuway/configs" "$ROOT/opt/xpuway/presets"
-    echo "installed by the deb/rpm package: each user's configs and presets are in ~/.local/share/xpuway" \
-        > "$ROOT/opt/xpuway/SYSTEM_INSTALL"
-    chmod 0755 "$ROOT/opt/xpuway/xpuway" "$ROOT/opt/xpuway/packaging/system-setup.sh"
-    ln -s ../../opt/xpuway/xpuway "$ROOT/usr/bin/xpuway"
-    cp "$HERE/LICENSE" "$ROOT/usr/share/doc/xpuway/copyright"
+    mkdir -p "$ROOT/opt" "$ROOT/usr/bin" "$ROOT/usr/share/doc/xeway"
+    cp -a "$S" "$ROOT/opt/xeway"
+    rm -f "$ROOT/opt/xeway/packaging/installed-files.txt"
+    rm -rf "$ROOT/opt/xeway/configs" "$ROOT/opt/xeway/presets"
+    echo "installed by the deb/rpm package: each user's configs and presets are in ~/.local/share/xeway" \
+        > "$ROOT/opt/xeway/SYSTEM_INSTALL"
+    chmod 0755 "$ROOT/opt/xeway/xeway" "$ROOT/opt/xeway/packaging/system-setup.sh"
+    ln -s ../../opt/xeway/xeway "$ROOT/usr/bin/xeway"
+    ln -s ../../opt/xeway/xeway "$ROOT/usr/bin/xpuway"   # the name before the rename (2026-12-07)
+    cp "$HERE/LICENSE" "$ROOT/usr/share/doc/xeway/copyright"
     chmod -R u+rwX,go+rX,go-w "$ROOT"
     SUMMARY="Run large language models on Intel Arc GPUs (XeStrata engine, terminal UI, web chat)"
-    DESC="XPUWay sets up, downloads and runs local LLMs (Qwen 3.8 Flash-Next, Qwen4-35B-A3B and others) on one or more
+    DESC="XeWay sets up, downloads and runs local LLMs (Qwen 3.8 Flash-Next, Qwen4-35B-A3B and others) on one or more
 Intel Arc / Arc Pro GPUs with the XeStrata SYCL engine, behind an OpenAI- and Anthropic-compatible API, with a
 terminal UI, a web chat, a monitor and a benchmark. Engines are prebuilt; each user's configs live in
-~/.local/share/xpuway and models in ~/.local/share/xestrata."
+~/.local/share/xeway and models in ~/.local/share/xestrata."
     MAINT="WelcomeToTheWeb <187766306+WelcomeToTheWeb@users.noreply.github.com>"
-    URL="https://github.com/WelcomeToTheWeb/XPUWay"
+    URL="https://github.com/WelcomeToTheWeb/XeWay"
 fi
 
 if want deb; then
@@ -211,7 +212,7 @@ if want deb; then
     cp -a "$ROOT" "$DEB"
     mkdir -p "$DEB/DEBIAN"
     {
-        echo "Package: xpuway"
+        echo "Package: xeway"
         echo "Version: $VERSION-1"
         echo "Architecture: amd64"
         echo "Maintainer: $MAINT"
@@ -224,11 +225,11 @@ if want deb; then
         echo "Description: $SUMMARY"
         echo "$DESC" | sed 's/^/ /'
     } > "$DEB/DEBIAN/control"
-    printf '#!/bin/sh\nset -e\nif [ "$1" = configure ]; then /opt/xpuway/packaging/system-setup.sh configure; fi\n' > "$DEB/DEBIAN/postinst"
-    printf '#!/bin/sh\nset -e\ncase "$1" in remove|upgrade|deconfigure) /opt/xpuway/packaging/system-setup.sh remove ;; esac\n' > "$DEB/DEBIAN/prerm"
-    printf '#!/bin/sh\nset -e\nif [ "$1" = purge ]; then rm -rf /opt/xpuway; fi\n' > "$DEB/DEBIAN/postrm"
+    printf '#!/bin/sh\nset -e\nif [ "$1" = configure ]; then /opt/xeway/packaging/system-setup.sh configure; fi\n' > "$DEB/DEBIAN/postinst"
+    printf '#!/bin/sh\nset -e\ncase "$1" in remove|upgrade|deconfigure) /opt/xeway/packaging/system-setup.sh remove ;; esac\n' > "$DEB/DEBIAN/prerm"
+    printf '#!/bin/sh\nset -e\nif [ "$1" = purge ]; then rm -rf /opt/xeway; fi\n' > "$DEB/DEBIAN/postrm"
     chmod 0755 "$DEB/DEBIAN/postinst" "$DEB/DEBIAN/prerm" "$DEB/DEBIAN/postrm"
-    F="xpuway_${VERSION}-1_amd64.deb"
+    F="xeway_${VERSION}-1_amd64.deb"
     dpkg-deb --root-owner-group -Zxz -z6 --build "$DEB" "$OUT/$F" >/dev/null
     rm -rf "$DEB"
     ARCHIVES+=("$F")
@@ -240,10 +241,10 @@ if want rpm; then
     mkdir -p "$R/SPECS" "$R/RPMS"
     ( cd "$ROOT" && find . -mindepth 1 \( -type f -o -type l \) | sed 's|^\.||' ) \
         | grep -v '^/usr/share/doc/' | sed 's/^/"/; s/$/"/' > "$R/files.txt"
-    ( cd "$ROOT" && find ./opt/xpuway -mindepth 1 -type d | sed 's|^\.||' ) | sed 's/^/%dir "/; s/$/"/' >> "$R/files.txt"
+    ( cd "$ROOT" && find ./opt/xeway -mindepth 1 -type d | sed 's|^\.||' ) | sed 's/^/%dir "/; s/$/"/' >> "$R/files.txt"
     grep -q '%' <(sed 's/^%dir //' "$R/files.txt") && { echo "error: a file name holds %, which rpm cannot list" >&2; exit 1; }
-    cat > "$R/SPECS/xpuway.spec" <<SPEC
-Name:           xpuway
+    cat > "$R/SPECS/xeway.spec" <<SPEC
+Name:           xeway
 Version:        $VERSION
 Release:        1
 Summary:        $SUMMARY
@@ -266,24 +267,24 @@ $DESC
 cp -a "$ROOT"/. %{buildroot}/
 
 %post
-/opt/xpuway/packaging/system-setup.sh configure
+/opt/xeway/packaging/system-setup.sh configure
 
 %preun
 # 0: removed (not an upgrade, whose new %post already ran)
-if [ "\$1" -eq 0 ]; then /opt/xpuway/packaging/system-setup.sh remove; fi
+if [ "\$1" -eq 0 ]; then /opt/xeway/packaging/system-setup.sh remove; fi
 
 %posttrans
 # an upgrade: the old version's release folders are gone now but for their .venv
-/opt/xpuway/packaging/system-setup.sh configure >/dev/null 2>&1 || true
+/opt/xeway/packaging/system-setup.sh configure >/dev/null 2>&1 || true
 
 %files -f $R/files.txt
-%dir /opt/xpuway
-%dir /usr/share/doc/xpuway
-%doc /usr/share/doc/xpuway/copyright
+%dir /opt/xeway
+%dir /usr/share/doc/xeway
+%doc /usr/share/doc/xeway/copyright
 SPEC
     mkdir -p "$R/db"
-    rpmbuild --quiet --define "_topdir $R" --define "_dbpath $R/db" --define "_rpmdir $R/RPMS" -bb "$R/SPECS/xpuway.spec"
-    F="xpuway-${VERSION}-1.x86_64.rpm"
+    rpmbuild --quiet --define "_topdir $R" --define "_dbpath $R/db" --define "_rpmdir $R/RPMS" -bb "$R/SPECS/xeway.spec"
+    F="xeway-${VERSION}-1.x86_64.rpm"
     mv "$R/RPMS/x86_64/$F" "$OUT/$F"
     rm -rf "$R"
     ARCHIVES+=("$F")

@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XeWay · Settings</title>
+<script>
+try { const t = localStorage.getItem("xestrata.theme"); document.documentElement.dataset.theme =
+  t || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"); } catch (e) {}
+</script>
+<style>
+:root{--bg:#f4f5f7;--surface:#fff;--surface-2:#eceef1;--line:#d9dce1;--ink:#1b1c1f;--ink-soft:#33353a;--muted:#5e6168;
+  --accent:#0075e6;--accent-text:#0069d1;--accent-tint:#e5f1fe;--ok:#00875a;--warn:#a36200;--bad:#c93a3a;--bad-tint:#fdeaea;
+  --r:10px;--shadow:0 1px 2px rgba(20,22,26,.06)}
+[data-theme="dark"]{--bg:#151517;--surface:#1c1c1f;--surface-2:#242428;--line:#333338;--ink:#e8e8ea;--ink-soft:#c9c9cd;
+  --muted:#8e8e94;--accent:#0087ff;--accent-text:#4da8ff;--accent-tint:rgba(0,135,255,.14);--ok:#00d787;--warn:#ffaf00;
+  --bad:#ff5f5f;--bad-tint:rgba(255,95,95,.12)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Outfit",system-ui,-apple-system,"Segoe UI",sans-serif}
+header{display:flex;align-items:center;gap:14px;padding:14px 24px;border-bottom:1px solid var(--line);background:var(--surface)}
+header .name{font-weight:700;letter-spacing:.02em}
+header .name b{color:var(--accent-text)}
+header nav{margin-left:auto;display:flex;gap:16px;align-items:center}
+header a{color:var(--muted);text-decoration:none}
+header a:hover{color:var(--accent-text)}
+button.icon{background:none;border:1px solid var(--line);border-radius:6px;color:var(--ink-soft);padding:3px 9px;cursor:pointer;font:inherit}
+main{max-width:1100px;margin:0 auto;padding:24px;display:grid;gap:20px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:20px}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 14px;font-weight:600}
+p.lead{margin:0;color:var(--muted)}
+.form{display:grid;grid-template-columns:140px 1fr;gap:14px 18px;align-items:start}
+.form>label{color:var(--muted);padding-top:7px}
+select,input[type=text]{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:7px;
+  padding:7px 10px;min-width:280px;max-width:100%}
+select:focus,input:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.seg{display:inline-flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{font:inherit;border:0;border-right:1px solid var(--line);background:var(--surface);color:var(--ink-soft);
+  padding:7px 14px;cursor:pointer}
+.seg button:last-child{border-right:0}
+.seg button[aria-pressed=true]{background:var(--accent-tint);color:var(--accent-text);font-weight:600}
+.hint{color:var(--muted);font-size:13px;margin-top:5px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:4px 12px;cursor:pointer;
+  user-select:none;color:var(--ink-soft)}
+.chip input{accent-color:var(--accent);margin:0}
+.chip.on{border-color:var(--accent);background:var(--accent-tint);color:var(--accent-text)}
+.chip .now{font-size:11px;color:var(--muted)}
+.actions{display:flex;gap:12px;align-items:center;margin-top:18px;flex-wrap:wrap}
+button.primary{font:inherit;font-weight:600;background:var(--accent);color:#fff;border:0;border-radius:8px;padding:9px 20px;cursor:pointer}
+button.primary:disabled{opacity:.45;cursor:not-allowed}
+button.quiet{font:inherit;background:none;border:1px solid var(--line);color:var(--ink-soft);border-radius:8px;padding:6px 14px;cursor:pointer}
+button.quiet.bad{color:var(--bad);border-color:var(--bad)}
+.note{color:var(--muted);font-size:13px}
+.err{color:var(--bad);background:var(--bad-tint);border-radius:7px;padding:8px 12px;font-size:14px}
+.run{border-top:1px solid var(--line);padding-top:16px;margin-top:16px}
+.run:first-of-type{border-top:0;padding-top:0;margin-top:0}
+.run-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.run-head .title{font-weight:600}
+.run-head .meta{color:var(--muted);font-size:13px}
+.run-head .tools{margin-left:auto;display:flex;gap:8px}
+.badge{font-size:12px;border-radius:999px;padding:1px 9px;border:1px solid var(--line);color:var(--muted)}
+.badge.running{color:var(--accent-text);border-color:var(--accent)}
+.badge.done{color:var(--ok);border-color:var(--ok)}
+.badge.failed,.badge.stopped{color:var(--warn);border-color:var(--warn)}
+.progress{height:6px;background:var(--surface-2);border-radius:3px;overflow:hidden;margin:10px 0}
+.progress>div{height:100%;background:var(--accent);transition:width .4s}
+table{border-collapse:collapse;width:100%;margin-top:10px;font-variant-numeric:tabular-nums;font-size:14px}
+th{text-align:right;font-weight:600;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.05em;
+  padding:6px 10px;border-bottom:1px solid var(--line)}
+td{text-align:right;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left;white-space:normal}
+td.bar{width:28%;text-align:left}
+.barwrap{display:flex;align-items:center;gap:8px}
+.barwrap .b{height:10px;border-radius:3px;background:var(--accent);min-width:2px}
+.barwrap .b.alt{background:var(--muted)}
+.up{color:var(--ok)} .down{color:var(--bad)}
+.machine{color:var(--muted);font-size:13px;margin-top:8px}
+.empty{color:var(--muted)}
+@media (max-width:720px){.form{grid-template-columns:1fr}.form>label{padding-top:0}select,input[type=text]{min-width:0;width:100%}}
+</style>
+</head>
+<body>
+<header>
+  <span class="name">Xe<b>Way</b> · Settings</span>
+  <nav><a href="/">Chat</a><a href="/dashboard">Monitor</a><a href="/bench">Benchmark</a>
+    <button class="icon" id="theme" title="Light or dark">◐</button></nav>
+</header>
+<main>
+  <section class="card">
+    <h1>How each model runs</h1>
+    <p class="lead">The same settings as the terminal UI's (xeway's own): how a model uses the cards, how many chats it
+      takes at once, its context and KV cache. A running model takes a change when it starts again: <em>Save and
+      restart</em> does that now.</p>
+    <div id="why" class="err" hidden></div>
+  </section>
+  <section class="card" id="models"><p class="empty">Reading the models ...</p></section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+$("theme").onclick = () => {
+  const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem("xestrata.theme", t); } catch (e) {}
+};
+let OPTS = null;
+const picked = {};          // model id -> {key: value} changed on the page, not yet saved
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {cache: "no-store"} :
+    {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json", "X-XeWay-Settings": "1"},
+     body: JSON.stringify(body)});
+  const d = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d;
+}
+function render() {
+  const why = $("why");
+  why.hidden = OPTS.may_change;
+  why.textContent = OPTS.why_not || "";
+  if (!OPTS.models.length) { $("models").innerHTML = '<p class="empty">No models are installed yet (xeway, n).</p>'; return; }
+  $("models").innerHTML = OPTS.models.map((m) => {
+    const ch = picked[m.id] || {};
+    const rows = m.toggles.map((t) => {
+      const cur = t.key in ch ? ch[t.key] : t.current;
+      const seg = t.values.map((v) => `<button type="button" data-m="${esc(m.id)}" data-k="${esc(t.key)}" data-v='${esc(JSON.stringify(v))}'
+        aria-pressed="${JSON.stringify(v) === JSON.stringify(cur)}">${esc(t.words[JSON.stringify(v)] || v)}</button>`).join("");
+      return `<label>${esc(t.title)}</label><div><div class="seg">${seg}</div><div class="hint">${esc(t.note || "")}</div></div>`;
+    }).join("");
+    const dirty = Object.keys(ch).length > 0;
+    return `<div class="run"><div class="run-head"><span class="title">${esc(m.label || m.id)}</span>
+        <span class="meta mono">${esc(m.id)}</span>${m.running ? '<span class="badge running">running</span>' : ""}</div>
+      ${m.error ? `<div class="err">${esc(m.error)}</div>` : `<div class="form" style="margin-top:12px">${rows}</div>`}
+      <div class="actions"><button class="primary" data-save="${esc(m.id)}" ${dirty && OPTS.may_change ? "" : "disabled"}>${m.running ? "Save and restart" : "Save"}</button>
+        ${m.running ? `<button class="quiet" data-save-only="${esc(m.id)}" ${dirty && OPTS.may_change ? "" : "disabled"}>Save for the next start</button>` : ""}
+        <span class="note" id="note-${esc(m.id)}">${esc(m.note || "")}</span></div></div>`;
+  }).join("");
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-k]");
+  if (b) {
+    const m = OPTS.models.find((x) => x.id === b.dataset.m), t = m.toggles.find((x) => x.key === b.dataset.k);
+    const v = JSON.parse(b.dataset.v), ch = picked[m.id] = picked[m.id] || {};
+    if (JSON.stringify(v) === JSON.stringify(t.current)) delete ch[t.key]; else ch[t.key] = v;
+    render();
+    return;
+  }
+  const s = e.target.closest("button[data-save],button[data-save-only]");
+  if (!s) return;
+  const id = s.dataset.save || s.dataset.saveOnly, restart = !!s.dataset.save;
+  const note = $(`note-${id}`);
+  s.disabled = true;
+  note.textContent = "saving ...";
+  try {
+    const d = await api("/api/settings/apply", {model: id, settings: picked[id] || {}, restart});
+    delete picked[id];
+    OPTS = await api("/api/settings");
+    render();
+    $(`note-${id}`).textContent = d.note || "saved";
+  } catch (err) {
+    note.textContent = "";
+    note.insertAdjacentHTML("afterend", `<div class="err" style="margin-top:8px">${esc(err.message)}</div>`);
+    s.disabled = false;
+  }
+});
+async function load() {
+  try { OPTS = await api("/api/settings"); render(); }
+  catch (err) { $("models").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+}
+load();
+setInterval(async () => { if (!Object.keys(picked).length) await load(); }, 15000);
+</script>
+</body>
+</html>

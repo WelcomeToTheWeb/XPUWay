@@ -17,8 +17,10 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/tp_worker.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/kernels/tp_exchange.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -234,6 +236,11 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    /// The tensor-parallel layout: this GPU's half of every layer, the partial sums exchanged through `ring` before
+    /// each hyper-connection write.  On GPU 0's prompt path, `set_tp_peer` names GPU 1's: each run() runs it on
+    /// `worker` beside this one, over the same chunks (both laid out for the same chunk).
+    void set_tp(strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_gpu_ = gpu; }
+    void set_tp_peer(Prefill* peer, core::TpWorker* worker) { tp_peer_ = peer; tp_worker_ = worker; }
 
     const PrefillStats& stats() const { return stats_; }
     void set_stats(const PrefillStats& stats) { stats_ = stats; }
@@ -264,7 +271,7 @@ public:
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
 
-    /// XPUWay shared pass (STRATA_PREFILL_GPU_GROUP layers only): rows of other sequences (a decode window's) that
+    /// XeWay shared pass (STRATA_PREFILL_GPU_GROUP layers only): rows of other sequences (a decode window's) that
     /// ride in a MoE layer's expert products.  on_moe_extra fills `rows` (0: none), x (rows x n_embd FP32, the
     /// experts' input), ids and w (rows x n_expert_used: the router's picks and weights) and out (rows x n_embd: the
     /// routed experts' weighted sum, no shared expert), all on this stage's device, and enqueues on `stream` whatever
@@ -346,6 +353,10 @@ private:
     bool latent_mmq_d(int64_t l, int64_t T, int64_t K, Impl& m, std::string& err);   // latent: D, U's tables
     bool latent_mmq_u(int64_t l, int64_t T, int64_t K, Impl& m, std::string& err);   // latent: U into Dm
     std::unique_ptr<Impl> impl_;
+    strata::kernels::TpRing* tp_ring_ = nullptr;
+    int tp_gpu_ = 0;
+    Prefill* tp_peer_ = nullptr;
+    core::TpWorker* tp_worker_ = nullptr;
     PrefillStats stats_;
 };
 

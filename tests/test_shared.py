@@ -1,4 +1,4 @@
-"""xpuway's shared-pass setting (a layer split's), without a GPU.
+"""xeway's shared-pass setting (a layer split's), without a GPU.
 Run: python3 -m unittest discover -s tests"""
 import json
 import sys

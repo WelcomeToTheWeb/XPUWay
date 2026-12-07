@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// serve/web/dashboard.js - the Monitor tab's dashboard parts (XPUWay): every card (GET /api/xpu, serve/xpu_stats.py) on
+// serve/web/dashboard.js - the Monitor tab's dashboard parts (XeWay): every card (GET /api/xpu, serve/xpu_stats.py) on
 // XPUs, and every stream running at once (/metrics live.slots, from app.js' own poll) on Overview.  Loaded after app.js;
 // it reads app.js' lastMetrics and headers() and works only while the Monitor tab is open.  Everything is inside one
 // function: app.js has names of its own ($, esc, fmt, spark, ...) in the page's global scope.
@@ -118,7 +118,7 @@ function spark(values, max, c) {
 // ------------------------------------------------------------------ state
 
 let xpu = null, met = null, lastOk = 0, xpuErr = "";
-// XPUWay's router: every running model (GET api/router) and each one's /metrics (X-XPUWay-Model picks it); empty when
+// XeWay's router: every running model (GET api/router) and each one's /metrics (X-XeWay-Model picks it); empty when
 // the page is served by a model's own port
 let routed = [], routedAt = 0;
 const others = new Map();   // model id -> {met, err}
@@ -218,10 +218,10 @@ function renderPowerVram() {
   if (cards.length) {
     const w = cards.reduce((a, c) => a + (c.power || 0), 0);
     html("k-power", `${fmt(w)}<small>W</small>`);
-    text("k-power-s", cards.map((c) => `xpu${c.index} ${fmt(c.power)} W`).join(" · "));
+    text("k-power-s", cards.map((c) => `xe${c.index} ${fmt(c.power)} W`).join(" · "));
     const used = cards.reduce((a, c) => a + (c.mem_used || 0), 0), tot = cards.reduce((a, c) => a + (c.mem_total || 0), 0);
     html("k-vram", `${gib(used)}<small>/ ${gib(tot, 0)} GiB</small>`);
-    text("k-vram-s", cards.map((c) => `xpu${c.index} ${fmt(pct(c.mem_used, c.mem_total))}%`).join(" · "));
+    text("k-vram-s", cards.map((c) => `xe${c.index} ${fmt(pct(c.mem_used, c.mem_total))}%`).join(" · "));
   } else if (met && met.hardware) {
     const hw = met.hardware;
     html("k-power", `${fmt(hw.gpu_power)}<small>W</small>`); text("k-power-s", "the server's card only");
@@ -241,7 +241,7 @@ async function readModels() {
   if (routed.length < 2) return;
   await Promise.all(routed.filter((m) => !m.current).map(async (m) => {
     try {
-      const r = await fetch("metrics", {headers: {...headers(), "X-XPUWay-Model": m.id}, cache: "no-store"});
+      const r = await fetch("metrics", {headers: {...headers(), "X-XeWay-Model": m.id}, cache: "no-store"});
       others.set(m.id, r.ok ? {met: await r.json(), err: ""}
                             : {met: null, err: r.status === 401 ? "needs its API key (About > Settings)" : `HTTP ${r.status}`});
     } catch (e) { others.set(m.id, {met: null, err: e.message}); }
@@ -264,7 +264,7 @@ function renderModels() {
     busyAll += busy; rateAll += rate;
     const cards = ((mm && mm.hardware && mm.hardware.gpus) || []).map((g) => {
       const c = ((xpu && xpu.cards) || []).find((x) => x.pci === g.pci);
-      return c ? `xpu${c.index}` : g.pci;
+      return c ? `xe${c.index}` : g.pci;
     });
     const word = {idle: "idle", generating: "generating", reading: "reading", queued: "queued", loading: "loading",
                   error: "error", unloaded: "unloaded", unknown: "–"}[st] || st;
@@ -292,7 +292,7 @@ function cardModels() {
 }
 
 // ------------------------------------------------------------------ Overview's XPU rows (the terminal UI's Running view)
-// the model's name over the state (XPUWay's label: alias · model quant), when the server was started by xpuway
+// the model's name over the state (XeWay's label: alias · model quant), when the server was started by xeway
 function renderModel() {
   const el = document.getElementById("d-model");
   const name = typeof health === "object" && health ? health.model_label || "" : "";
@@ -327,7 +327,7 @@ function renderXpuRows() {
       const vram = pct(c.mem_used, c.mem_total);
       const temp = `${fmt(c.temp)}°C${num(c.mem_temp) ? ` <span class="muted">(memory ${fmt(c.mem_temp)}°C)</span>` : ""}`;
       return `<div class="xrow">
-        <div class="xrow__head"><b>xpu${c.index}</b><span>${esc(c.name || "Intel GPU")}</span><span class="muted mono">${esc(c.pci)}</span>
+        <div class="xrow__head"><b>xe${c.index}</b><span>${esc(c.name || "Intel GPU")}</span><span class="muted mono">${esc(c.pci)}</span>
           ${link ? `<span class="muted${below ? " warn" : ""}">${esc(link)}</span>` : ""}<span class="xrow__use${roles.length ? " on" : ""}">${esc(use)}</span></div>
         ${meter("Load", pct(load, 100), `${fmt(load, 1)}%`, (h.compute || []).some(num) ? h.compute : h.busy, 100)}
         ${meter("VRAM", vram, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`, (h.mem_used || []).map((b) => (num(b) ? b / 1073741824 : b)),
@@ -388,7 +388,7 @@ function renderCards() {
     const eng = [["All engines", c.busy], ["Copy", c.copy], ["Render", c.render], ["Media", c.media]]
       .map(([k, v]) => `<div class="fact"><span>${k}</span><b>${fmt(v)}<small>%</small></b></div>`).join("");
     return `<div class="panel xpu">
-      <div class="top"><i class="swatch" style="background:${color(c.index)}"></i><div><div class="title">xpu${c.index} · ${esc(c.name || "Intel GPU")}</div>
+      <div class="top"><i class="swatch" style="background:${color(c.index)}"></i><div><div class="title">xe${c.index} · ${esc(c.name || "Intel GPU")}</div>
         <div class="sub">${esc(c.pci)}${c.mem_type ? ` · ${esc(c.mem_type.toUpperCase())}` : ""}</div></div><div class="tags">${tags.join("")}</div></div>
       <div class="xbody">
         <div class="ring" title="The busiest engine class of the card"><svg viewBox="0 0 120 120"><circle class="track" cx="60" cy="60" r="50" fill="none" stroke-width="10"/>
@@ -421,10 +421,10 @@ function renderTimeline() {
   const meta = {busy: ["%", 100, 0], compute: ["%", 100, 0], mem_bw: ["%", null, 1], power: ["W", null, 0], temp: ["°C", null, 0],
                 pcie_rx: ["MB/s", null, 1], pcie_tx: ["MB/s", null, 1], freq: ["MHz", null, 0], mem_used: ["GiB", null, 1]}[metric] || ["", null, 0];
   const conv = metric.startsWith("pcie") ? (v) => (num(v) ? v / 1e6 : v) : metric === "mem_used" ? (v) => (num(v) ? v / 1073741824 : v) : (v) => v;
-  const series = cards.map((c) => ({name: `xpu${c.index}`, color: color(c.index), values: (((xpu.history || {})[c.pci] || {})[metric] || []).map(conv)}));
+  const series = cards.map((c) => ({name: `xe${c.index}`, color: color(c.index), values: (((xpu.history || {})[c.pci] || {})[metric] || []).map(conv)}));
   lineChart($("xchart"), series, {unit: meta[0], max: metric === "mem_used" ? Math.max(...cards.map((c) => (c.mem_total || 0) / 1073741824)) : meta[1], digits: meta[2],
     floor: {mem_bw: 5, power: 100, temp: 50, pcie_rx: 10, pcie_tx: 10, freq: 1000}[metric] || 1});
-  html("xlegend", cards.map((c) => `<span><i style="background:${color(c.index)}"></i>xpu${c.index} · ${esc(c.layers && c.layers !== "all" ? `layers ${c.layers}` : c.name || "")}</span>`).join(""));
+  html("xlegend", cards.map((c) => `<span><i style="background:${color(c.index)}"></i>xe${c.index} · ${esc(c.layers && c.layers !== "all" ? `layers ${c.layers}` : c.name || "")}</span>`).join(""));
 }
 
 // ------------------------------------------------------------------ streams
@@ -474,7 +474,7 @@ function renderSystem() {
   html("engine-kv", kv.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join(""));
 }
 
-window.xpuwayDash = {redraw: () => { tick().catch(() => {}); }};   // app.js: a Monitor part was opened
+window.xewayDash = {redraw: () => { tick().catch(() => {}); }};   // app.js: a Monitor part was opened
 addEventListener("resize", () => redraw());
 loop();
 })();

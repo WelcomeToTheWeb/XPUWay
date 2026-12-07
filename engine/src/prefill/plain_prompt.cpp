@@ -1234,7 +1234,7 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
     return true;
 }
 
-// XeMaya's layer-split prompt (XPUWay: for a remote segment, its worker's steps, and XeMaya's model paths; upstream's
+// XeMaya's layer-split prompt (XeWay: for a remote segment, its worker's steps, and XeMaya's model paths; upstream's
 // prompt_split above reads every other local split)
 // XeMaya: in three steps (prompt_open, prompt_step, prompt_close), which a segment worker's link drives as well; with
 // a remote segment each chunk's last rows go over the link after this engine's stages, and its pick comes back.

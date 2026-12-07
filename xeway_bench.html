@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>XPUWay · Benchmark</title>
+<title>XeWay · Benchmark</title>
 <script>
 try { const t = localStorage.getItem("xestrata.theme"); document.documentElement.dataset.theme =
   t || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"); } catch (e) {}
@@ -82,8 +82,8 @@ td.bar{width:28%;text-align:left}
 </head>
 <body>
 <header>
-  <span class="name">XPU<b>Way</b> · Benchmark</span>
-  <nav><a href="/">Chat</a><a href="/dashboard">Monitor</a>
+  <span class="name">Xe<b>Way</b> · Benchmark</span>
+  <nav><a href="/">Chat</a><a href="/dashboard">Monitor</a><a href="/settings">Settings</a>
     <button class="icon" id="theme" title="Light or dark">◐</button></nav>
 </header>
 <main>
@@ -141,7 +141,7 @@ $("theme").onclick = () => {
 
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: "POST", body: JSON.stringify(body),
-    headers: {"Content-Type": "application/json", "X-XPUWay-Bench": "1"}});
+    headers: {"Content-Type": "application/json", "X-XeWay-Bench": "1"}});
   const j = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   return j;
@@ -276,7 +276,7 @@ function runHtml(j, live) {
       <div class="progress"><div style="width:${pr && pr.total ? Math.round(100 * pr.done / pr.total) : 4}%"></div></div>` :
       j.status !== "done" ? `<div class="note">${esc(j.phase || "")}</div>` : ""}
     ${table(j)}
-    <div class="machine">${esc(env.kernel ? "Linux " + env.kernel : "")}${cards.length ? " · " + esc(cards.length + " × " + [...new Set(cards)].join(", ")) : ""}${env.cpu ? " · " + esc(env.cpu) : ""}${env.ram_gib ? " · " + env.ram_gib + " GiB RAM" : ""}${env.xpuway ? " · XPUWay " + esc(env.xpuway) : ""}</div></div>`;
+    <div class="machine">${esc(env.kernel ? "Linux " + env.kernel : "")}${cards.length ? " · " + esc(cards.length + " × " + [...new Set(cards)].join(", ")) : ""}${env.cpu ? " · " + esc(env.cpu) : ""}${env.ram_gib ? " · " + env.ram_gib + " GiB RAM" : ""}${env.xeway ? " · XeWay " + esc(env.xeway) : ""}</div></div>`;
 }
 
 function drawState() {
@@ -302,7 +302,7 @@ async function refresh() {          // load once (buttons call it); loop() keeps
     wasActive = now;
     drawState(); drawForm();
   } catch (e) {
-    $("err").textContent = "The router does not answer (" + e.message + "). The benchmark page needs XPUWay's router: xpuway router on";
+    $("err").textContent = "The router does not answer (" + e.message + "). The benchmark page needs XeWay's router: xeway router on";
     $("err").hidden = false;
   }
 }

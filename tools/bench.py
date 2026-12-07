@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""XPUWay speed bench: decode speed of a running server, saved where reboots don't wipe it.
+"""XeWay speed bench: decode speed of a running server, saved where reboots don't wipe it.
 
 Runs a fixed prompt set at 1, 2, 4 ... requests at once against an OpenAI-compatible server
-(XPUWay router or server), and records each request's engine timings plus the whole batch's
+(XeWay router or server), and records each request's engine timings plus the whole batch's
 throughput. Every run also saves the machine state (kernel, GPU driver, cards, the running
 config and its engine binary), so two runs can be compared later with `compare`.
 
@@ -19,7 +19,7 @@ Greedy (temperature 0) by default; --sampled uses temperature 1, top_p 0.95, top
 
 Numbers: per request "tok/s" = completion tokens / wall seconds; "engine" = predicted_n /
 predicted_ms from the server's timings (decode only); TOTAL = all completion tokens / batch wall
-time. Default output: ~/XPUWay/.out/bench/<date>-<time>-<label>/ (env.json, results.jsonl, summary.txt).
+time. Default output: ~/XeWay/.out/bench/<date>-<time>-<label>/ (env.json, results.jsonl, summary.txt).
 """
 import argparse, hashlib, json, os, platform, queue, re, subprocess, sys, threading, time, urllib.request
 from datetime import datetime
@@ -75,7 +75,7 @@ def environment(config):
            "driver": sh("dpkg-query -W -f='${Package} ${Version}\\n' libze-intel-gpu1 intel-opencl-icd libze1 "
                         "intel-igc-core-2 libigc2 2>/dev/null"),
            "gpus": sh("lspci -nn | grep -iE 'vga|display'"),
-           "xpuway_status": sh(f"{ROOT}/xpuway status"),
+           "xeway_status": sh(f"{ROOT}/xeway status"),
            "git": sh(f"git -C {ROOT} rev-parse --short HEAD")}
     if config:
         p = ROOT / "configs" / f"{config}.json"

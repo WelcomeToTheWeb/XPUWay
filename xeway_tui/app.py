@@ -1,5 +1,5 @@
-"""The XPUWay TUI: state and input.  views.py draws it; model.py holds the live data, jobs, catalog and wizard.
-run(X) is the entry point (`X` is the xpuway module)."""
+"""The XeWay TUI: state and input.  views.py draws it; model.py holds the live data, jobs, catalog and wizard.
+run(X) is the entry point (`X` is the xeway module)."""
 import os
 import signal
 from pathlib import Path
@@ -45,7 +45,7 @@ class App:
         self.jobs.finish()
 
     def cards(self) -> list[tuple[str, str]]:
-        """(PCI address, name) of every Intel card, in xpuN order."""
+        """(PCI address, name) of every Intel card, in xeN order."""
         if self._cards_cache is None:
             try:
                 pcis = [p for p, _sys in self.X._intel_cards()]
@@ -267,7 +267,7 @@ class App:
                          [("stop", "Stop it", "bad")], lambda: self.do_stop(sv))
         elif ch == "r":
             if m is None:
-                self.jobs.say(f"! {self.name_of(sv['id'])} is not an XPUWay config: restart it where it was started")
+                self.jobs.say(f"! {self.name_of(sv['id'])} is not an XeWay config: restart it where it was started")
                 return
             self.confirm(f"Restart {self.name_of(sv['id'])}?",
                          ["It stops, then loads again with the settings in its config (this takes a few minutes)."],
@@ -280,7 +280,7 @@ class App:
             self.log_scroll, self.section = 0, "log"
 
     def ask_router(self) -> None:
-        """o on Running: one address for every model (xpuway router), on or off."""
+        """o on Running: one address for every model (xeway router), on or off."""
         X, rs = self.X, self.X.router_settings()
         port = rs["port"]
         if rs["on"]:
@@ -347,7 +347,7 @@ class App:
             self.open_wizard(model=m)
         elif ch == "p":
             self.ask_input("Save as a preset", f"A name for {label}'s current settings:",
-                           m["id"].replace("xpuway-", "")[:48],
+                           m["id"].replace("xeway-", "")[:48],
                            lambda name: self.X.save_preset(name, self.X.preset_of(m)) and None,
                            "preset {} saved")
         elif ch == "x":
@@ -427,8 +427,8 @@ class App:
         here = str(getattr(self.X, "HERE", ""))
         if here and here not in sys.path:
             sys.path.insert(0, here)
-        import xpuway_bench
-        return xpuway_bench
+        import xeway_bench
+        return xeway_bench
 
     def bench_models(self) -> list:
         on = {sn["running"]["id"] for sn in self.live_view["snaps"]}
@@ -643,7 +643,7 @@ class App:
         if k == 24:                                       # Ctrl-X
             return self.ask_leave()
         if k == ord("q"):
-            return self.confirm("Quit XPUWay?", ["The setup is not finished: nothing has been written. Servers keep "
+            return self.confirm("Quit XeWay?", ["The setup is not finished: nothing has been written. Servers keep "
                                                  "running."], [("quit", "Quit", "bad")], self.set_quit)
         if k == 27:
             if wz.step == 0 or all(wz.skipped(s) for s in M.STEPS[:wz.step]):
@@ -779,7 +779,7 @@ class App:
         elif key in ("save", "start"):
             f[key] = not f[key]
             if key == "save" and f["save"] and not f["name"]:
-                f["name"] = (wz.t or {}).get("id", (wz.m or {}).get("id", "")).replace("xpuway-", "")[:48]
+                f["name"] = (wz.t or {}).get("id", (wz.m or {}).get("id", "")).replace("xeway-", "")[:48]
 
     def wiz_action(self, wz, r) -> None:
         key = r["key"]
@@ -846,7 +846,7 @@ class App:
                     return ("err", f"configs/{mid}.json was not written")
             progress("writing the settings")
             try:
-                X.apply_settings(m, {**settings, "model": m["id"]})
+                X.apply_settings(m, {**settings, "model": m["id"]}, say=say)
             except (ValueError, OSError) as ex:
                 return ("err", f"settings not saved: {ex}")
             if images and not had:
@@ -911,11 +911,11 @@ class App:
 
     # -------------------------------------------------------------------------------------------- actions
     def name_of(self, mid) -> str:
-        """What a person reads for a config id: its alias and model name (xpuway's model_label)."""
+        """What a person reads for a config id: its alias and model name (xeway's model_label)."""
         return self.X.model_label(self.model_by_id(mid), mid)[0]
 
     def installed_groups(self):
-        """The Installed list: one entry a model file (xpuway's model_groups), worked out once per poll."""
+        """The Installed list: one entry a model file (xeway's model_groups), worked out once per poll."""
         ms = self.live_view["models"]
         if getattr(self, "_groups_of", None) is not ms:
             self._groups_of, self._groups = ms, self.X.model_groups(ms)
@@ -954,7 +954,7 @@ class App:
         allow = [sv["pid"] for sv in plan["stop"]]
 
         def job(say, progress):
-            X.apply_settings(m, p)
+            X.apply_settings(m, p, say=say)
             progress(f"starting {self.name_of(m['id'])} (loading takes a few minutes)")
             return X.start(m, allow, say=say)
         self.confirm(f"Start the preset {p['name']}?", [X.preset_line(p), X.plan_words(plan)],
@@ -1076,7 +1076,7 @@ class App:
     def ask_quit(self) -> None:
         label, _p, _s = self.jobs.state()
         if label and self.overlay is None:
-            self.confirm("Quit while a job runs?", [f"'{label}' is still running and stops with XPUWay.",
+            self.confirm("Quit while a job runs?", [f"'{label}' is still running and stops with XeWay.",
                                                      "A download resumes when it is started again. Servers keep "
                                                      "running either way."],
                          [("quit", "Quit", "bad")], self.set_quit)
@@ -1146,11 +1146,11 @@ def model_label(e) -> str:
 def run(X) -> int:
     import curses
     if not os.isatty(0) or not os.isatty(1):
-        print("xpuway: the TUI needs a terminal (try: xpuway status)")
+        print("xeway: the TUI needs a terminal (try: xeway status)")
         return 2
     if os.environ.get("TERM", "") in ("", "dumb", "unknown"):
-        print(f"xpuway: this terminal (TERM={os.environ.get('TERM', '')!r}) cannot draw the TUI; "
-              "xpuway status and xpuway help work anywhere")
+        print(f"xeway: this terminal (TERM={os.environ.get('TERM', '')!r}) cannot draw the TUI; "
+              "xeway status and xeway help work anywhere")
         return 2
     os.environ.setdefault("ESCDELAY", "25")
     app = App(X, Glyphs(utf8_wanted()))
@@ -1209,5 +1209,5 @@ def run(X) -> int:
         app.live.stop_ev.set()
     label, _p, _s = app.jobs.state()
     if label:
-        print(f"xpuway: '{label}' was stopped with the TUI; starting it again resumes it")
+        print(f"xeway: '{label}' was stopped with the TUI; starting it again resumes it")
     return 0

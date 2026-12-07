@@ -1379,6 +1379,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
             return false;
         }
+        // tensor parallel: the mixer's output projection gave this GPU's partial sum; the other GPU's added
+        if (tp_ring_ != nullptr) tp_allreduce(bo_ + tb * N, (size_t) n * N, tp_gpu_, *tp_ring_, cs);
         stamp(l, 16, grp);
         gr_read_group(1, true, inj_, inj2_);
         stamp(l, 30, grp);   // (measurement: stage 17 split)
@@ -1529,7 +1531,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         mode.fetch_side = fetch_branch_ ? fetch_side_ : nullptr;   // the PCIe share's fetch beside the VRAM hits
         mode.had_signs = had_sh_;
         if (prof_on_ && grp == 0) mode.stamp = [&stamp, l, grp](int i) { stamp(l, i, grp); };
-        // XPUWay shared pass: the routed experts from a prompt piece's products (window_exec, ext_moe)
+        // XeWay shared pass: the routed experts from a prompt piece's products (window_exec, ext_moe)
         int ext = 0;
         if (eager_ && ext_moe) {
             ext = ext_moe(l, n, mixed_ + tb * N, ids_ + tb * K, w_ + tb * K, ext_out_ + (size_t) tb * N, cs, err);
@@ -1557,6 +1559,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         }
         }   // (ext)
+        // tensor parallel: the shared expert's and the routed experts' down rows gave partial sums (the combine is
+        // linear in them); the other GPU's added
+        if (tp_ring_ != nullptr) tp_allreduce(bo_ + tb * N, (size_t) n * N, tp_gpu_, *tp_ring_, cs);
         stamp(l, 24, grp);
         if (l == g.n_layers - 1) {
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -1926,8 +1931,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
     }
     const bool res = res_graph_ && all_resident();
+    if ((tp_peer_ != nullptr || tp_noblock_) && !res) {
+        err = "verify: tensor parallel needs every expert resident on both GPUs";
+        return false;
+    }
     captured_last_ = res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty();
     if (!(res ? capture_res(T, err) : capture(T, err)) || !capture_commit(err)) return false;
+    // tensor parallel: the other GPU's window captured, staged and launched now, after this one's capture (a first
+    // capture takes long; its exchanges would wait for it) and before this one's launch
+    if (tp_peer_ != nullptr) {
+        tp_peer_->tp_noblock_ = true;
+        const bool ok = tp_peer_->run(T, tokens, pos0, pool, user, nullptr, err);
+        tp_peer_->tp_noblock_ = false;
+        if (!ok) { err = "tensor parallel, GPU 1: " + err; return false; }
+    }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -1974,6 +1991,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         std::atomic_thread_fence(std::memory_order_seq_cst);
         ms_host += ms_since(tp);
     }
+    if (tp_noblock_) return true;   // the tensor-parallel peer: GPU 0's run finishes it (tp_wait)
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     for (int64_t k = 0; !res && k < (le_ - lb_) * G; ++k) {   // the resident graph rings nothing
@@ -1998,6 +2016,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const bool se = strata::gpu::stream_sync(cs_);
     if (!se) { err = std::string("verify: ") + strata::gpu::last_error(); return false; }
+    if (tp_peer_ != nullptr && !tp_peer_->tp_wait(err)) return false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
     if (rt_dump_) route_trace().write(rt_req_, pos0, T, lb_, le_, ss.k, max_t_, h_route_, h_rw_);
@@ -2128,6 +2147,7 @@ bool Verifier::wait_commit(std::string& err) {
             return false;
         }
     }
+    if (tp_peer_ != nullptr && !tp_peer_->wait_commit(err)) return false;
     return next_ == nullptr || next_->wait_commit(err);
 }
 
@@ -2178,7 +2198,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     }
     if (!strata::gpu::begin_capture(cs_)) { err = "verify: begin batch capture failed"; return false; }
     batch_rec_ = true;
-    recording_res_ = bres_;   // XPUWay: a resident batch window asks the host nothing
+    recording_res_ = bres_;   // XeWay: a resident batch window asks the host nothing
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
@@ -2366,7 +2386,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         }
         bm_used_[key] = ++bm_tick_;
     }
-    // XPUWay: every expert of this stage in VRAM: the resident window (STRATA_BATCH_RES=0: the ringing one)
+    // XeWay: every expert of this stage in VRAM: the resident window (STRATA_BATCH_RES=0: the ringing one)
     static const bool batch_res_on = [] {
         const char* v = strata::env_get("BATCH_RES");
         const bool on = v == nullptr || *v != '0';
@@ -2426,10 +2446,23 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    if ((tp_peer_ != nullptr || tp_noblock_) && !bres_) {
+        err = "verify: tensor parallel needs every expert resident on both GPUs (batch windows)";
+        return false;
+    }
+    // tensor parallel: the other GPU's batch window staged and launched after this one's (its first capture takes
+    // long; its exchanges would wait for it) and before this one's launch, as run() does
+    if (tp_peer_ != nullptr) {
+        tp_peer_->tp_noblock_ = true;
+        const bool ok = tp_peer_->run_slot_rows(rows, S, tokens, pos, pool, user, nullptr, err);
+        tp_peer_->tp_noblock_ = false;
+        if (!ok) return false;
+    }
     if (!window_exec(rows, S, 0, err)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
         return false;
     }
+    if (tp_noblock_) return true;   // the tensor-parallel peer: GPU 0's window finishes it (tp_wait)
     if (!bres_ && !win_.mark_done(cs_, err)) return false;
     (void) strata::gpu::stream_idle(cs_);
     for (int64_t k = 0; !bres_ && k < le_ - lb_; ++k) {   // the resident window rings nothing
@@ -2447,6 +2480,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify batch: ") + strata::gpu::last_error(); return false; }
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
+    if (tp_peer_ != nullptr && !tp_peer_->tp_wait(err)) return false;
     if (prof_on_) {   // XESTRATA_VERIFY_PROFILE=1 (measurement): the batch window's stage stamps too
         strata::gpu::copy(prof_h_.data(), prof_, prof_h_.size() * 8);
         accumulate_profile(prof_h_.data());
@@ -2507,6 +2541,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
             }
         }
     ms_commit += ms_since(t0);
+    if (tp_peer_ != nullptr && !tp_peer_->commit_slot_prefixes(keep, err)) return false;   // the same prefixes there
     return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
 }
 
@@ -3158,6 +3193,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
                 ss_->ple_prev[1] = last_tokens_[t];
             }
         ms_commit += ms_since(t0);
+        if (tp_peer_ != nullptr && !tp_peer_->commit(n_keep, err)) return false;
         return next_ == nullptr || next_->commit(n_keep, err);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -3183,7 +3219,22 @@ bool Verifier::commit(int n_keep, std::string& err) {
             ss_->ple_prev[1] = last_tokens_[t];
         }
     ms_commit += ms_since(t0);
+    if (tp_peer_ != nullptr && !tp_peer_->commit(n_keep, err)) return false;
     return next_ == nullptr || next_->commit(n_keep, err);
+}
+
+// The tensor-parallel peer's window, launched by GPU 0's run (tp_noblock_): done, its copies too; a wait that ran out
+// in either GPU's exchanges (the fail word) fails the window.
+bool Verifier::tp_wait(std::string& err) {
+    const OnDevice on_device(device_);
+    if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify, tensor parallel GPU 1: ") + strata::gpu::last_error(); return false; }
+    win_.sync_copies();
+    ++windows;
+    if (tp_ring_ != nullptr && strata::kernels::tp_ring_failed(*tp_ring_)) {
+        err = "verify: tensor parallel: a GPU stopped answering the other's exchanges (a wait ran out)";
+        return false;
+    }
+    return true;
 }
 
 // ================================ PIPELINED WINDOWS (see verify.hpp) ================================

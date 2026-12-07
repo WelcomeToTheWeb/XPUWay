@@ -4,7 +4,7 @@
 """The run average of the speed figures (community patch: keinebenutzer/STRATA-average-patch, MIT, made against
 v0.1.55 c62d5e3a; ported by hand).
 
-The Monitor tab's Decode and Prefill figures (XPUWay: the Overview's summary row, serve/web/dashboard.js renderKpis)
+The Monitor tab's Decode and Prefill figures (XeWay: the Overview's summary row, serve/web/dashboard.js renderKpis)
 give the token-weighted average of the run: tokens over the run's milliseconds, so a short request does not outweigh
 a long one, never the last request's speed.  Live values stay live.  This file runs the browser code the way a page
 would (a few lines of node, no browser, no network) and checks that what was added is display only.

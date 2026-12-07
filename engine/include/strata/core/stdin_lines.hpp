@@ -24,7 +24,7 @@ class StdinLines {
 public:
     struct Shared {
         std::atomic<bool> stop_req{false};
-        /// XPUWay P4.1: a BYIELD line came (it is queued as well); plain serve's chunked prompt read checks it
+        /// XeWay P4.1: a BYIELD line came (it is queued as well); plain serve's chunked prompt read checks it
         std::atomic<bool> yield_req{false};
         std::mutex mu;
         std::condition_variable cv;
@@ -37,7 +37,7 @@ public:
 
     /// STOP sets it; the owner clears it between requests (a STOP between requests ends nothing)
     std::atomic<bool>& stop() { return st_->stop_req; }
-    /// XPUWay P4.1: set by a BYIELD line (still queued, as before); the owner clears it
+    /// XeWay P4.1: set by a BYIELD line (still queued, as before); the owner clears it
     std::atomic<bool>& yield() { return st_->yield_req; }
     /// the queue and its lock: a batched prompt read scans it for BSTOP/BYIELD lines while it runs
     std::mutex& mu() { return st_->mu; }

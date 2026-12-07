@@ -331,8 +331,8 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
 
 // ---------------------------------------------------------------- GDN
 // The kernels of one GDN shape: HK key heads and HV value heads of S, conv channels C = 2 HK S + HV S.  Qwen3.8 is
-// <16, 48>, Ornith-1.5 (qwen35moe) and Qwen3.5-9B <16, 32>, Qwen3.5's 2B and 0.8B <16, 16>; the public functions below
-// dispatch on the shape.
+// <16, 48>, Ornith-1.5 (qwen35moe) and Qwen3.5-9B <16, 32>, Qwen3.5's 2B and 0.8B <16, 16>, one GPU's half of
+// Qwen4-35B-A3B in the tensor-parallel layout <8, 16>; the public functions below dispatch on the shape.
 template <int HK, int HV>
 struct Gdn {
     static constexpr int C = 2 * HK * S + HV * S;
@@ -1008,6 +1008,7 @@ template <class F> void gdn_dispatch(int64_t h_k, int64_t h_v, const char* what,
     if (h_k == 16 && h_v == 48) f(Gdn<16, 48>{});
     else if (h_k == 16 && h_v == 32) f(Gdn<16, 32>{});
     else if (h_k == 16 && h_v == 16) f(Gdn<16, 16>{});
+    else if (h_k == 8 && h_v == 16) f(Gdn<8, 16>{});   // one GPU's half of Qwen4-35B-A3B (tensor parallel)
     else throw core::DeviceError(std::string(what) + ": no kernels for " + std::to_string(h_k) + " key and " +
                                  std::to_string(h_v) + " value heads");
 }
@@ -1108,7 +1109,7 @@ void gather_rows(const float* x, const int32_t* src, float* dst, int64_t n, int6
         dst[i] = x[(int64_t) src[r] * width + j];
     });
 }
-// XPUWay (STRATA_PREFILL_GPU_GROUP): the host's grouping of a layer's (token, k) pairs by expert, on the device - one
+// XeWay (STRATA_PREFILL_GPU_GROUP): the host's grouping of a layer's (token, k) pairs by expert, on the device - one
 // work-group, a work-item an expert: the expert's count, the exclusive prefix (bounds[e], bounds[E] = TK), and each pair's
 // row in expert order (slot[i]; src[row] = its token).  routed (may be null): += the counts.
 bool moe_route_tables(const int32_t* ids, int64_t TK, int K, int E, int32_t* bounds, int32_t* slot, int32_t* src,

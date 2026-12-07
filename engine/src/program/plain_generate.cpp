@@ -725,7 +725,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     // owned by both (strata/core/stdin_lines.hpp, the three engines' one reader)
     strata::core::StdinLines in;
     std::atomic<bool>& stop_req = in.stop();
-    // P4.1 (XPUWay, from the IntelAIWay release): XEMAYA_SERVE_YIELD=1 - a BYIELD stops the prompt read before its next
+    // P4.1 (XeWay, from the IntelAIWay release): XEMAYA_SERVE_YIELD=1 - a BYIELD stops the prompt read before its next
     // chunk (a layer split's pipeline, PlainModel::set_prompt_stop), the part read is parked in the conversation cache
     // (YIELDED 0 <tokens read>, DONE ... yield) and the request sent again resumes it there.  Unset: BYIELD ignored.
     std::atomic<bool>& yield_req = in.yield();

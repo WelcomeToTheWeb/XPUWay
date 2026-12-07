@@ -1,5 +1,5 @@
 """The TUI's state, apart from drawing: what runs (polled in a thread, with history for the sparklines), the catalog and
-whether each quant fits, one background job at a time, and the setup wizard.  `X` is the xpuway module (its functions
+whether each quant fits, one background job at a time, and the setup wizard.  `X` is the xeway module (its functions
 do the real work), passed in so the tests can hand over a fake."""
 import collections
 import threading
@@ -32,7 +32,7 @@ class Live:
         self.router = {"on": False, "words": "router off", "port": 0}
 
     def start(self) -> None:
-        threading.Thread(target=self._loop, daemon=True, name="xpuway-live").start()
+        threading.Thread(target=self._loop, daemon=True, name="xeway-live").start()
 
     def _loop(self) -> None:
         while not self.stop_ev.is_set():
@@ -139,7 +139,7 @@ class Jobs:
             with self.lock:
                 self.label, self.progress = "", ""
                 self.done.append((then, res))
-        threading.Thread(target=go, daemon=True, name="xpuway-job").start()
+        threading.Thread(target=go, daemon=True, name="xeway-job").start()
         return True
 
     def _progress(self, msg) -> None:
@@ -160,7 +160,7 @@ class Jobs:
 
 # ---------------------------------------------------------------------------------------------------- catalog
 class Catalog:
-    """Families > models > quants.  The quant lists come from Hugging Face (hf_sizes; xpuway keeps them 10 minutes),
+    """Families > models > quants.  The quant lists come from Hugging Face (hf_sizes; xeway keeps them 10 minutes),
     each in a thread of its own so browsing never waits."""
 
     def __init__(self, X):
@@ -191,7 +191,7 @@ class Catalog:
                 res = {"state": "error", "sizes": [], "err": f"Hugging Face: {ex}"}
             with self.lock:
                 self.sizes[e["family"]] = res
-        threading.Thread(target=load, daemon=True, name="xpuway-hf").start()
+        threading.Thread(target=load, daemon=True, name="xeway-hf").start()
         return got
 
     def peek(self, e: dict) -> dict | None:
@@ -353,7 +353,7 @@ class Wizard:
         if step == "quant":
             return self.t["label"] if self.t else (self.quant_label() if self.m else "")
         if step == "cards":
-            if f["layout"] in ("replicas", "helper") or (f["layout"] == "split" and f["gpus"] > 1):
+            if f["layout"] in ("replicas", "helper", "tensor") or (f["layout"] == "split" and f["gpus"] > 1):
                 return getattr(X, "LAYOUT_WORDS", {}).get(f["layout"], f["layout"]) + \
                     (f", {len(f['cards'])} cards" if f.get("cards") and len(self.cards) > 2 else "")
             return X.card_name(f["card"]) if f["gpus"] == 1 and f["card"] else f"{f['gpus']} cards"
@@ -413,7 +413,7 @@ class Wizard:
 
     def default_name(self, mid: str) -> None:
         if not self.f["name"] and mid:
-            self.f["name"] = mid.replace("xpuway-", "").replace("xemaya-", "")[:48]
+            self.f["name"] = mid.replace("xeway-", "").replace("xemaya-", "")[:48]
 
     def take_quant(self, t: dict) -> None:
         X = self.X
@@ -464,7 +464,7 @@ class Wizard:
             "port": str(p.get("port", X.port_of(cfg))), "network": bool(p.get("network", X.network_of(cfg))),
             "aliases": ", ".join(p.get("aliases") or cfg.get("aliases") or []),
             "api_key": bool(key), "key": key, "kv": X.arg_of(cfg, "--kv"),
-            "extra": (cfg.get("xpuway") or {}).get("extra_args", ""),
+            "extra": (cfg.get("xeway") or {}).get("extra_args", ""),
             "images": (cfg.get("images") or {}).get("quant") or ("Q8_0" if cfg.get("images") else None)})
         self.had_images = bool(cfg.get("images"))
         lay = X.layout_of(cfg) if hasattr(X, "layout_of") else {"layout": "one", "split_at": None, "helper_mib": None}
@@ -541,7 +541,7 @@ class Wizard:
         return self.X.host_for(self.host, 1) if n == 1 else {**self.X.host_for(self.host, n), "split": True}
 
     def layouts(self) -> list[str]:
-        """The layouts on offer for this model here (xpuway's layout_choices; before it is installed, the family's)."""
+        """The layouts on offer for this model here (xeway's layout_choices; before it is installed, the family's)."""
         X = self.X
         if len(self.cards) < 2 or not hasattr(X, "layout_choices"):
             return ["one"]
@@ -600,6 +600,18 @@ class Wizard:
                 out.append({"gpus": k, "card": None, "cards": cards, "layout": "split",
                             "label": f"{which(cards)}: one engine, layers split" + (f" at {at}" if at else ""),
                             **busy(cards)})
+            if "tensor" in lays and k == 2:     # both cards every layer, each half of it (xeway's tensor layout)
+                row = {"gpus": 2, "card": None, "cards": cards, "layout": "tensor",
+                       "label": f"{which(cards)}: one engine, tensor parallel", **busy(cards)}
+                miss = []
+                if self.m is not None and hasattr(X, "tp_missing"):
+                    try:
+                        miss = X.tp_missing(self.m["cfg"])
+                    except Exception as e:      # noqa: BLE001 - said on the row
+                        miss = [str(e)]
+                if miss and row["style"] == "ok":
+                    row.update(note=f"first: xeway halves {self.m['id']}", style="warn")
+                out.append(row)
         if "helper" in lays and n > 1:
             cards = sorted(self.pick(2), key=[c for c, _ in self.cards].index)
             out.append({"gpus": 2, "card": None, "cards": cards, "layout": "helper",

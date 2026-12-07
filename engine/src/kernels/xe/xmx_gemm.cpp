@@ -61,7 +61,7 @@ inline auto global(const E* p) {
 template<typename E, int WM, int WN, bool CM, bool CN, bool ACC>
 inline void tile(sycl::sub_group sg, int sgid, const E* X, const E* W, float* Y, int64_t T, int64_t N, int64_t K,
                  int64_t ldy, int64_t wm0, int64_t wn0, int64_t ldk = -1) {
-    if (ldk < 0) ldk = K;   // X's and W's row stride (XPUWay split-K: a K slice of longer rows)
+    if (ldk < 0) ldk = K;   // X's and W's row stride (XeWay split-K: a K slice of longer rows)
     constexpr int NSG_N = WN / NS;
     const int64_t m0 = wm0 + (int64_t) (sgid / NSG_N) * MS, n0 = wn0 + (int64_t) (sgid % NSG_N) * NS;
     // A column-major B tile past the last row of W is read from the last 16 rows instead (its columns of Y are not
@@ -145,7 +145,7 @@ struct GemmKernel {
     STRATA_XMX_PROPERTIES
 };
 
-// XPUWay split-K (STRATA_XMX_SPLITK=1): a narrow product with a long K (the prompt path's hyper-connection down
+// XeWay split-K (STRATA_XMX_SPLITK=1): a narrow product with a long K (the prompt path's hyper-connection down
 // projection at a few hundred rows: 2 work-groups of the 128 x 256 tile for the whole GPU) takes S slices of K, a
 // work-group a (tile, slice), each slice's sums into its own T x N partial (Yp + s * T * N); split_reduce adds them.
 template<typename E, int WM, int WN>
@@ -201,7 +201,7 @@ sycl::event launch(sycl::queue& q, const E* X, const E* W, float* Y, int64_t T, 
                           GemmKernel<E, WM, WN, ACC>{X, W, Y, T, N, K, ldy, nM, nN});
 }
 
-// XPUWay split-K: whether a product takes it (the env switch, a non-accumulating product that would leave the GPU
+// XeWay split-K: whether a product takes it (the env switch, a non-accumulating product that would leave the GPU
 // mostly idle: fewer than 16 work-group tiles of dispatch's shape, and K long enough to slice), and its launch
 bool splitk_on() {
     static const bool on = [] {
@@ -449,7 +449,7 @@ namespace {
 template<int SG, int KS = 1>
 sycl::event rows_kernel(sycl::queue& q, bool half, const uint16_t* X, const uint16_t* W, float* Y, int64_t T,
                         int64_t N, int64_t K, int64_t ldy, bool accumulate) {
-    constexpr int NB = 16;   // KS > 1 (XPUWay split-K): KS sub-groups a row, each a KS-th of K, summed across them
+    constexpr int NB = 16;   // KS > 1 (XeWay split-K): KS sub-groups a row, each a KS-th of K, summed across them
     const bool vec = K % 8 == 0 && ((uintptr_t) X | (uintptr_t) W) % 16 == 0;
     const int64_t nb = (N + NB - 1) / NB;
     // the rows in the last dimension: a CUDA grid's second dimension is capped at 65535 blocks, which the rows of a
@@ -496,7 +496,7 @@ void gemm_rows(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_
     if (T <= 0 || N <= 0) return;
     auto& q = core::Runtime::get().stream(stream);
     const bool half = t == XmxType::f16;
-    const bool wide = splitk_on() && N <= 16 && K >= 2048;   // XPUWay split-K: a row over 8 sub-groups
+    const bool wide = splitk_on() && N <= 16 && K >= 2048;   // XeWay split-K: a row over 8 sub-groups
     const sycl::event e = xe::narrow_sub_group(q) == 16
         ? (wide ? rows_kernel<16, 8>(q, half, X, W, Y, T, N, K, ldy, accumulate) : rows_kernel<16>(q, half, X, W, Y, T, N, K, ldy, accumulate))
         : (wide ? rows_kernel<32, 4>(q, half, X, W, Y, T, N, K, ldy, accumulate) : rows_kernel<32>(q, half, X, W, Y, T, N, K, ldy, accumulate));

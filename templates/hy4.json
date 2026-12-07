@@ -29,8 +29,8 @@
     "--prompt-cache",
     "3"
   ],
-  "cwd": "@XPUWAY@/configs/template-hy4",
-  "tokenizer": "@XPUWAY@/configs/template-hy4/tokenizer",
+  "cwd": "@XEWAY@/configs/template-hy4",
+  "tokenizer": "@XEWAY@/configs/template-hy4/tokenizer",
   "model_name": "template-hy4",
   "log": "@STATE@/template-hy4.engine.log",
   "env": {
@@ -43,7 +43,7 @@
     "XEMAYA_SERVE_YIELD": "1"
   },
   "layer_split": "23",
-  "xpuway": {
+  "xeway": {
     "description": "built-in template: Hy4-Flash, two 32 GB cards (layer split 23), MTP drafter, one chat at a time",
     "server_env": {
       "STRATA_ADMIT_SHORT_FIRST": "0",

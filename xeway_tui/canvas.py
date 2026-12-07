@@ -1,5 +1,5 @@
 """Drawing: a Canvas writes styled text into a curses window, or into a plain grid for the tests.  Nothing here knows
-about XPUWay; views draw through these few calls only."""
+about XeWay; views draw through these few calls only."""
 
 
 def clip(s: str, w: int, more: str = "…") -> str:

@@ -22,6 +22,9 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "strata/kernels/tp_exchange.hpp"
+#include "strata/core/tp_worker.hpp"
+
 #include "strata/core/draft_head.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
@@ -63,9 +66,17 @@ public:
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
-    void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    void set_prompt_len(int64_t n) { prompt_len_ = n; if (tp_peer_ != nullptr) tp_peer_->set_prompt_len(n); }
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
-    void set_max_drafts(int k) { max_drafts_ = k; }
+    void set_max_drafts(int k) { max_drafts_ = k; if (tp_peer_ != nullptr) tp_peer_->set_max_drafts(k); }
+    /// The tensor-parallel layout (Verifier::set_tp): this GPU's half of the layer, the other GPU's partial sums added
+    /// after the attention output and the combine.  Set before the first draft; null: none.
+    void set_tp(const strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_gpu_ = gpu; }
+    /// On GPU 0's drafter: GPU 1's (set_tp(ring, 1)), whose same calls run on `worker` beside this one's.  `my_R` /
+    /// `peer_R` (`R_bytes`): GPU 0's and GPU 1's window residual rows, so a row pointer passed in is the peer's there.
+    void set_tp_peer(MtpDrafter* peer, TpWorker* worker, const float* my_R, const float* peer_R, size_t R_bytes) {
+        tp_peer_ = peer; tp_worker_ = worker; tp_R_[0] = my_R; tp_R_[1] = peer_R; tp_R_bytes_ = R_bytes;
+    }
     int max_drafts() const { return max_drafts_; }
     int max_t() const { return max_t_; }
     /// --mtp-hnorm stream (opt-in; before the first draft or prefill): pre_fc_norm_hidden normalizes each
@@ -118,6 +129,14 @@ public:
     /// --pipeline-windows: capture the prefill graphs and size its input records for windows of up to max_t rows now,
     /// so a later prefill(sync = false) of a window neither captures nor allocates (both wait for the device).
     bool prepare_prefill(std::string& err);
+    /// The tensor-parallel layout: prefill() on this GPU alone (GPU 1's drafter runs its own beside it, from its own
+    /// rows: a row pointer of GPU 0's prompt path has no counterpart there).
+    bool prefill_solo(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+        tp_in_ = true;
+        const bool ok = prefill(R_rows, next_tokens, n, cell0, err);
+        tp_in_ = false;
+        return ok;
+    }
     strata::gpu::Stream stream() const { return cs_; }
 
     /// Whether the chain drafts one more after `n` drafts, whose probabilities are probs[0..n-1] (the window's own
@@ -218,6 +237,17 @@ private:
     int max_t_ = 0;
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
+    const strata::kernels::TpRing* tp_ring_ = nullptr;
+    MtpDrafter* tp_peer_ = nullptr;     ///< set_tp_peer
+    TpWorker* tp_worker_ = nullptr;
+    const float* tp_R_[2] = {nullptr, nullptr};
+    size_t tp_R_bytes_ = 0;
+    bool tp_in_ = false;                ///< inside a mirrored call: this drafter's own part
+    const float* tp_map(const float* x) const {
+        const uintptr_t a = (uintptr_t) x, b = (uintptr_t) tp_R_[0];
+        return a >= b && a < b + tp_R_bytes_ ? tp_R_[1] + (a - b) / sizeof(float) : x;
+    }
+    int tp_gpu_ = 0;
     bool hnorm_stream_ = false;
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;

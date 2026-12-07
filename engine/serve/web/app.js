@@ -34,7 +34,7 @@ function toast(kind, title, text = "", ms = 3500, action = null) {
   el.innerHTML = `${icon(names[kind] || "info")}<div><div class="st-toast__title"></div><div class="t-text"></div></div>`;
   el.querySelector(".st-toast__title").textContent = title;
   el.querySelector(".t-text").textContent = text;
-  // XPUWay: the text shows two lines (xpuway.css); a tap opens the rest, and an opened notice stays until closed
+  // XeWay: the text shows two lines (xeway.css); a tap opens the rest, and an opened notice stays until closed
   el.querySelector(".t-text").onclick = () => { el.classList.add("is-open"); clearTimeout(timer); };
   if (action) {
     const b = document.createElement("button");
@@ -91,14 +91,14 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
   if (!saved) setTheme(e.matches ? "dark" : "light", false);
 });
 
-// XPUWay's release (GET api/xpuway, from the release's BUILDINFO): the header's tag and About
-let xpuway = null;
-fetch("api/xpuway").then((r) => (r.ok ? r.json() : null)).then((v) => {
-  xpuway = v;
+// XeWay's release (GET api/xeway, from the release's BUILDINFO): the header's tag and About
+let xeway = null;
+fetch("api/xeway").then((r) => (r.ok ? r.json() : null)).then((v) => {
+  xeway = v;
   const el = document.getElementById("xw-ver");
   if (el && v && v.version) { el.textContent = v.version; el.title = `${v.release}${v.engine ? ` · engine ${v.engine}` : ""}`; el.hidden = false; }
 }).catch(() => {});
-// XPUWay's router (one address for every model, xpuway_router.py): the page's model picker. The choice is a cookie the
+// XeWay's router (one address for every model, xeway_router.py): the page's model picker. The choice is a cookie the
 // router reads for the page's own requests (status, Monitor, About, pictures); a chat names its model itself.
 fetch("api/router").then((r) => (r.ok ? r.json() : null)).then((v) => {
   const models = (v && Array.isArray(v.models)) ? v.models : [];
@@ -107,18 +107,18 @@ fetch("api/router").then((r) => (r.ok ? r.json() : null)).then((v) => {
   sel.innerHTML = models.map((m) => `<option value="${esc(m.id)}"${m.current ? " selected" : ""}${m.ready ? "" : " disabled"}>` +
     `${esc(m.label || m.id)}${m.ready ? "" : ` (${esc(tr("model.loading", "Loading…"))})`}</option>`).join("");
   sel.onchange = () => {
-    document.cookie = `xpuway_model=${encodeURIComponent(sel.value)}; path=/; max-age=31536000; samesite=lax`;
+    document.cookie = `xeway_model=${encodeURIComponent(sel.value)}; path=/; max-age=31536000; samesite=lax`;
     location.reload();
   };
   sel.title = sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : "";
   $("route-switch").hidden = false;
 }).catch(() => {});
-// "1.0.1 · release xpuway-r12-qwen4, 2026-12-04" for About (XPUWay's version, else the release alone)
-function xpuwayWords() {
-  if (!xpuway || !(xpuway.version || xpuway.release)) return null;
-  const rel = xpuway.release ? `release ${xpuway.release}${xpuway.built ? `, ${xpuway.built.slice(0, 10)}` : ""}` : "";
-  return xpuway.version && xpuway.release && xpuway.version !== xpuway.release.replace(/^xpuway-/, "") ? `${xpuway.version} · ${rel}`
-                                                                                                    : rel || xpuway.version;
+// "1.0.1 · release xeway-r12-qwen4, 2026-12-04" for About (XeWay's version, else the release alone)
+function xewayWords() {
+  if (!xeway || !(xeway.version || xeway.release)) return null;
+  const rel = xeway.release ? `release ${xeway.release}${xeway.built ? `, ${xeway.built.slice(0, 10)}` : ""}` : "";
+  return xeway.version && xeway.release && xeway.version !== xeway.release.replace(/^xeway-/, "") ? `${xeway.version} · ${rel}`
+                                                                                                    : rel || xeway.version;
 }
 let tab = "chat";
 let aboutSub = "overview";   // About's own tabs: overview, terms (the models' terms), licenses (the software's)
@@ -127,7 +127,7 @@ function showTab(name) {
   const [main, sub] = String(name || "").split("/");
   tab = ["chat", "images", "tools", "video", "translate", "monitor", "about"].includes(main) ? main : "chat";
   if (tab === "about") aboutSub = ["terms", "licenses"].includes(sub) ? sub : "overview";
-  // XPUWay: the Monitor's parts (#monitor/xpus, #monitor/requests; /dashboard and /api-monitor send the browser there)
+  // XeWay: the Monitor's parts (#monitor/xpus, #monitor/requests; /dashboard and /api-monitor send the browser there)
   if (tab === "monitor") monSub = ["xpus", "requests"].includes(sub) ? sub : "overview";
   for (const b of document.querySelectorAll(".st-header .st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
   fitHeader();                                       // on a phone the open tab shows its name: the row's room changes
@@ -383,7 +383,7 @@ document.addEventListener("click", () => { if (!$("pill-pop").hidden) openPill(f
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("pill-pop").hidden) { openPill(false); $("pill").focus(); } });
 // The pill's sentence is the first thing the header row can spare when it runs out of room.
 // the header row as far as it fits: the pill's text goes first, then the name (XeStrata), before the tabs scroll
-const railQuery = window.matchMedia("(min-width: 900px)");   // XPUWay: the header is a side rail there (xpuway.css)
+const railQuery = window.matchMedia("(min-width: 900px)");   // XeWay: the header is a side rail there (xeway.css)
 function fitHeader() {
   const header = document.querySelector(".st-header");
   if (!header) return;
@@ -550,7 +550,7 @@ function render(m) {
   // Intel's compiler 2.27 to 2.30: the engine works around a bug of it (INFO igc_workaround); said once a version
   if (eng.igc_workaround && eng.igc_workaround !== "none" && store.get("igc-told", "") !== eng.igc_workaround) {
     store.set("igc-told", eng.igc_workaround);
-    toast("warn", tr("igc.toast", "Intel's compiler slows the decode"), tr("igc.toastText", "IGC {version} has a bug XPUWay works around; the decode of short prompts is up to 10% slower. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later), or install with Podman (Fedora 45 inside).", {version: eng.igc_workaround}), 12000,
+    toast("warn", tr("igc.toast", "Intel's compiler slows the decode"), tr("igc.toastText", "IGC {version} has a bug XeWay works around; the decode of short prompts is up to 10% slower. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later), or install with Podman (Fedora 45 inside).", {version: eng.igc_workaround}), 12000,
           {label: tr("show", "Show"), run: () => showTab("about")});
   }
   // a kernel whose xe driver lacks the fix of CVE-2026-68264 (serve/kernel_check.py); said once a release
@@ -563,7 +563,7 @@ function render(m) {
   // said once a release
   if (eng.svm_workaround && eng.svm_workaround !== "none" && store.get("svm-told", "") !== eng.svm_workaround) {
     store.set("svm-told", eng.svm_workaround);
-    toast("warn", tr("svm.toast", "The xe driver's SVM is broken on this Linux kernel"), tr("svm.toastText", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XPUWay works around nothing; use Fedora 44 or 45, or a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}), 15000,
+    toast("warn", tr("svm.toast", "The xe driver's SVM is broken on this Linux kernel"), tr("svm.toastText", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeWay works around nothing; use Fedora 44 or 45, or a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}), 15000,
           {label: tr("show", "Show"), run: () => showTab("about")});
   }
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, fail);
@@ -648,7 +648,7 @@ function imageState(img) {
   return [label, detail, 100 * (img.progress || 0)];
 }
 
-// ------------------------------------------------------------------ the Monitor's parts (XPUWay)
+// ------------------------------------------------------------------ the Monitor's parts (XeWay)
 // Overview (the state, the streams, the conversation cache, MCP), XPUs (every card: dashboard.js) and Requests (the
 // table and, for a row, its prompt and answer from the server's request monitor, GET /api/requests)
 let monSub = "overview";
@@ -656,7 +656,7 @@ function showMonSub() {
   for (const b of document.querySelectorAll("#mon-tabs [data-mon]")) b.setAttribute("aria-selected", String(b.dataset.mon === monSub));
   for (const k of ["overview", "xpus", "requests"]) $(`mon-${k}`).hidden = k !== monSub;
   if (monSub === "requests") reqLoad();
-  if (window.xpuwayDash) window.xpuwayDash.redraw();
+  if (window.xewayDash) window.xewayDash.redraw();
 }
 for (const b of document.querySelectorAll("#mon-tabs [data-mon]")) b.onclick = () => showTab(b.dataset.mon === "overview" ? "monitor" : `monitor/${b.dataset.mon}`);
 
@@ -924,7 +924,7 @@ function gpuPlanRows(eng, hw, st) {
     `${c.mem_total ? `, ${gb(c.mem_total, 0)} GB` : ""}: ${(c.roles || []).filter((r) => r !== "text" || !(c.roles || []).some((x) => x === "prefill" || x === "decode"))
       .map((r) => roleName(c, r)).join(tr("about.gpuPlanComma", ", "))}`])];
 }
-// a GPU's roles in About's plan (gpuPlanRows): its names from the GPU tabs' words. XPUWay: this was referenced but not
+// a GPU's roles in About's plan (gpuPlanRows): its names from the GPU tabs' words. XeWay: this was referenced but not
 // defined, so About stopped at the plan on a machine with more than one card and left its cards empty
 const ROLES = {text: () => tr("gpu.text", "Text"), image: () => tr("gpu.image", "Image"), helper: () => tr("gpu.helper", "Helper"),
                prefill: () => tr("gpu.prefill", "Prefill"), decode: () => tr("gpu.decode", "Decode")};
@@ -933,8 +933,8 @@ function renderAbout(eng, hw, st, xeKernel) {
   const drafts = Math.max(0, (eng.mtp_max || eng.spec) - 1);
   facts($("facts-engine"), [
     [tr("switch.model", "Model"), health.model_label || eng.model],
-    // XPUWay: its version, then the release that runs and when it was built ("1.0.1 · release xpuway-r12-qwen4, 2026-12-04")
-    ["XPUWay", xpuwayWords()],
+    // XeWay: its version, then the release that runs and when it was built ("1.0.1 · release xeway-r12-qwen4, 2026-12-04")
+    ["XeWay", xewayWords()],
     [tr("about.engine", "Engine"), eng.version ? `XeStrata ${eng.version}` : tr("about.fromSource", "built from source")],
     [tr("about.context", "Context"), eng.max_context ? tr("chat.tokens", "{n} tokens", {n: fmt(eng.max_context)}) : null],
     [tr("about.kv", "KV cache"), !kv ? null : eng.kv_resident
@@ -947,9 +947,9 @@ function renderAbout(eng, hw, st, xeKernel) {
     [tr("about.vision", "Reading images"), visionText(eng)],
     ...imageModelRows(eng.image_models),
     [tr("about.projection", "Experimental speed projection"), projectionText(eng.cvec)],
-    [tr("igc.label", "Intel compiler"), eng.igc_workaround && eng.igc_workaround !== "none" ? tr("igc.about", "IGC {version} has a bug (2.27 to 2.30 miscompile some reads for Xe2 and later GPUs); XPUWay works around it, the decode of short prompts up to 10% slower. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later), or install with Podman (Fedora 45 inside).", {version: eng.igc_workaround}) : null],
+    [tr("igc.label", "Intel compiler"), eng.igc_workaround && eng.igc_workaround !== "none" ? tr("igc.about", "IGC {version} has a bug (2.27 to 2.30 miscompile some reads for Xe2 and later GPUs); XeWay works around it, the decode of short prompts up to 10% slower. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later), or install with Podman (Fedora 45 inside).", {version: eng.igc_workaround}) : null],
     [tr("xekernel.label", "Linux kernel"), xeKernel ? tr("xekernel.about", "Linux {version} lacks the fix of the xe driver's CVE-2026-68264 (a GPU memory bind that is retried can crash the driver). Update the kernel; a container (Podman, incus) runs on the host's kernel.", {version: xeKernel}) : null],
-    [tr("svm.label", "xe driver's SVM"), eng.svm_workaround && eng.svm_workaround !== "none" ? tr("svm.about", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XPUWay works around nothing here; use Fedora 44 or 45, or a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}) : null],
+    [tr("svm.label", "xe driver's SVM"), eng.svm_workaround && eng.svm_workaround !== "none" ? tr("svm.about", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeWay works around nothing here; use Fedora 44 or 45, or a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}) : null],
   ]);
   facts($("facts-hw"), [
     ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}` : tr("about.gpuUnreadable", "not readable (xe driver)")],
@@ -1064,7 +1064,7 @@ async function loadUpdate(force = false) {
 function renderUpdate(u) {
   const when = u.checked_at ? new Date(u.checked_at * 1000).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : null;
   facts($("facts-update"), [
-    [tr("update.version", "This version"), xpuwayWords() || (u.current ? `xe${u.current}` : null)],
+    [tr("update.version", "This version"), xewayWords() || (u.current ? `xe${u.current}` : null)],
     [tr("update.latest", "Latest release"), u.tag ? `${u.tag} ${u.newer ? tr("update.newer", "(newer)") : tr("update.isLatest", "(up to date)")}` : null],
     [tr("update.checked", "Checked"), when ? `${when}${u.automatic ? "" : ` ${tr("update.autoOffNote", "(automatic checks off)")}`}`
                                            : (u.automatic ? tr("update.notYet", "not yet") : tr("update.autoOff", "automatic checks off"))],
@@ -1187,7 +1187,7 @@ function renderSkills() {
     list.appendChild(e);
   }
   $("skills-own-list").replaceChildren(...own.map(skillRow));
-  $("skills-own-sum").textContent = tr("skills.ownN", "XPUWay's skills ({n}; they can be switched off)", {n: own.length});
+  $("skills-own-sum").textContent = tr("skills.ownN", "XeWay's skills ({n}; they can be switched off)", {n: own.length});
   $("skills-dir").textContent = skillsInfo.dir ? tr("skills.dir", "Kept in {dir}", {dir: skillsInfo.dir}) : "";
 }
 const SKILL_TEMPLATE = "---\nname: my-skill\ndescription: What it does, and when the model should read it.\n---\n" +
@@ -1207,7 +1207,7 @@ async function openSkill(name, builtin) {
   d.innerHTML = `<div class="attach-preview__head"><span class="attach-preview__name"></span></div>` +
     `<div class="attach-preview__body"><textarea spellcheck="false"></textarea><p class="msg-error small" hidden></p></div>` +
     `<div class="attach-preview__foot"><button type="button" class="st-btn st-btn--primary" data-save></button> <button type="button" class="st-btn" data-close></button></div>`;
-  d.querySelector(".attach-preview__name").textContent = name ? name + (builtin ? " · " + tr("skills.readOnly", "XPUWay's, read only") : "") : tr("skills.add", "Add a skill");
+  d.querySelector(".attach-preview__name").textContent = name ? name + (builtin ? " · " + tr("skills.readOnly", "XeWay's, read only") : "") : tr("skills.add", "Add a skill");
   const ta = d.querySelector("textarea");
   ta.value = text;
   ta.readOnly = !!builtin;
@@ -1277,7 +1277,7 @@ function cfgInput(k, id, v, placeholder) {
       opts.map(([val, text]) => `<option value="${esc(val)}"${cur === val ? " selected" : ""}>${esc(text)}</option>`).join("") + `</select>`;
   }
   if (k.kind === "secret")
-    // one grid cell for the field and its Clear button (XPUWay: a third cell moved every row after it)
+    // one grid cell for the field and its Clear button (XeWay: a third cell moved every row after it)
     return `<span class="cfg-secret"><input class="st-input" id="${id}" type="password" value="" placeholder="${esc(k.set ? tr("about.cfgSecretSet", "set (type to replace)") : tr("about.cfgSecretUnset", "not set"))}" autocomplete="off">` +
       (k.set ? `<button class="st-btn st-btn--secondary" type="button" data-cfg-clear="${esc(k.key)}">${esc(tr("about.cfgClear", "Clear"))}</button>` : "") + `</span>`;
   // the stored empty value has one spelling in every language: a translated word would come back as that word and
@@ -3431,7 +3431,7 @@ function gpuMoved(fig) {
   if (!g || !g.busy) return;
   const vars = {busy: g.busy_name, left: g.left_s, name: g.name, free: fmt(g.free_mib || 0), need: fmt(g.need_mib || 0)};
   toast("info", tr("img.gpuMovedTitle", "Made on {name}", {name: g.name}),
-        g.busy === "server" ? tr("img.gpuMovedServer", "Another XPUWay server's image job had {busy}, so this was made on {name}, the chat model's GPU; the chat waited meanwhile.", vars)
+        g.busy === "server" ? tr("img.gpuMovedServer", "Another XeWay server's image job had {busy}, so this was made on {name}, the chat model's GPU; the chat waited meanwhile.", vars)
         : g.busy === "vram" ? tr("img.gpuMovedVram", "{busy} had {free} MiB free for this and it needed {need} MiB, so it was made on {name}, the chat model's GPU; the chat waited meanwhile.", vars)
         : tr("img.gpuMoved", "A video job had {busy} (about {left} s more), so this was made on {name}, the chat model's GPU; the chat waited meanwhile.", vars), 10000);
 }

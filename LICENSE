@@ -22,7 +22,7 @@ SOFTWARE.
 
 ---
 
-This license covers XPUWay's own files: xpuway, install.sh, tools/, templates/
+This license covers XeWay's own files: xeway, install.sh, tools/, templates/
 and the documents. The engine in engine/ is a separate work under the
 GNU Lesser General Public License 3.0 or later (engine/COPYING.LESSER,
 engine/COPYING, engine/NOTICE); third-party code there keeps its own license.

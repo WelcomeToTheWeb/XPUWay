@@ -22,6 +22,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -190,6 +191,9 @@ std::string ple_format_list() {
 static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
 
 struct PleTable::Impl {
+    // the tensor-parallel layout reads one table from two GPUs' threads at once (the prompt paths, the drafters): the
+    // reader's tickets and the prefetch slots are shared, so every entry that touches them takes this
+    mutable std::recursive_mutex mu;
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
@@ -402,6 +406,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 }
 
 void PleTable::wait_prefetches() {
+    const std::lock_guard<std::recursive_mutex> lock(impl_->mu);
     if (impl_->n_prefetch == 0) return;
     std::string dummy;
     for (size_t i = 0; i < impl_->n_prefetch; ++i) (void) impl_->reader.collect(impl_->prefetch_tickets[i], dummy);
@@ -409,6 +414,7 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
+    const std::lock_guard<std::recursive_mutex> lock(impl_->mu);
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return;
     for (size_t i = 0; i < impl_->n_prefetch; ++i)
         if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
@@ -470,6 +476,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
+    const std::lock_guard<std::recursive_mutex> lock(impl_->mu);
     wait_prefetches();
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
@@ -483,6 +490,7 @@ bool PleTable::issue(const uint32_t* rows16) {
 }
 
 bool PleTable::collect(float* out2560, std::string& err) {
+    const std::lock_guard<std::recursive_mutex> lock(impl_->mu);
     if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
     if (impl_->mode == PleIo::Direct) {
@@ -497,6 +505,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+    const std::lock_guard<std::recursive_mutex> lock(impl_->mu);
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
@@ -576,6 +585,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 }
 
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+    const std::lock_guard<std::recursive_mutex> lock(impl_->mu);
     if (impl_->pending || impl_->mode == PleIo::Direct || impl_->data == nullptr ||
         impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES)
         return false;

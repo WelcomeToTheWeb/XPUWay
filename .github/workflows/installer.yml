@@ -1,18 +1,18 @@
-# Builds XPUWay's installer for a new version and publishes it as a GitHub Release.
+# Builds XeWay's installer for a new version and publishes it as a GitHub Release.
 #
-# Start it by pushing a version tag that matches the VERSION file:   git tag v1.0.4 && git push origin v1.0.4
+# Start it by pushing a version tag that matches the VERSION file:   git tag v1.1.0 && git push origin v1.1.0
 #
-# It runs on the self-hosted runner labelled xpuway-build (the XPUWay build machine), because building needs the
+# It runs on the self-hosted runner labelled xpuway-build (the XeWay build machine), because building needs the
 # DPC++ 7.2.1 compiler (15-40 minutes to build itself, kept on that machine) and Ubuntu 26.04's glibc 2.43.
-# The runner's .env file sets XPUWAY_INTEL_LLVM to that compiler's install folder (install.sh reads it); without it
+# The runner's .env file sets XEWAY_INTEL_LLVM to that compiler's install folder (install.sh reads it); without it
 # install.sh builds the compiler from source on the first run.  The build stays in the runner's own checkout: it never
-# touches the machine's working XPUWay folder, its configs or its running models, and it uses no GPU.
+# touches the machine's working XeWay folder, its configs or its running models, and it uses no GPU.
 #
 # Output: a release named after the tag with
-#   xpuway-VERSION-linux-x86_64.run   the installer for Linux and for Linux in WSL2, per user (sh FILE --help)
-#   xpuway_VERSION-1_amd64.deb        Ubuntu/Debian, system-wide into /opt/xpuway
-#   xpuway-VERSION-1.x86_64.rpm       Fedora/RHEL, system-wide into /opt/xpuway (the runner needs rpmbuild: apt install rpm)
-#   Install-XPUWay.ps1                the Windows installer (sets up WSL2, then runs the .run inside it)
+#   xeway-VERSION-linux-x86_64.run   the installer for Linux and for Linux in WSL2, per user (sh FILE --help)
+#   xeway_VERSION-1_amd64.deb        Ubuntu/Debian, system-wide into /opt/xeway
+#   xeway-VERSION-1.x86_64.rpm       Fedora/RHEL, system-wide into /opt/xeway (the runner needs rpmbuild: apt install rpm)
+#   Install-XeWay.ps1                the Windows installer (sets up WSL2, then runs the .run inside it)
 #   SHA256SUMS
 name: Installer
 
@@ -58,7 +58,7 @@ jobs:
           # releases of earlier runs are not shipped again
           rm -rf release dist
           # low priority: the machine keeps serving its models while this compiles
-          nice -n 15 ./install.sh --build --jobs "${XPUWAY_BUILD_JOBS:-12}"
+          nice -n 15 ./install.sh --build --jobs "${XEWAY_BUILD_JOBS:-12}"
           ls release
 
       - name: Build the installer
@@ -76,18 +76,18 @@ jobs:
             echo "## Install"
             v="$(cat VERSION)"
             echo "Linux needs glibc 2.43 or newer (Ubuntu 26.04, Fedora 44) and an Intel Arc GPU."
-            echo "- **Ubuntu / Debian**: \`sudo apt install ./xpuway_${v}-1_amd64.deb\`"
-            echo "- **Fedora / RHEL**: \`sudo dnf install ./xpuway-${v}-1.x86_64.rpm\`"
-            echo "- **Any Linux, no root** (into ~/.local): \`sh xpuway-${v}-linux-x86_64.run --deps\`"
+            echo "- **Ubuntu / Debian**: \`sudo apt install ./xeway_${v}-1_amd64.deb\`"
+            echo "- **Fedora / RHEL**: \`sudo dnf install ./xeway-${v}-1.x86_64.rpm\`"
+            echo "- **Any Linux, no root** (into ~/.local): \`sh xeway-${v}-linux-x86_64.run --deps\`"
             echo "- **Windows** (10 22H2 or 11, an Intel Arc GPU): put both files in one folder, then in PowerShell:"
-            echo "  \`powershell -ExecutionPolicy Bypass -File .\\Install-XPUWay.ps1\`"
+            echo "  \`powershell -ExecutionPolicy Bypass -File .\\Install-XeWay.ps1\`"
             echo
             echo "Engines: $(cd release && ls | tr '\n' ' ')"
           } > "$RUNNER_TEMP/notes.md"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --title "XPUWay $(cat VERSION)" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release create "$GITHUB_REF_NAME" dist/* --title "XeWay $(cat VERSION)" --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
       - name: Free the space

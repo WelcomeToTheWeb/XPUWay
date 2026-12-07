@@ -3,7 +3,7 @@
 usage: recover_scripts.py OUT_DIR [PATTERN]   -> OUT_DIR/<session8>/<name> (latest version), index.tsv"""
 import glob, json, os, re, sys
 out = sys.argv[1]; pat = re.compile(sys.argv[2]) if len(sys.argv) > 2 else None
-proj = os.path.expanduser("~/.claude/projects/-home-webadmin-XPUWay")
+proj = os.path.expanduser("~/.claude/projects/-home-webadmin-XeWay")
 HD = re.compile(r"cat\s*>\s*(\S+?)\s*<<-?\s*'?(\w+)'?\s*\n(.*?)\n\2\s*$", re.S | re.M)
 index = []
 for f in sorted(glob.glob(f"{proj}/*.jsonl"), key=os.path.getmtime):

@@ -112,5 +112,6 @@ private:
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
     bool hc_side_ = false;
+    int hc_dev_ = -1;   ///< the device whose hc_bf16_view scratch drop_hc_bf16 made
 };
 } // namespace strata::core

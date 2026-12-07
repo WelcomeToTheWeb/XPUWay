@@ -1,14 +1,14 @@
-# XPUWay model families
+# XeWay model families
 
-Everything XPUWay 1.0 can run: each family, each model (whose build of it) and every quant on Hugging Face, with what
+Everything XeWay 1.0 can run: each family, each model (whose build of it) and every quant on Hugging Face, with what
 it needs and whether it fits, plus how fast the models ran on the reference machine.
 
 In the terminal UI the same catalog is **3 Models** (Families › Models › Quants, each quant marked for *your*
-machine). From the command line: `xpuway families`, `xpuway sizes FAMILY` and `xpuway recommend ID`.
+machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xeway recommend ID`.
 
 ## How to read the numbers
 
-**The quant tables** list what each repository offered when this file was written (`xpuway sizes` asks again).
+**The quant tables** list what each repository offered when this file was written (`xeway sizes` asks again).
 
 - **Download** is the files' size; **In memory** is what the model holds while it runs (its per-layer table, where it
   has one, stays on the SSD), before the context's KV cache.
@@ -36,18 +36,18 @@ machine). From the command line: `xpuway families`, `xpuway sizes FAMILY` and `x
 
 | Family | Engine | Cards | RAM | Decode, 1 chat | Prefill | Vision | Max context |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [Qwen4-35B-A3B](#qwen4-35b-a3b) | `xpuway-1.0-qwen4` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
-| [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `xpuway-1.0` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
-| [Qwen3.8 Flash-Next](#qwen38-flash-next) | `xpuway-1.0` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
-| [Hy4-Flash (Maya)](#hy4-flash-maya) | `xpuway-1.0` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
-| [Inkling-2-Mini](#inkling-2-mini) | `xpuway-1.0` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
-| [SenseNova-Loop-9B](#sensenova-loop-9b) | `xpuway-1.0` | 1 | 16 GB+ | not measured | not measured | images | 512K |
-| [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `xpuway-1.0` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
+| [Qwen4-35B-A3B](#qwen4-35b-a3b) | `xeway-1.0-qwen4` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
+| [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `xeway-1.0` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
+| [Qwen3.8 Flash-Next](#qwen38-flash-next) | `xeway-1.0` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
+| [Hy4-Flash (Maya)](#hy4-flash-maya) | `xeway-1.0` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
+| [Inkling-2-Mini](#inkling-2-mini) | `xeway-1.0` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
+| [SenseNova-Loop-9B](#sensenova-loop-9b) | `xeway-1.0` | 1 | 16 GB+ | not measured | not measured | images | 512K |
+| [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `xeway-1.0` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
 
 \* Vision on Flash-Next needs a variation that ships a vision encoder (Swift 1.5, ISTA-DASLab, DavidAU, huihui Swift).
 
 "Cards" means 32 GB Intel Arc cards. Smaller Arc cards (B580 12 GB, B60 24 GB, A770 16 GB) also work: more of the
-model then sits in RAM and it runs slower. Use `xpuway sizes` to see what fits.
+model then sits in RAM and it runs slower. Use `xeway sizes` to see what fits.
 
 ---
 
@@ -55,7 +55,7 @@ model then sits in RAM and it runs slower. Use `xpuway sizes` to see what fits.
 
 35B parameters with 3B active per token: Qwen3.8 Flash-Next's design at a smaller size. The whole model fits on one
 32 GB card. It has its own MTP draft layer, reads pictures and video, and supports up to 1M tokens of context. It
-needs the second engine build (`release/xpuway-1.0-qwen4`), which `./install.sh` builds by default.
+needs the second engine build (`release/xeway-1.0-qwen4`), which `./install.sh` builds by default.
 
 ### Qwen4-35B-A3B (Unsloth UD)
 
@@ -401,7 +401,7 @@ pictures.
 
 ## GLM-5.3-Flash (experimental)
 
-Runs on the `xpuway-1.0` engine with a hand-written config (it is not in the setup wizard yet). Tested with
+Runs on the `xeway-1.0` engine with a hand-written config (it is not in the setup wizard yet). Tested with
 peasantsmith's Maya-S v2 (96.5 GB) on 2 cards (layer split 31) with 48 GB of RAM: decode 13.3 tok/s, prefill
 152 tok/s at 23K, quality 20/24, tools 40/40. About 9× slower than Flash-Next on that machine; more RAM should help,
 since about 38 GiB of experts are read through the file cache.
@@ -425,4 +425,4 @@ It keeps about 5.5 GB of VRAM on its card (`--vram-reserve-mib 5632`).
 
 With two cards you can run one server per card, each on its own port. On the reference machine, Flash-Next on
 the first card and Qwen4-35B-A3B (4 chats × 128K, with image generation) on the second ran side by side with
-96 GB of RAM. `xpuway start` checks the RAM before it starts a second server and refuses when there isn't enough.
+96 GB of RAM. `xeway start` checks the RAM before it starts a second server and refuses when there isn't enough.

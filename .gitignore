@@ -1,5 +1,5 @@
-# XPUWay - what is NOT in the repository: everything the installer builds or downloads, and your own models'
-# configs.  The repository holds the control program (xpuway), the installer, the engine source (engine/),
+# XeWay - what is NOT in the repository: everything the installer builds or downloads, and your own models'
+# configs.  The repository holds the control program (xeway), the installer, the engine source (engine/),
 # the built-in config templates and the documents.
 
 # ---- built by install.sh ----
@@ -11,7 +11,7 @@
 /engine/third_party/main/*.zip*
 /monitoring/
 
-# ---- your own models and presets (xpuway writes them) ----
+# ---- your own models and presets (xeway writes them) ----
 /configs/*
 !/configs/.gitkeep
 /presets/*

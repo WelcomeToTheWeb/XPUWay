@@ -676,7 +676,7 @@ public:
         int64_t first = 0, last = 0;
         uint64_t free_b = 0, total_b = 0;
     };
-    std::vector<StageInfo> stage_info();   ///< (XPUWay: stages() is upstream's stage count)
+    std::vector<StageInfo> stage_info();   ///< (XeWay: stages() is upstream's stage count)
 
     // XeMaya, the hybrid segment.  A model loaded with a remote segment is driven as any other: forward, prompt,
     // reset and the states go through the link by themselves.  The calls below are the worker's side: a model loaded

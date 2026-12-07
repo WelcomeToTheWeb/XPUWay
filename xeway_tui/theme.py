@@ -10,11 +10,11 @@ STYLES = ("text", "mute", "accent", "head", "ok", "warn", "bad", "sel", "sel_dim
 
 
 def color_wanted(env=os.environ) -> bool:
-    return not env.get("NO_COLOR") and env.get("TERM", "") not in ("dumb", "") and not env.get("XPUWAY_NO_COLOR")
+    return not env.get("NO_COLOR") and env.get("TERM", "") not in ("dumb", "") and not env.get("XEWAY_NO_COLOR")
 
 
 def utf8_wanted(env=os.environ) -> bool:
-    if env.get("XPUWAY_ASCII") or env.get("TERM") == "dumb":
+    if env.get("XEWAY_ASCII") or env.get("TERM") == "dumb":
         return False
     enc = (locale.getpreferredencoding(False) or "").lower()
     return "utf" in enc or "utf" in (env.get("LANG", "") + env.get("LC_ALL", "")).lower()

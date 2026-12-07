@@ -32,7 +32,7 @@ struct Shape {
     int n_in, n_out, layers;
 };
 // card 1 of the 20/20 split: GDN layers carry qkv_gate, beta_alpha, ssm_out; attention layers q, k, v, output
-const Shape kShapes[] = {
+Shape kShapes[] = {
     {"gdn qkv_gate", 2048, 12288, 15}, {"gdn beta_alpha", 2048, 64, 15},  {"gdn ssm_out", 4096, 2048, 15},
     {"attn q", 2048, 8192, 5},         {"attn k", 2048, 512, 5},          {"attn v", 2048, 512, 5},
     {"attn output", 4096, 2048, 5},    {"shexp gate", 2048, 512, 20},     {"shexp up", 2048, 512, 20},
@@ -80,6 +80,21 @@ int main(int argc, char** argv) {
     const int reps = rv != nullptr ? std::atoi(rv) : 30;
     void* st = P::stream();
     if (strata::env_get("MMVQB_GGUF") != nullptr) kType = kQ8_0;
+    // XESTRATA_MMVQB_TP=1: one card's share of a two-card tensor-parallel window instead: all 40 layers, each matrix
+    // at half width (column splits halve the rows: qkv_gate, beta_alpha, q, k, v, shared gate/up; row splits halve the
+    // input: ssm_out, attention output, shared down)
+    const bool tp = strata::env_get("MMVQB_TP") != nullptr;
+    int layer0 = 20;
+    if (tp) {
+        layer0 = 0;
+        for (int s = 0; s < kShapeCount; ++s) {
+            Shape& sh = kShapes[s];
+            sh.layers *= 2;
+            if (s == 2 || s == 6 || s == 9) sh.n_in /= 2;
+            else sh.n_out /= 2;
+        }
+        std::printf("tensor parallel: one card's half of every layer, layers 0-39\n");
+    }
     std::printf("layout: %s\n", kType == kQ8_0 ? "GGUF order" : "kNativeQ8Rows (as the engine holds them)");
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -208,7 +223,7 @@ int main(int argc, char** argv) {
         g::Graph* gr = nullptr;
         g::begin_capture(st);
         int gi = 0, ai = 0;
-        for (int L = 20; L < 40; ++L) {
+        for (int L = layer0; L < 40; ++L) {
             const bool attn = (L % 4) == 3;
             // as the engine runs them: k and v as a pair (verify.cpp), the shared expert's gate and up as a pair
             // (shared_expert.cpp), each falling back to two products where the pair does not apply
@@ -228,8 +243,8 @@ int main(int argc, char** argv) {
                 for (int s : {0, 1, 2}) mm(s, gi);
                 ++gi;
             }
-            pair(7, 8, L - 20);
-            mm(9, L - 20);
+            pair(7, 8, L - layer0);
+            mm(9, L - layer0);
         }
         g::end_capture(st, &gr);
         const double win = replay_us(gr, st, reps);

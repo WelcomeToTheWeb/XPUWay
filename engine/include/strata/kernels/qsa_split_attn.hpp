@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
-// qsa_split_attn.hpp - XPUWay R3b: XeMaya's matrix-engine attention for a few queries over many cells (the MTP draft
+// qsa_split_attn.hpp - XeWay R3b: XeMaya's matrix-engine attention for a few queries over many cells (the MTP draft
 // layer's attention over its window, one query a draft step), from XeMaya's qsa_prompt_attn (upstream removed it).
 #pragma once
 

@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 SPDX-License-Identifier: LGPL-3.0-or-later
 */
-/* The Monitor's dashboard parts (XPUWay: every card, every concurrent stream), all under .dash so nothing reaches the rest
+/* The Monitor's dashboard parts (XeWay: every card, every concurrent stream), all under .dash so nothing reaches the rest
    of the page.  The stream and card colours: */
 :root { --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647; }
 [data-theme="dark"] { --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263; }
@@ -14,7 +14,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 .dash .ph h2 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--st-ink-muted); font-weight: 600; }
 .dash .ph .muted { font-size: 12px; }
 .dash .ph select { font: inherit; font-size: 12px; color: inherit; background: var(--st-bg); border: 1px solid var(--st-line); border-radius: 7px; padding: 4px 8px; }
-/* XPUWay, the terminal UI's look: the summary is one strip of figures, divided by lines (8 across on a wide screen) */
+/* XeWay, the terminal UI's look: the summary is one strip of figures, divided by lines (8 across on a wide screen) */
 .dash .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; background: var(--st-surface);
               border: 1px solid var(--st-line); border-radius: var(--st-r-lg); overflow: hidden; }
 @media (min-width: 1600px) { .dash .kpis { grid-template-columns: repeat(8, minmax(0, 1fr)); } }
@@ -100,7 +100,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later
                        font: 12px/1.6 var(--st-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; min-height: 120px; }
 /* the state card: the model's name beside the title */
 .state-model { font-weight: var(--st-fw-medium); color: var(--st-accent-text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Overview's model list (XPUWay's router): one row per running model, as the terminal UI's Servers list */
+/* Overview's model list (XeWay's router): one row per running model, as the terminal UI's Servers list */
 .dash .mrows { display: flex; flex-direction: column; gap: 2px; }
 .dash .mrow { display: grid; grid-template-columns: 12px minmax(0, 2.4fr) minmax(0, 1.1fr) repeat(3, minmax(0, .8fr)) minmax(0, .9fr) 84px;
               align-items: center; gap: 12px; padding: 8px 10px; border-radius: var(--st-r-md); font-size: 13px; }

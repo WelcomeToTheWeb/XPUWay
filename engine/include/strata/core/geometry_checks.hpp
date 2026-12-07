@@ -20,7 +20,9 @@ inline constexpr const ModelGeometry& g = kCompiledGeometry;
 // ---- held fixed: the same in every published Qwen3-Next / 3.5 / 3.6 config and in Flash-Next; the kernels unroll them
 static_assert(g.ssm_state_size == 128,
               "geometry: ssm.state_size must be 128 (the GDN kernels: 4 rows a lane, 128-thread blocks, 32x32 state tiles)");
-static_assert(g.ssm_k_heads == 16, "geometry: ssm.group_count must be 16 (the GDN kernels' key heads)");
+static_assert(g.ssm_k_heads == 16 || (g.ssm_k_heads == 8 && g.ssm_v_heads == 16),
+              "geometry: ssm.group_count must be 16, or 8 with 16 value heads (the GDN kernels' instantiated shapes; "
+              "8/16 is one GPU's half of Qwen4-35B-A3B in the tensor-parallel layout)");
 static_assert(g.ssm_d_conv == 4, "geometry: ssm.conv_kernel must be 4 (3 history taps and 4 weights are unrolled)");
 static_assert(g.head_dim == 256,
               "geometry: attention.key_length must be 256 (the QSA decode: one work-item a dimension, 4 warps x 64)");
@@ -51,12 +53,14 @@ static_assert(g.ssm_conv_channels == 2 * g.ssm_state_size * g.ssm_k_heads + g.ss
 static_assert(g.ssm_value_dim == g.ssm_state_size * g.ssm_v_heads, "geometry: ssm_value_dim must be state*v_heads");
 static_assert(g.hc_dim() == g.hc * g.n_embd, "geometry: hc_dim must be hc * n_embd");
 
-// A shape other than Flash-Next (XPUWay, 2026-12-04, plan/QWEN4.md): the kernels that wrote Flash-Next's dimensions as
+// A shape other than Flash-Next (XeWay, 2026-12-04, plan/QWEN4.md): the kernels that wrote Flash-Next's dimensions as
 // literals read kCompiledGeometry now (prefill.cpp, prefill/kernels.cpp, fused_gr.cpp, s2_expert_grouped.cpp,
 // cpu/expert.hpp, ple.cpp).  What still holds Flash-Next's numbers is a fast path that declines other shapes and leaves
 // the work to a general kernel (slower, the same arithmetic): the native top-10 router and the route prior / route
 // resident options (k == 10), MTP's multi-token expert path (512 x 10), the QSA selection and split attention
 // (12 query heads a KV head; qsa_decode_attn has 8 and 4), native_flash_attn_short (a diagnostic, refuses).
-static_assert(g.n_head_kv * g.head_dim == 512, "geometry: the QSA K/V rows are written for 2 heads x 256");
+static_assert(g.n_head_kv * g.head_dim == 512 || g.n_head_kv * g.head_dim == 256,
+              "geometry: the QSA K/V rows are written for 2 heads x 256, or 1 (one GPU's half in the tensor-parallel "
+              "layout)");
 
 }  // namespace strata::core::geometry_checks

@@ -31,6 +31,7 @@
 #include "strata/core/moe_window.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/tp_exchange.hpp"
 #include "strata/kernels/window_limits.hpp"
 
 #include "strata/core/gpu.hpp"
@@ -223,6 +224,16 @@ public:
     void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
+    /// The tensor-parallel layout: this verifier runs every layer on GPU `gpu`'s half of the projections (a model half
+    /// from tools/tp_shard.py, the engine built for the halved geometry), and adds the other GPU's partial sums after
+    /// each layer's mixer and FFN through `ring` (both GPUs' windows record the same exchanges in the same order).
+    /// Set before init; null (the default): no exchanges.
+    void set_tp(const strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_gpu_ = gpu; }
+    bool tp() const { return tp_ring_ != nullptr; }
+    /// On GPU 0's verifier: the other GPU's (set_tp(ring, 1)), which run and commit drive alongside this one's - the
+    /// host's loop calls this verifier only.  Every expert must be resident on both (the window asks the host nothing).
+    void set_tp_peer(Verifier* peer) { tp_peer_ = peer; }
+    Verifier* tp_peer() const { return tp_peer_; }
     /// The DFlash2 drafter's taps: the completed output (the mean of the hyper-connection streams) of these layers,
     /// gathered for every window row into tap_dev() ([T][ntap][n_embd]).  Only the layers this stage runs below the
     /// last are kept.  Set before init; empty (the default) allocates nothing and records nothing.
@@ -315,7 +326,7 @@ public:
     // after `init` (S <= max_t); a GPU that runs windows as segments (doorbell_visible false) takes none.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
 
-    /// XPUWay shared pass: while ext_active, batch windows run eagerly (not as recorded graphs) and each MoE layer
+    /// XeWay shared pass: while ext_active, batch windows run eagerly (not as recorded graphs) and each MoE layer
     /// first offers its rows to ext_moe: x (rows x n_embd, the experts' input), ids and w (the router's picks and
     /// weights).  It returns 1 when another path (a prompt piece on this device) computes the routed experts' sum
     /// into `out` and has queued on `stream` the wait for it, 0 for the window's own experts, -1 on an error.
@@ -496,7 +507,7 @@ private:
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     /// key: batch_key(rows, S, hand-off base) - the whole row layout (--batch-mtp repeats a slot over its rows)
     std::map<std::vector<int>, strata::gpu::Graph*> exec_bm_, commit_bm_;
-    /// XPUWay: the same layouts captured as resident windows (every expert of this stage in VRAM): no ring, no host
+    /// XeWay: the same layouts captured as resident windows (every expert of this stage in VRAM): no ring, no host
     /// answer per layer.  bres_: the window stage_batch staged last is one (STRATA_BATCH_RES=0: never)
     std::map<std::vector<int>, strata::gpu::Graph*> exec_bmr_;
     bool bres_ = false;
@@ -556,6 +567,11 @@ private:
     bool all_resident() const;
     bool capture_res(int T, std::string& err);
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
+    const strata::kernels::TpRing* tp_ring_ = nullptr;   ///< set_tp
+    int tp_gpu_ = 0;
+    Verifier* tp_peer_ = nullptr;   ///< set_tp_peer
+    bool tp_noblock_ = false;       ///< the peer's run: return once its window is launched (tp_wait finishes it)
+    bool tp_wait(std::string& err);
     std::vector<int> tap_req_, tap_layers_;   ///< set_taps: the DFlash2 drafter's tap layers (this stage's share)
     std::vector<int> tap_slot_;          ///< layer -> its tap index (-1: not tapped)
     float* tap_dev_ = nullptr;           ///< [max_t][ntap][n_embd], the window's taps (null: none)

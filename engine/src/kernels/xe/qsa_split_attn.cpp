@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
-// XPUWay R3b: XeMaya's matrix-engine attention for the MTP draft layer (qsa_split_attn_batch), taken out of XeMaya's
+// XeWay R3b: XeMaya's matrix-engine attention for the MTP draft layer (qsa_split_attn_batch), taken out of XeMaya's
 // qsa_prompt_attn.cpp, which upstream removed: its PromptAttn kernel in the split form and the launch that merges the
 // slots, nothing else of that file.  Same arguments and output as qsa_decode_attn_batch (not bitwise equal; the
 // parity test qsa_split_attn_parity bounds the difference).  XEMAYA_MTP_ATTN=ref: the scalar kernel.

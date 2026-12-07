@@ -1,4 +1,4 @@
-"""The router (xpuway_router.py) against fake model servers: routing by the request's model, by the page's cookie,
+"""The router (xeway_router.py) against fake model servers: routing by the request's model, by the page's cookie,
 the merged model list, streaming that passes as it comes, and the answers for an unknown name or no server."""
 import http.client
 import http.server
@@ -10,7 +10,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import xpuway_router as R          # noqa: E402
+import xeway_router as R          # noqa: E402
 
 
 def fake_server(name, aliases=(), key=None):
@@ -71,14 +71,14 @@ def fake_server(name, aliases=(), key=None):
 
 class RouterTest(unittest.TestCase):
     def setUp(self):
-        self.a, self.a_seen = fake_server("xpuway-unsloth", aliases=("WebAI-Max",))
-        self.b, self.b_seen = fake_server("xpuway-atomic", key="k1")
+        self.a, self.a_seen = fake_server("xeway-unsloth", aliases=("WebAI-Max",))
+        self.b, self.b_seen = fake_server("xeway-atomic", key="k1")
         for srv in (self.a, self.b):
             self.addCleanup(srv.server_close)
             self.addCleanup(srv.shutdown)
-        backs = [{"port": self.a.server_port, "id": "xpuway-unsloth", "key": None,
+        backs = [{"port": self.a.server_port, "id": "xeway-unsloth", "key": None,
                   "label": "WebAI-Max · Qwen3.8-Flash-Next (Unsloth UD) UD-IQ3_XXS"},
-                 {"port": self.b.server_port, "id": "xpuway-atomic", "key": "k1",
+                 {"port": self.b.server_port, "id": "xeway-atomic", "key": "k1",
                   "label": "Qwen4-35B-A3B Uncensored (AtomicChat) AD-Q4_K_M"}]
 
         def names(port, key):
@@ -118,53 +118,53 @@ class RouterTest(unittest.TestCase):
         return out
 
     def test_by_model_name_alias_and_label(self):
-        for model, server in (("xpuway-unsloth", "xpuway-unsloth"), ("WebAI-Max", "xpuway-unsloth"),
-                              ("webai-max", "xpuway-unsloth"),
-                              ("Qwen4-35B-A3B Uncensored (AtomicChat) AD-Q4_K_M", "xpuway-atomic")):
+        for model, server in (("xeway-unsloth", "xeway-unsloth"), ("WebAI-Max", "xeway-unsloth"),
+                              ("webai-max", "xeway-unsloth"),
+                              ("Qwen4-35B-A3B Uncensored (AtomicChat) AD-Q4_K_M", "xeway-atomic")):
             code, body = self.req("POST", "/v1/chat/completions", {"model": model, "messages": []},
                                   {"Authorization": "Bearer k1"})
             self.assertEqual(code, 200, model)
             self.assertEqual(json.loads(body)["server"], server, model)
 
     def test_key_goes_to_the_server(self):
-        code, _ = self.req("POST", "/v1/chat/completions", {"model": "xpuway-atomic", "messages": []})
+        code, _ = self.req("POST", "/v1/chat/completions", {"model": "xeway-atomic", "messages": []})
         self.assertEqual(code, 401)          # the router lends no key: the server's own check answers
 
     def test_unknown_model_goes_to_the_default(self):
         # a server on its own takes any model name; behind the router a client's old id must keep working
         code, body = self.req("POST", "/v1/chat/completions", {"model": "nope", "messages": []})
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["server"], "xpuway-unsloth")          # the oldest
+        self.assertEqual(json.loads(body)["server"], "xeway-unsloth")          # the oldest
         code, body = self.req("POST", "/v1/chat/completions", {"model": "nope", "messages": []},
-                              {"Cookie": "xpuway_model=xpuway-atomic", "Authorization": "Bearer k1"})
-        self.assertEqual(json.loads(body)["server"], "xpuway-atomic")           # or the page's choice
+                              {"Cookie": "xeway_model=xeway-atomic", "Authorization": "Bearer k1"})
+        self.assertEqual(json.loads(body)["server"], "xeway-atomic")           # or the page's choice
 
     def test_page_follows_the_cookie(self):
         _, body = self.req("GET", "/health")
-        self.assertEqual(json.loads(body)["server"], "xpuway-unsloth")          # the oldest by default
-        _, body = self.req("GET", "/health", headers={"Cookie": "a=1; xpuway_model=xpuway-atomic",
+        self.assertEqual(json.loads(body)["server"], "xeway-unsloth")          # the oldest by default
+        _, body = self.req("GET", "/health", headers={"Cookie": "a=1; xeway_model=xeway-atomic",
                                                       "Authorization": "Bearer k1"})
-        self.assertEqual(json.loads(body)["server"], "xpuway-atomic")
-        code, body = self.req("GET", "/api/router", headers={"Cookie": "xpuway_model=xpuway-atomic"})
+        self.assertEqual(json.loads(body)["server"], "xeway-atomic")
+        code, body = self.req("GET", "/api/router", headers={"Cookie": "xeway_model=xeway-atomic"})
         models = json.loads(body)["models"]
-        self.assertEqual([m["id"] for m in models], ["xpuway-unsloth", "xpuway-atomic"])
+        self.assertEqual([m["id"] for m in models], ["xeway-unsloth", "xeway-atomic"])
         self.assertEqual([m["current"] for m in models], [False, True])
 
     def test_header_picks_the_model_over_the_cookie(self):
-        # the Monitor reads every model's figures with X-XPUWay-Model, whatever the page's picker says
-        _, body = self.req("GET", "/metrics", headers={"Cookie": "xpuway_model=xpuway-unsloth",
-                                                       "X-XPUWay-Model": "xpuway-atomic", "Authorization": "Bearer k1"})
-        self.assertEqual(json.loads(body)["server"], "xpuway-atomic")
+        # the Monitor reads every model's figures with X-XeWay-Model, whatever the page's picker says
+        _, body = self.req("GET", "/metrics", headers={"Cookie": "xeway_model=xeway-unsloth",
+                                                       "X-XeWay-Model": "xeway-atomic", "Authorization": "Bearer k1"})
+        self.assertEqual(json.loads(body)["server"], "xeway-atomic")
         # a body's model still wins over the header
         _, body = self.req("POST", "/v1/chat/completions", {"model": "WebAI-Max", "messages": []},
-                           {"X-XPUWay-Model": "xpuway-atomic"})
-        self.assertEqual(json.loads(body)["server"], "xpuway-unsloth")
+                           {"X-XeWay-Model": "xeway-atomic"})
+        self.assertEqual(json.loads(body)["server"], "xeway-unsloth")
 
     def test_models_merged_with_the_clients_key(self):
         _, body = self.req("GET", "/v1/models")
-        self.assertEqual([m["id"] for m in json.loads(body)["data"]], ["xpuway-unsloth", "WebAI-Max"])
+        self.assertEqual([m["id"] for m in json.loads(body)["data"]], ["xeway-unsloth", "WebAI-Max"])
         _, body = self.req("GET", "/v1/models", headers={"Authorization": "Bearer k1"})
-        self.assertEqual([m["id"] for m in json.loads(body)["data"]], ["xpuway-unsloth", "WebAI-Max", "xpuway-atomic"])
+        self.assertEqual([m["id"] for m in json.loads(body)["data"]], ["xeway-unsloth", "WebAI-Max", "xeway-atomic"])
 
     def test_stream_passes_as_it_comes(self):
         c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)

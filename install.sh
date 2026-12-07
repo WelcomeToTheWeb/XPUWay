@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# XPUWay installer: checks this machine, builds the engine and puts the `xpuway` command on your PATH.
+# XeWay installer: checks this machine, builds the engine and puts the `xeway` command on your PATH.
 #
 #   ./install.sh                  everything: checks, compiler, engine, releases, PATH link
 #   ./install.sh --check          only check the machine (drivers, groups, tools); changes nothing
 #   ./install.sh --deps           also install missing system packages (apt or dnf, asks for sudo)
-#   ./install.sh --link           only link ~/.local/bin/xpuway (the engine is already built)
+#   ./install.sh --link           only link ~/.local/bin/xeway (the engine is already built)
 #   ./install.sh --build          checks and build only, no link (CI: .github/workflows/installer.yml)
 #   ./install.sh --uninstall      remove the link (built releases and models stay)
 #   ./install.sh --monitoring     optional: start Intel's XPU Manager + Prometheus + Grafana stack (Docker)
@@ -15,7 +15,7 @@
 #                      or qwen4_35b_a3b (Qwen4-35B-A3B).  Default: both
 #   --jobs N           parallel compile jobs (default: half the threads, at most RAM/12 GB)
 #   --rebuild          rebuild releases that already exist
-#   --system           link /usr/local/bin/xpuway instead of ~/.local/bin (uses sudo)
+#   --system           link /usr/local/bin/xeway instead of ~/.local/bin (uses sudo)
 #
 # Time: the DPC++ compiler builds once (about 15-40 minutes, 3.5 GB), each engine 20-40 minutes.
 # Everything stays inside this folder, except the link and the models (~/.local/share/xestrata).
@@ -31,8 +31,8 @@ SUDO_LINK=""
 DO_CHECK=1 DO_BUILD=1 DO_LINK=1 DO_MON=0 DEPS=0 UNINSTALL=0 REBUILD=0
 MON_DIR="$HERE/monitoring"
 MON_REPO="https://github.com/intel/full-system-monitoring.git"
-MON_COMMIT="2ec1a2a"          # the version XPUWay was tested with
-INTEL_LLVM="${XPUWAY_INTEL_LLVM:-}"
+MON_COMMIT="2ec1a2a"          # the version XeWay was tested with
+INTEL_LLVM="${XEWAY_INTEL_LLVM:-${XPUWAY_INTEL_LLVM:-}}"   # (XPUWAY_: the name before 2026-12-07)
 GEOMETRIES="flash_next qwen4_35b_a3b"
 JOBS=""
 
@@ -61,7 +61,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-link_path() { echo "$BIN/xpuway"; }
+link_path() { echo "$BIN/xeway"; }
 
 if [ "$UNINSTALL" -eq 1 ]; then
     DST="$(link_path)"
@@ -71,7 +71,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
 fi
 
-echo "XPUWay $VERSION installer"
+echo "XeWay $VERSION installer"
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Optional: GPU monitoring (Intel XPU Manager exporter on :9471, Prometheus, Grafana on :3000; all on 127.0.0.1)
@@ -98,7 +98,7 @@ setup_monitoring() {
     echo
     echo "Grafana: http://localhost:3000 (this machine only; for another computer use an SSH tunnel:"
     echo "    ssh -L 3000:localhost:3000 $(hostname)"
-    echo "xpuway and the servers' Monitor tab use the exporter automatically."
+    echo "xeway and the servers' Monitor tab use the exporter automatically."
     if [ -z "$running" ]; then
         echo "Stop it with:  cd $MON_DIR && docker compose down"
     fi
@@ -218,7 +218,7 @@ fi
 # ---------------------------------------------------------------------------------------------------------------------
 # 2. Build: build tools, DPC++ compiler, llama.cpp source, engine(s), releases
 # ---------------------------------------------------------------------------------------------------------------------
-release_name() { case "$1" in flash_next) echo "xpuway-$VERSION" ;; qwen4_35b_a3b) echo "xpuway-$VERSION-qwen4" ;; *) echo "xpuway-$VERSION-$1" ;; esac; }
+release_name() { case "$1" in flash_next) echo "xeway-$VERSION" ;; qwen4_35b_a3b) echo "xeway-$VERSION-qwen4" ;; *) echo "xeway-$VERSION-$1" ;; esac; }
 
 build_all() {
     mkdir -p "$BUILD"
@@ -271,8 +271,25 @@ build_all() {
         cmake --build "$bdir" --target strata strata-image strata-vision strata-device -j "$JOBS" \
             > "$bdir.build.log" 2>&1 || { tail -30 "$bdir.build.log"; die "build failed (log: $bdir.build.log)"; }
         ok "built $bdir/xestrata-engine"
+        # Qwen4-35B-A3B's tensor layout (xeway set ID layout tensor): the same source built for the halved shape, its
+        # engine a second program in the same release
+        local tpdir=""
+        if [ "$g" = qwen4_35b_a3b ]; then
+            tpdir="$BUILD/engine-${g}_tp2"
+            say "Engine ${g}_tp2 (the tensor layout's; 20-40 minutes)"
+            cmake -G Ninja -S "$ENGINE" -B "$tpdir" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_CXX_COMPILER="$INTEL_LLVM/bin/clang++" -DCMAKE_C_COMPILER="$INTEL_LLVM/bin/clang" \
+                -DSTRATA_LICENSE=free -DSTRATA_CUDA_ARCHS= -DSTRATA_HIP_ARCHS= -DSTRATA_ONEMKL=OFF \
+                -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
+                -DSTRATA_GGML_DIR="$ENGINE/third_party/main/llama.cpp" -DSTRATA_GEOMETRY="${g}_tp2" \
+                > "$tpdir.configure.log" 2>&1 || { tail -30 "$tpdir.configure.log"; die "configure failed (log: $tpdir.configure.log)"; }
+            cmake --build "$tpdir" --target strata -j "$JOBS" \
+                > "$tpdir.build.log" 2>&1 || { tail -30 "$tpdir.build.log"; die "build failed (log: $tpdir.build.log)"; }
+            ok "built $tpdir/xestrata-engine"
+        fi
         [ "$REBUILD" -eq 1 ] && rm -rf "$HERE/release/$name"
-        CMAKE="$(command -v cmake)" "$HERE/tools/make_release.sh" "$name" "$bdir" "$INTEL_LLVM" "$g"
+        TP_BUILD_DIR="$tpdir" CMAKE="$(command -v cmake)" "$HERE/tools/make_release.sh" "$name" "$bdir" "$INTEL_LLVM" "$g"
     done
 }
 
@@ -281,16 +298,19 @@ if [ "$DO_BUILD" -eq 1 ]; then
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
-# 3. Link the xpuway command
+# 3. Link the xeway command
 # ---------------------------------------------------------------------------------------------------------------------
 if [ "$DO_LINK" -eq 1 ]; then
-    say "Linking the xpuway command"
+    say "Linking the xeway command"
     DST="$(link_path)"
-    chmod +x "$HERE/xpuway"
+    chmod +x "$HERE/xeway"
     $SUDO_LINK mkdir -p "$BIN"
     if [ -e "$DST" ] && [ ! -L "$DST" ]; then die "$DST exists and is not a symlink - move it away first"; fi
-    $SUDO_LINK ln -sfn "$HERE/xpuway" "$DST"
-    ok "$DST -> $HERE/xpuway"
+    $SUDO_LINK ln -sfn "$HERE/xeway" "$DST"
+    ok "$DST -> $HERE/xeway"
+    # the command's name before the rename (2026-12-07), for scripts and habits that still call it
+    OLD_DST="$(dirname "$DST")/xpuway"
+    if [ ! -e "$OLD_DST" ] || [ -L "$OLD_DST" ]; then $SUDO_LINK ln -sfn "$HERE/xeway" "$OLD_DST"; fi
     case ":$PATH:" in
         *":$BIN:"*) ;;
         *) warn "$BIN is not on your PATH; add this to ~/.bashrc and open a new shell:"
@@ -298,6 +318,6 @@ if [ "$DO_LINK" -eq 1 ]; then
     esac
     echo
     echo "Done. Next:"
-    echo "    xpuway            open the terminal UI (Home > New setup picks, downloads and starts a model)"
-    echo "    xpuway families   the model families XPUWay can run (see MODELS.md)"
+    echo "    xeway            open the terminal UI (Home > New setup picks, downloads and starts a model)"
+    echo "    xeway families   the model families XeWay can run (see MODELS.md)"
 fi

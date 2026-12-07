@@ -345,20 +345,20 @@ try:
 except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("ADMIT_MAX_WAIT_S", 30.0) or 0.0
-# XPUWay P3.4a (2026-11-25, re-derived on xe0.2.20-1): XESTRATA_ADMIT_FRESH=1 - a request waits for the control lines
+# XeWay P3.4a (2026-11-25, re-derived on xe0.2.20-1): XESTRATA_ADMIT_FRESH=1 - a request waits for the control lines
 # (and is compared for a give-way, and ordered by ADMIT_SHORT_FIRST / P3.5e) by the tokens the engine will READ - its
 # prompt less the longest start a slot holds or the engine parked - not by its whole length.  A follow-up of a long
 # conversation reads a few hundred tokens, so it is a short request.  Unset or 0: the prompt's length, as before.
 # Only the order changes, never what is read; a wrong estimate costs order, not output.
 ADMIT_FRESH = envvars.get("ADMIT_FRESH") == "1"
-# XPUWay P3.5e (2026-11-24, re-derived on xe0.2.20-1): when a prompt read gives way (BYIELD), the control lines go to the
+# XeWay P3.5e (2026-11-24, re-derived on xe0.2.20-1): when a prompt read gives way (BYIELD), the control lines go to the
 # shortest request that was waiting at that moment - the one the read gave way for - not to whoever gets the lock first.
 # Without it a second long read that was waiting can take them, and the short request has to make that one give way
 # too (a second chunk of waiting).  Applies to every waiter, first admission or not; only the order changes.
 # Opt-in: XESTRATA_YIELD_SHORT_FIRST=1 (or STRATA_; unset or 0: as before).  The turn lapses after YIELD_TURN_MAX_S.
 YIELD_SHORT_FIRST = (envvars.get("YIELD_SHORT_FIRST") or "0") not in ("", "0")
 YIELD_TURN_MAX_S = 5.0
-# XPUWay R-40 (2026-11-28): with YIELD_SHORT_FIRST, a give-way serves EVERY request that was waiting then and is under
+# XeWay R-40 (2026-11-28): with YIELD_SHORT_FIRST, a give-way serves EVERY request that was waiting then and is under
 # half the read (#656's rule), shortest first, before the read takes the control lines back - not only the first.
 # Measured live: two branches of a 23 K conversation (33 and 35 fresh tokens) during a 15.6 K read: the first in 2.4 s,
 # the second 3.9 s later, because the turn closed when the first took the lines, the read won them back and read one
@@ -2058,13 +2058,13 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    # #656: how often one request's prompt read gives way to a shorter waiting one.  XPUWay (the 11-21 server patch,
+    # #656: how often one request's prompt read gives way to a shorter waiting one.  XeWay (the 11-21 server patch,
     # re-derived): XESTRATA_YIELDS_MAX overrides it (upstream's 2 by default).
     try:
         YIELDS_MAX = max(0, int(envvars.get("YIELDS_MAX") or 2))
     except ValueError:
         YIELDS_MAX = 2
-    # XPUWay: a waiter that has waited this long counts as shorter (reads take turns).  XESTRATA_YIELD_AFTER_S;
+    # XeWay: a waiter that has waited this long counts as shorter (reads take turns).  XESTRATA_YIELD_AFTER_S;
     # 0 (the default) = only #656's shorter-than-half rule, as upstream.
     try:
         YIELD_AFTER_S = max(0.0, float(envvars.get("YIELD_AFTER_S") or 0.0))
@@ -2244,7 +2244,7 @@ class StrataEngine:
 
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
-        XPUWay: or someone has waited YIELD_AFTER_S for them (off by default)."""
+        XeWay: or someone has waited YIELD_AFTER_S for them (off by default)."""
         with self.slot_cv:
             now = time.monotonic()
             return any(e[0] * 2 <= plen or (self.YIELD_AFTER_S > 0 and now - e[1] >= self.YIELD_AFTER_S)
@@ -2747,7 +2747,7 @@ class StrataEngine:
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly ({exit_text(self.exit_code())})") from None
         done = False
-        # XPUWay P4.1 (from the IntelAIWay release): the give-way outside batch slots (off unless STRATA_SOLO_YIELD=1 in
+        # XeWay P4.1 (from the IntelAIWay release): the give-way outside batch slots (off unless STRATA_SOLO_YIELD=1 in
         # the server's env; switch-model.sh sets it for Hy4, whose engine needs XEMAYA_SERVE_YIELD=1 in the config env).
         # While the prompt is read (no token yet), a request waiting for the turn with a prompt under half this one's
         # gets it: BYIELD 0; the engine parks the part read (YIELDED 0 <n>, DONE ... yield), the turn goes to that
@@ -4901,7 +4901,7 @@ class Service:
         # the model card whose sampling a request with none gets ("qwen4exp", "qwen35moe"): None = greedy as asked
         self.model_arch: str | None = None
         self.fifo = threading.Lock()
-        # XPUWay P4.1: the one-at-a-time path's give-way, for an engine that answers BYIELD outside batch slots (the
+        # XeWay P4.1: the one-at-a-time path's give-way, for an engine that answers BYIELD outside batch slots (the
         # plain models' --serve, XEMAYA_SERVE_YIELD): who waits for the turn and how long their prompts are, the waiter
         # a read that gave way hands the turn to, and who holds it (run's thread)
         self.fifo_cv = threading.Condition()
@@ -6479,7 +6479,7 @@ class Service:
                loop_guard.STOP: "stopped"}[act.kind]] += 1
 
     def _fifo_release_owned(self):
-        """XPUWay P4.1: the request's turn given back - only when this thread still holds it (a give-way that was
+        """XeWay P4.1: the request's turn given back - only when this thread still holds it (a give-way that was
         cancelled while waiting to take the turn back does not)."""
         with self.fifo_cv:
             if self.fifo_owner != threading.get_ident():
@@ -6489,12 +6489,12 @@ class Service:
         self.fifo.release()
 
     def solo_shorter_waiting(self, plen: int) -> bool:
-        """XPUWay P4.1: someone waits for the turn with a prompt under half this one's (#656's rule)."""
+        """XeWay P4.1: someone waits for the turn with a prompt under half this one's (#656's rule)."""
         with self.fifo_cv:
             return any(e[0] * 2 <= plen for e in self.fifo_wait)
 
     def solo_hand_off(self, cancel):
-        """XPUWay P4.1 (a generator, None heartbeats): the read gave way - the turn to the shortest request waiting,
+        """XeWay P4.1 (a generator, None heartbeats): the read gave way - the turn to the shortest request waiting,
         taken back once that one has it (and so after it, as the turn is one at a time).  True with the turn held
         again, False when cancelled meanwhile (the turn not held)."""
         with self.fifo_cv:
@@ -9205,10 +9205,10 @@ def make_handler(svc: Service):
                     from serve import xpu_stats
                     self._json(200, xpu_stats.snapshot(svc.config_path))
                 return
-            if path == "/api/xpuway":
-                # XPUWay's name and release for the pages' headers and About (serve/xpu_stats.py: the release's BUILDINFO)
+            if path in ("/api/xeway", "/api/xpuway"):   # (the old name: pages cached before 2026-12-07)
+                # XeWay's name and release for the pages' headers and About (serve/xpu_stats.py: the release's BUILDINFO)
                 from serve import xpu_stats
-                self._json(200, xpu_stats.xpuway_info(ROOT))
+                self._json(200, xpu_stats.xeway_info(ROOT))
                 return
             if path == "/dashboard":
                 # the XPU dashboard: every card, every concurrent stream (serve/web/dashboard.html)
@@ -12763,12 +12763,12 @@ def card_family(cfg: dict) -> str | None:
     otherwise.  By the model's name (setup's served_name, or its name before 2026-11-09), as the architecture alone
     does not tell Qwen3.6 from Ornith."""
     name = str(cfg.get("model_name") or "qwen3.8-flash-next").lower()
-    # XPUWay: a catalog's prefix ("xemaya-<file>" from XeMaya's catalog, "xpuway-") is not part of the model's name
-    for prefix in ("xemaya-", "xpuway-"):
+    # XeWay: a catalog's prefix ("xemaya-<file>" from XeMaya's catalog, "xeway-") is not part of the model's name
+    for prefix in ("xemaya-", "xeway-"):
         if name.startswith(prefix):
             name = name[len(prefix):]
             break
-    # XPUWay 2026-12-04: Qwen4 (Qwen4-35B-A3B's card gives Flash-Next's two sets, the same architecture)
+    # XeWay 2026-12-04: Qwen4 (Qwen4-35B-A3B's card gives Flash-Next's two sets, the same architecture)
     if name.startswith(("qwen3.8", "swift", "qwen4")) or "gyro" in name:
         return "qwen4exp"
     if name.startswith("qwen3.5") and ("uncensored" in name or "-hauhaucs-" in name):
@@ -13142,8 +13142,8 @@ def _main() -> int:
                                                       and cfg.get("fit_max_tokens") is not False))
     svc.vision_error = vision_error
     svc.vision_fallback = vision_fallback
-    # XPUWay: the name a person reads for the model ("WebAI-Max · Qwen3.8-Flash-Next (Unsloth UD) UD-IQ3_XXS"), from
-    # XESTRATA_MODEL_LABEL, which xpuway sets when it starts the server; the web pages show it in place of the id
+    # XeWay: the name a person reads for the model ("WebAI-Max · Qwen3.8-Flash-Next (Unsloth UD) UD-IQ3_XXS"), from
+    # XESTRATA_MODEL_LABEL, which xeway sets when it starts the server; the web pages show it in place of the id
     svc.model_label = (envvars.get("MODEL_LABEL") or "").strip() or None
     eargs = [str(x) for x in cfg.get("args", [])]
     if "--device" in eargs[:-1] and eargs[eargs.index("--device") + 1] == "cpu":   # setup's model without a GPU

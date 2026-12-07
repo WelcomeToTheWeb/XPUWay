@@ -592,6 +592,7 @@ bool MtpDrafter::setup_coupled(std::string& err) {
 }
 
 void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
+    if (tp_peer_ != nullptr) tp_peer_->set_draft_sampling(sp);
     coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f;
     if (!coupled_active_) return;
     *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)
@@ -599,6 +600,7 @@ void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
 }
 
 void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next) {
+    if (tp_peer_ != nullptr) tp_peer_->set_draft_history(tail, n_tail, next);
     if (!coupled_active_) return;
     const int h = coupled_hist_len(h_cparams_->penalty_last_n, kCoupledHistCap);
     coupled_hist_base(tail, n_tail, next, h, h_chist_ + (kCoupledHistCap - h));
@@ -853,7 +855,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         tick("q proj, norm, rope, fwht");
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
-        // XeMaya: on the matrix engines where the device and the pools allow (qsa_split_attn.hpp, XPUWay R3b), else the
+        // XeMaya: on the matrix engines where the device and the pools allow (qsa_split_attn.hpp, XeWay R3b), else the
         // scalar kernel.  XEMAYA_MTP_ATTN=ref: the scalar kernel
         if (!qsa_split_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs))
             qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
@@ -863,6 +865,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
         native_mmvq(q8_type("self_attn.o_proj.weight"), q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        if (tp_ring_ != nullptr) strata::kernels::tp_allreduce(bo_, (size_t) T * N, tp_gpu_, *tp_ring_, cs);   // tensor parallel
         tick("fwht, gate, q8, o proj");
         // ---- the MLP hyper-connection (the attention write folded in)
         {
@@ -934,6 +937,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         for (int t = 0; t < T && !multi; ++t)
             native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
         if (multi) native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
+        if (tp_ring_ != nullptr) strata::kernels::tp_allreduce(y_, (size_t) T * N, tp_gpu_, *tp_ring_, cs);   // tensor parallel
         tick("join, combine");
         gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);   // the T residual writes in one launch
         // ---- the final mixer and the main model's head: the rows in one fused read (upstream edc592b1; the layers'
@@ -1089,6 +1093,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
 }
 
 void MtpDrafter::kv_restore(int64_t upto) {
+    if (tp_peer_ != nullptr) tp_peer_->kv_restore(upto);   // tensor parallel: GPU 1's K/V alike
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
@@ -1099,6 +1104,14 @@ void MtpDrafter::kv_restore(int64_t upto) {
 }
 
 bool MtpDrafter::idle(std::string& err) {
+    if (tp_peer_ != nullptr && !tp_in_) {   // tensor parallel: GPU 1's drafter the same call, on the worker
+        MtpDrafter* pr = tp_peer_;
+        tp_worker_->start([=](std::string& e) { return pr->idle(e); });
+        tp_in_ = true;
+        const bool own = idle(err);
+        tp_in_ = false;
+        return tp_worker_->join(own, err);
+    }
     const OnDevice on_device(device_);
     if (cs_ && !strata::gpu::stream_sync(cs_)) {
         err = std::string("mtp: its stream failed: ") + strata::gpu::last_error();
@@ -1108,6 +1121,14 @@ bool MtpDrafter::idle(std::string& err) {
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
+    if (tp_peer_ != nullptr && !tp_in_) {   // tensor parallel: GPU 1's drafter the same call, on the worker
+        MtpDrafter* pr = tp_peer_;
+        tp_worker_->start([=](std::string& e) { return pr->prepare_prefill(e); });
+        tp_in_ = true;
+        const bool own = prepare_prefill(err);
+        tp_in_ = false;
+        return tp_worker_->join(own, err);
+    }
     const OnDevice on_device(device_);
     const int64_t per_row = 1 + 4 + g_->n_head;
     if (pf_cap_ < (int64_t) max_t_ * per_row) {
@@ -1127,6 +1148,14 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
+    if (tp_peer_ != nullptr && !tp_in_) {   // tensor parallel: GPU 1's drafter the same call, on the worker
+        MtpDrafter* pr = tp_peer_;
+        tp_worker_->start([=](std::string& e) { return pr->prefill(tp_map(R_rows), next_tokens, n, cell0, e, sync); });
+        tp_in_ = true;
+        const bool own = prefill(R_rows, next_tokens, n, cell0, err, sync);
+        tp_in_ = false;
+        return tp_worker_->join(own, err);
+    }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -1272,8 +1301,54 @@ bool draft_timing_on() {
 DraftTiming g_draft_timing;
 }  // namespace
 
+namespace {
+// The tensor-parallel layout: GPU 1's chain drafts as many as GPU 0's.  The rule (`more`) weighs timings and is
+// GPU 0's alone: each of its answers is passed on, and GPU 1's chain waits for it (their exchanges must pair).
+struct TpFollow {
+    std::atomic<int> v[64];
+    TpFollow() { for (auto& x : v) x.store(-1); }
+    MtpDrafter::More leader(const MtpDrafter::More& more) {
+        return [this, &more](int j, const float* pr) {
+            const bool r = !more || more(j, pr);
+            if (j >= 0 && j < 64) v[j].store(r ? 1 : 0);
+            return r;
+        };
+    }
+    MtpDrafter::More follower() {
+        return [this](int j, const float*) {
+            if (j < 0 || j >= 64) return false;
+            int x;
+            while ((x = v[j].load()) < 0) _mm_pause();
+            return x == 1;
+        };
+    }
+    void close() {   // GPU 0's chain ended (or failed): every answer not given is a no
+        for (auto& x : v) {
+            int e = -1;
+            x.compare_exchange_strong(e, 0);
+        }
+    }
+};
+}  // namespace
+
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, const More& more, int* n_drafts) {
+    if (tp_peer_ != nullptr && !tp_in_) {   // tensor parallel: GPU 1's drafter the same chain (its picks discarded)
+        MtpDrafter* pr = tp_peer_;
+        std::vector<int32_t> d2((size_t) std::max(1, max_drafts_ + T));
+        std::vector<float> p2(probs ? d2.size() : 0);
+        int n2 = 0;
+        TpFollow f;
+        tp_worker_->start([&, pr](std::string& e) {
+            return pr->draft(T, tokens, p, a, d2.data(), e, probs ? p2.data() : nullptr, f.follower(),
+                             n_drafts ? &n2 : nullptr);
+        });
+        tp_in_ = true;
+        const bool own = draft(T, tokens, p, a, drafts, err, probs, f.leader(more), n_drafts);
+        tp_in_ = false;
+        f.close();
+        return tp_worker_->join(own, err);
+    }
     const OnDevice on_device(device_);
     if (T > max_t_ && a >= 0 && a < T && T <= strata::kernels::kVerifyMaxT && !chain_live_) {
         // A window wider than the draft layer's rows (a lookup's or DFlash2's window past 8, window_rows.hpp): the
@@ -1435,6 +1510,14 @@ bool MtpDrafter::stage_source_R(int T, std::string& err) {
 }
 
 bool MtpDrafter::prepare_chain(std::string& err) {
+    if (tp_peer_ != nullptr && !tp_in_) {   // tensor parallel: GPU 1's drafter the same call, on the worker
+        MtpDrafter* pr = tp_peer_;
+        tp_worker_->start([=](std::string& e) { return pr->prepare_chain(e); });
+        tp_in_ = true;
+        const bool own = prepare_chain(err);
+        tp_in_ = false;
+        return tp_worker_->join(own, err);
+    }
     const OnDevice on_device(device_);
     if (!force_on_ || h_force_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
     for (int T = 1; T <= max_t_; ++T)
@@ -1455,6 +1538,14 @@ bool MtpDrafter::prepare_chain(std::string& err) {
 
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
                               int n_out, int n_early, std::string& err) {
+    if (tp_peer_ != nullptr && !tp_in_) {
+        MtpDrafter* pr = tp_peer_;
+        tp_worker_->start([&, pr](std::string& e) { return pr->chain_launch(T, tokens, p, a, force, n_force, n_out, n_early, e); });
+        tp_in_ = true;
+        const bool own = chain_launch(T, tokens, p, a, force, n_force, n_out, n_early, err);
+        tp_in_ = false;
+        return tp_worker_->join(own, err);
+    }
     const OnDevice on_device(device_);
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
     if (!force_on_ || ev_chain_ == nullptr) { err = "mtp: chains need prepare_chain"; return false; }
@@ -1508,6 +1599,14 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
 }
 
 bool MtpDrafter::chain_extend(int n_out, std::string& err) {
+    if (tp_peer_ != nullptr && !tp_in_) {   // tensor parallel: GPU 1's drafter the same call, on the worker
+        MtpDrafter* pr = tp_peer_;
+        tp_worker_->start([=](std::string& e) { return pr->chain_extend(n_out, e); });
+        tp_in_ = true;
+        const bool own = chain_extend(n_out, err);
+        tp_in_ = false;
+        return tp_worker_->join(own, err);
+    }
     const OnDevice on_device(device_);
     if (chain_n_ < 1 || n_out <= chain_n_) return true;
     if (n_out > max_t_ - 1 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
@@ -1547,6 +1646,18 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
 }
 
 int MtpDrafter::chain_poll(std::string& err) {
+    if (tp_peer_ != nullptr && !tp_in_) {   // tensor parallel: done when both chains are (they end together)
+        tp_in_ = true;
+        const int own = chain_poll(err);
+        tp_in_ = false;
+        if (own != 1) return own;
+        std::string e;
+        int r;
+        while ((r = tp_peer_->chain_poll(e)) == 0) {
+        }
+        if (r < 0) { err = "tensor parallel, GPU 1: " + e; return -1; }
+        return 1;
+    }
     if (!chain_live_) return 1;
     const OnDevice on_device(device_);
     const strata::gpu::Status st = strata::gpu::event_status(ev_chain_);
@@ -1566,6 +1677,22 @@ int MtpDrafter::chain_poll(std::string& err) {
 
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                              float* probs, const More& more, int* n_drafts) {
+    if (tp_peer_ != nullptr && !tp_in_) {
+        MtpDrafter* pr = tp_peer_;
+        std::vector<int32_t> d2((size_t) std::max(1, max_drafts_ + T));
+        std::vector<float> p2(probs ? d2.size() : 0);
+        int n2 = 0;
+        TpFollow f;
+        tp_worker_->start([&, pr](std::string& e) {
+            return pr->draft_first(T, tp_map(R_row), token, cell, d2.data(), e, probs ? p2.data() : nullptr,
+                                   f.follower(), n_drafts ? &n2 : nullptr);
+        });
+        tp_in_ = true;
+        const bool own = draft_first(T, R_row, token, cell, drafts, err, probs, f.leader(more), n_drafts);
+        tp_in_ = false;
+        f.close();
+        return tp_worker_->join(own, err);
+    }
     const OnDevice on_device(device_);
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;

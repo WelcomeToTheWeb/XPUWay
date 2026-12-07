@@ -54,8 +54,8 @@
     "861"
   ],
   "parallel": 2,
-  "cwd": "@XPUWAY@/configs/template-flash-next",
-  "tokenizer": "@XPUWAY@/configs/template-flash-next/tokenizer",
+  "cwd": "@XEWAY@/configs/template-flash-next",
+  "tokenizer": "@XEWAY@/configs/template-flash-next/tokenizer",
   "model_name": "template-flash-next",
   "log": "@STATE@/template-flash-next.engine.log",
   "env": {
@@ -69,7 +69,7 @@
     "temperature": 1
   },
   "reasoning_close_retry": true,
-  "xpuway": {
+  "xeway": {
     "description": "built-in template: Qwen3.8 Flash-Next, two 32 GB cards (layer split 24), 128K x 2, MTP drafts",
     "server_env": {
       "STRATA_ADMIT_SHORT_FIRST": "0",

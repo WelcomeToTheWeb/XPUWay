@@ -1,20 +1,20 @@
 <#
 .SYNOPSIS
-    Installs XPUWay on Windows: inside WSL2 (Ubuntu 26.04), using Windows' own Intel Arc driver.
+    Installs XeWay on Windows: inside WSL2 (Ubuntu 26.04), using Windows' own Intel Arc driver.
 
 .DESCRIPTION
-    XPUWay's engine runs in Linux. On Windows it runs in WSL2, where Windows' GPU driver reaches Linux through
+    XeWay's engine runs in Linux. On Windows it runs in WSL2, where Windows' GPU driver reaches Linux through
     /dev/dxg and Intel's compute runtime sees the Arc cards. This script:
       1. checks Windows, the Intel Arc GPU(s) and their driver;
       2. turns on WSL2 if needed (asks; Windows may need a restart, then run this script again);
       3. installs Ubuntu 26.04 in WSL if it is missing (you choose a Linux user name and password once);
       4. offers to give WSL more of the PC's memory (models need RAM: %UserProfile%\.wslconfig, a backup is kept);
-      5. runs the XPUWay installer (xpuway-VERSION-linux-x86_64.run, next to this script) inside Ubuntu, with the
+      5. runs the XeWay installer (xeway-VERSION-linux-x86_64.run, next to this script) inside Ubuntu, with the
          system packages it needs (sudo asks for your Linux password) and the router on;
-      6. adds Start menu shortcuts: "XPUWay" (the terminal UI) and "XPUWay in the browser" (http://localhost:32123).
+      6. adds Start menu shortcuts: "XeWay" (the terminal UI) and "XeWay in the browser" (http://localhost:32123).
 
 .PARAMETER Installer
-    The .run file. Default: the newest xpuway-*-linux-x86_64.run next to this script.
+    The .run file. Default: the newest xeway-*-linux-x86_64.run next to this script.
 
 .PARAMETER Distro
     The WSL distribution to use. Default: Ubuntu-26.04.
@@ -23,7 +23,7 @@
     Answer yes to every question (unattended).
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\Install-XPUWay.ps1
+    powershell -ExecutionPolicy Bypass -File .\Install-XeWay.ps1
 #>
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'an interactive installer: coloured status lines for a person')]
 [CmdletBinding()]
@@ -71,7 +71,7 @@ function Invoke-Linux([string]$Distro, [string[]]$Cmd) {
     return $out.Trim()
 }
 
-Write-Host "XPUWay for Windows (in WSL2)"
+Write-Host "XeWay for Windows (in WSL2)"
 
 # ---------------------------------------------------------------------------------------------------------------------
 # 1. Windows and the GPU
@@ -85,7 +85,7 @@ if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { Fail "an x86-64 PC is needed (thi
 
 $gpus = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Intel' -and $_.Name -match 'Arc' })
 if ($gpus.Count -eq 0) {
-    Note "no Intel Arc GPU found by Windows. XPUWay's engine needs one (an Arc A- or B-series, or Arc Pro)."
+    Note "no Intel Arc GPU found by Windows. XeWay's engine needs one (an Arc A- or B-series, or Arc Pro)."
     if (-not (Ask "Continue anyway?")) { exit 1 }
 } else {
     foreach ($g in $gpus) {
@@ -136,7 +136,7 @@ $ver = Invoke-Linux $Distro @("sh", "-c", ". /etc/os-release; echo `$PRETTY_NAME
 Ok "$Distro ($ver)"
 $wslv = Invoke-WslText @("--list", "--verbose")
 if ($wslv -match "$([regex]::Escape($Distro))\s+\S+\s+1\b") {
-    if (Ask "$Distro runs as WSL 1; XPUWay needs WSL 2. Convert it now?") { & wsl.exe --set-version $Distro 2 } else { exit 1 }
+    if (Ask "$Distro runs as WSL 1; XeWay needs WSL 2. Convert it now?") { & wsl.exe --set-version $Distro 2 } else { exit 1 }
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -150,14 +150,14 @@ $want = [math]::Max(8, [math]::Floor($ramGB * 0.8))
 if ($cfg -match '(?m)^\s*memory\s*=\s*(\S+)') {
     Ok "WSL memory is set in .wslconfig: $($Matches[1])"
 } elseif (Ask "Let WSL use up to $want GB of your $ramGB GB (default: half)? Models keep their experts in RAM.") {
-    if (Test-Path $cfgPath) { Copy-Item $cfgPath "$cfgPath.bak-xpuway" -Force }
+    if (Test-Path $cfgPath) { Copy-Item $cfgPath "$cfgPath.bak-xeway" -Force }
     if ($cfg -match '(?m)^\[wsl2\]') {
         $cfg = $cfg -replace '(?m)^\[wsl2\]\s*$', "[wsl2]`r`nmemory=${want}GB"
     } else {
         $cfg = $cfg.TrimEnd() + "`r`n[wsl2]`r`nmemory=${want}GB`r`n"
     }
     Set-Content -Path $cfgPath -Value $cfg.TrimStart() -Encoding ASCII
-    Ok "memory=${want}GB written to $cfgPath (a copy of the old one: .wslconfig.bak-xpuway)"
+    Ok "memory=${want}GB written to $cfgPath (a copy of the old one: .wslconfig.bak-xeway)"
     & wsl.exe --shutdown
     Ok "WSL restarted with the new memory size"
 } else {
@@ -165,12 +165,12 @@ if ($cfg -match '(?m)^\s*memory\s*=\s*(\S+)') {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
-# 5. XPUWay inside Ubuntu
+# 5. XeWay inside Ubuntu
 # ---------------------------------------------------------------------------------------------------------------------
-Say "Installing XPUWay in $Distro"
+Say "Installing XeWay in $Distro"
 if (-not $Installer) {
-    $cand = Get-ChildItem -Path $PSScriptRoot -Filter "xpuway-*-linux-x86_64.run" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $cand) { Fail "no xpuway-*-linux-x86_64.run next to this script (or give -Installer PATH)" }
+    $cand = Get-ChildItem -Path $PSScriptRoot -Filter "xeway-*-linux-x86_64.run" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $cand) { Fail "no xeway-*-linux-x86_64.run next to this script (or give -Installer PATH)" }
     $Installer = $cand.FullName
 }
 if (-not (Test-Path $Installer)) { Fail "$Installer not found" }
@@ -180,7 +180,7 @@ $linuxPath = Invoke-Linux $Distro @("wslpath", "-a", $Installer)
 # copied into Linux first: unpacking from a Windows drive (/mnt/c) is slow
 $flags = "--deps --router"
 if ($Yes) { $flags = "$flags --yes" }
-$cmd = "set -e; cp '$linuxPath' ~/xpuway-installer.run; sudo -v; sh ~/xpuway-installer.run $flags; rm -f ~/xpuway-installer.run"
+$cmd = "set -e; cp '$linuxPath' ~/xeway-installer.run; sudo -v; sh ~/xeway-installer.run $flags; rm -f ~/xeway-installer.run"
 & wsl.exe -d $Distro -- bash -lc $cmd
 if ($LASTEXITCODE -ne 0) { Fail "the installer inside $Distro stopped (its messages are above)" }
 
@@ -188,27 +188,27 @@ if ($LASTEXITCODE -ne 0) { Fail "the installer inside $Distro stopped (its messa
 # 6. Shortcuts
 # ---------------------------------------------------------------------------------------------------------------------
 Say "Start menu shortcuts"
-$menu = Join-Path ([Environment]::GetFolderPath("Programs")) "XPUWay"
+$menu = Join-Path ([Environment]::GetFolderPath("Programs")) "XeWay"
 New-Item -ItemType Directory -Path $menu -Force | Out-Null
 $sh = New-Object -ComObject WScript.Shell
-$lnk = $sh.CreateShortcut((Join-Path $menu "XPUWay.lnk"))
+$lnk = $sh.CreateShortcut((Join-Path $menu "XeWay.lnk"))
 $wt = Get-Command wt.exe -ErrorAction SilentlyContinue
 if ($wt) {
     $lnk.TargetPath = $wt.Source
-    $lnk.Arguments = "wsl.exe -d $Distro -- bash -lc xpuway"
+    $lnk.Arguments = "wsl.exe -d $Distro -- bash -lc xeway"
 } else {
     $lnk.TargetPath = (Get-Command wsl.exe).Source
-    $lnk.Arguments = "-d $Distro -- bash -lc xpuway"
+    $lnk.Arguments = "-d $Distro -- bash -lc xeway"
 }
-$lnk.Description = "XPUWay: start, stop and benchmark models"
+$lnk.Description = "XeWay: start, stop and benchmark models"
 $lnk.Save()
-$url = Join-Path $menu "XPUWay in the browser.url"
+$url = Join-Path $menu "XeWay in the browser.url"
 Set-Content -Path $url -Value "[InternetShortcut]`r`nURL=http://localhost:32123/`r`n" -Encoding ASCII
 Ok "$menu"
 
 Write-Host ""
-Write-Host "XPUWay is installed in $Distro."
-Write-Host "  Start menu > XPUWay        the terminal UI: press n to set up a model (it downloads and starts it)"
-Write-Host "  XPUWay in the browser      the chat and the Monitor, once a model runs (http://localhost:32123)"
+Write-Host "XeWay is installed in $Distro."
+Write-Host "  Start menu > XeWay        the terminal UI: press n to set up a model (it downloads and starts it)"
+Write-Host "  XeWay in the browser      the chat and the Monitor, once a model runs (http://localhost:32123)"
 Write-Host "  http://localhost:32123/bench   benchmark a model on your cards"
 Write-Host "Models are kept inside WSL (~/.local/share/xestrata in $Distro)."

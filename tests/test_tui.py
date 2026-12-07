@@ -1,4 +1,4 @@
-"""Headless tests of the TUI: a fake xpuway backend (no servers, no network, nothing written), the screens drawn into
+"""Headless tests of the TUI: a fake xeway backend (no servers, no network, nothing written), the screens drawn into
 a text grid, keys fed in.  Run: python3 -m unittest discover -s tests"""
 import sys
 import time
@@ -8,16 +8,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from xpuway_tui import app as A, model as M, views as V          # noqa: E402
-from xpuway_tui.canvas import Canvas, clip, wrap                   # noqa: E402
-from xpuway_tui.theme import Glyphs, color_wanted                  # noqa: E402
+from xeway_tui import app as A, model as M, views as V          # noqa: E402
+from xeway_tui.canvas import Canvas, clip, wrap                   # noqa: E402
+from xeway_tui.theme import Glyphs, color_wanted                  # noqa: E402
 
 GiB = 2 ** 30
 CARDS = [("0000:03:00.0", "/sys/a"), ("0000:07:00.0", "/sys/b")]
 
 
 def fake_backend(running=True, presets=True):
-    """Just enough of xpuway for the TUI: two cards, one family with two models, one installed config."""
+    """Just enough of xeway for the TUI: two cards, one family with two models, one installed config."""
     X = types.SimpleNamespace()
     X.__version__ = "1.0"
     X.calls = []
@@ -34,12 +34,12 @@ def fake_backend(running=True, presets=True):
     X.variants = lambda g: fams[g]
     sizes = {"q4-unsloth": [
         {"label": "UD-IQ3_XXS", "tier": "UD-IQ3_XXS", "download": 28.7e9, "resident": 16 * GiB, "installed": True,
-         "config": "xpuway-q4-iq3", "id": "xpuway-q4-iq3", "dir": "/tmp/x", "about": "3-bit", "known": True},
+         "config": "xeway-q4-iq3", "id": "xeway-q4-iq3", "dir": "/tmp/x", "about": "3-bit", "known": True},
         {"label": "Q8_0", "tier": "Q8_0", "download": 60e9, "resident": 40 * GiB, "installed": False,
-         "config": None, "id": "xpuway-q4-q8", "dir": "/tmp/y", "about": "8-bit", "known": True}],
+         "config": None, "id": "xeway-q4-q8", "dir": "/tmp/y", "about": "8-bit", "known": True}],
         "q4-atomic": [], "hy4-maya": [
         {"label": "Maya-S", "tier": "Maya-S", "download": 53e9, "resident": 40 * GiB, "installed": False,
-         "config": None, "id": "xpuway-hy4-s", "dir": "/tmp/z", "about": "", "known": True}]}
+         "config": None, "id": "xeway-hy4-s", "dir": "/tmp/z", "about": "", "known": True}]}
     X.hf_sizes = lambda e, refresh=False: [dict(t) for t in sizes[e["family"]]]
     X.CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
     X.CONCURRENCY = [1, 2, 4, 8]
@@ -76,11 +76,11 @@ def fake_backend(running=True, presets=True):
     X.recommend = recommend
     X.fmt_ctx = lambda c: f"{c // 1048576}M" if c >= 1048576 else f"{c // 1024}K"
     X._intel_cards = lambda: list(CARDS)
-    X.card_name = lambda p: f"xpu{[c for c, _ in CARDS].index(p)}" if p in [c for c, _ in CARDS] else p
+    X.card_name = lambda p: f"xe{[c for c, _ in CARDS].index(p)}" if p in [c for c, _ in CARDS] else p
     X.cards_words = lambda ps: " + ".join(X.card_name(p) for p in ps)
     cfg = {"args": ["--native", "/m/a.gguf", "--max-context", "131072", "--kv", "int8"], "aliases": ["WebAI"],
-           "xpuway": {"port": 32124, "network": True}, "vision": {"mmproj": "/m/mm.gguf"}}
-    installed = {"id": "xpuway-q4-iq3", "path": "/nonexistent/xpuway-q4-iq3.json", "cfg": cfg, "error": None}
+           "xeway": {"port": 32124, "network": True}, "vision": {"mmproj": "/m/mm.gguf"}}
+    installed = {"id": "xeway-q4-iq3", "path": "/nonexistent/xeway-q4-iq3.json", "cfg": cfg, "error": None}
     X.installed = [installed]
     X.models = lambda: list(X.installed)
     X.family_of = lambda m: fams["qwen4"][0] if m.get("cfg") is cfg else None
@@ -135,7 +135,7 @@ def fake_backend(running=True, presets=True):
     X.preset_name_ok = lambda n: bool(n) and len(n) <= 48 and n[0].isalnum() and all(
         ch.isalnum() or ch in "._-" for ch in n)
     X.new_api_key = lambda: "xpw-test-key"
-    sv = {"pid": 4242, "id": "xpuway-q4-iq3", "port": 32124, "host": "0.0.0.0", "cards": [CARDS[1][0]],
+    sv = {"pid": 4242, "id": "xeway-q4-iq3", "port": 32124, "host": "0.0.0.0", "cards": [CARDS[1][0]],
           "since": time.time() - 3700, "log": None, "config": installed["path"]}
     snaps = [{"running": sv, "ready": True, "code": 200,
               "st": {"activity": {"requests": 11, "in_flight": 0}, "machine": {"ram": {"used_gib": 55,
@@ -158,7 +158,7 @@ def fake_backend(running=True, presets=True):
         "engine": {"context": 131072, "kv": "int8", "version": "xe0.2.20-1"},
         "conversation_cache": {"prompt_tokens": 100, "reused_tokens": 80}})
     X.server_key = lambda sv: None
-    pre = [{"name": "Qwen4-Fast", "model": "xpuway-q4-iq3", "context": 262144, "concurrency": 2, "gpus": 1,
+    pre = [{"name": "Qwen4-Fast", "model": "xeway-q4-iq3", "context": 262144, "concurrency": 2, "gpus": 1,
             "card": CARDS[1][0], "vision": "images", "port": 32124, "network": True, "error": None},
            {"name": "Broken", "error": "not JSON"}] if presets else []
     X.presets = lambda: list(pre)
@@ -166,7 +166,7 @@ def fake_backend(running=True, presets=True):
     X.logs = lambda: []
     X.log_tail = lambda n, p: []
     X.start_plan = lambda m: {"cards": [CARDS[1][0]], "stop": [sv] if running else [], "keep": [], "error": ""}
-    X.plan_words = lambda plan: "It runs on xpu1."
+    X.plan_words = lambda plan: "It runs on xe1."
     X.previewed = lambda m, p: m
 
     def record(name, ret=True):
@@ -258,7 +258,7 @@ class Frame(Fixture):
     def test_header_and_status(self):
         out = self.screen()
         self.assertIn("1 running", out)
-        self.assertIn("xpu1 71°C 200 W", out)
+        self.assertIn("xe1 71°C 200 W", out)
 
     def test_tab_and_numbers(self):
         self.assertEqual(self.app.focus, "side")

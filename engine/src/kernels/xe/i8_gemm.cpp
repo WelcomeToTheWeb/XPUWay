@@ -409,7 +409,7 @@ bool onednn_gemm_s32(sycl::queue& q, const int8_t* X, const int8_t* W, int32_t* 
 #endif
 
 #if STRATA_ONEDNN_I8
-// XPUWay (opt-in, STRATA_PREFILL_WOQ=1; correct since the scale fix of 2026-12-05 but no faster end to end):
+// XeWay (opt-in, STRATA_PREFILL_WOQ=1; correct since the scale fix of 2026-12-05 but no faster end to end):
 // Q8_0 dense prompt products on oneDNN's weight-decompression matmul -
 // FP16 X by int8 W with an FP16 scale a 32 values of K, FP32 sums.  oneDNN reads the int8 values as a plain [N][K]
 // matrix, so each weight is repacked once (int8 [N][K], scales [N][K/32]) into a copy kept for the process.

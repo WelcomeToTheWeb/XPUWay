@@ -187,21 +187,21 @@ class SamplerTest(unittest.TestCase):
 class InfoTest(unittest.TestCase):
     def test_buildinfo(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(xpu_stats.xpuway_info(d)["version"], None)
+            self.assertEqual(xpu_stats.xeway_info(d)["version"], None)
             with open(os.path.join(d, "BUILDINFO"), "w") as f:
-                f.write("release:      xpuway-r5 (2026-11-26T10:31:07-05:00)\nengine:       7b65\n"
+                f.write("release:      xeway-r5 (2026-11-26T10:31:07-05:00)\nengine:       7b65\n"
                         "engine says:  xestrata xe0.2.20-1\n")
-            info = xpu_stats.xpuway_info(d)
-        self.assertEqual(info, {"name": "XPUWay", "release": "xpuway-r5", "version": "r5",
+            info = xpu_stats.xeway_info(d)
+        self.assertEqual(info, {"name": "XeWay", "release": "xeway-r5", "version": "r5",
                                 "built": "2026-11-26T10:31:07-05:00", "engine": "xe0.2.20-1"})
 
-    def test_version_from_xpuway(self):
-        # xpuway passes its own version when it starts the server; it wins over the release's name
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"XESTRATA_XPUWAY_VERSION": "1.0.1"}):
-            self.assertEqual(xpu_stats.xpuway_info(d)["version"], "1.0.1")
+    def test_version_from_xeway(self):
+        # xeway passes its own version when it starts the server; it wins over the release's name
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"XESTRATA_XEWAY_VERSION": "1.0.1"}):
+            self.assertEqual(xpu_stats.xeway_info(d)["version"], "1.0.1")
             with open(os.path.join(d, "BUILDINFO"), "w") as f:
-                f.write("release:      xpuway-r12-qwen4 (2026-12-04T08:46:26-05:00)\n")
-            self.assertEqual(xpu_stats.xpuway_info(d)["version"], "1.0.1")
+                f.write("release:      xeway-r12-qwen4 (2026-12-04T08:46:26-05:00)\n")
+            self.assertEqual(xpu_stats.xeway_info(d)["version"], "1.0.1")
 
 
 if __name__ == "__main__":

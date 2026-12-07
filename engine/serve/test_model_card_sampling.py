@@ -149,12 +149,12 @@ class GreedyCard(ModelCardSampling):
 
 
 class CardFamilyOfACatalogName(unittest.TestCase):
-    """XPUWay: a catalog's prefix ("xemaya-" from XeMaya's catalog, "xpuway-") does not hide the model's family."""
+    """XeWay: a catalog's prefix ("xemaya-" from XeMaya's catalog, "xeway-") does not hide the model's family."""
 
     def test_the_catalog_prefix_does_not_hide_the_family(self):
-        for name, family in (("xemaya-qwen3.8-swift-gsq-rco-iq3-xxs", "qwen4exp"), ("xpuway-qwen3.8-flash-next", "qwen4exp"),
+        for name, family in (("xemaya-qwen3.8-swift-gsq-rco-iq3-xxs", "qwen4exp"), ("xeway-qwen3.8-flash-next", "qwen4exp"),
                              ("xemaya-swift-iq3-s", "qwen4exp"), ("qwen3.8-flash-next", "qwen4exp"),
-                             ("xpuway-qwen4-35b-a3b-ud-iq3-xxs", "qwen4exp"), ("qwen4-flash-next", "qwen4exp"),
+                             ("xeway-qwen4-35b-a3b-ud-iq3-xxs", "qwen4exp"), ("qwen4-flash-next", "qwen4exp"),
                              ("xemaya-hy4-flash-maya-m", None)):
             self.assertEqual(card_family({"model_name": name}), family, name)
 

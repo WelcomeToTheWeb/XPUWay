@@ -3647,7 +3647,7 @@ class WebApp(unittest.TestCase):
                 self.assertIn(want, ctype)
 
     def test_dashboard_and_xpu(self):
-        # XPUWay: the dashboard is the Monitor tab's (Overview and XPUs); /dashboard opens it there
+        # XeWay: the dashboard is the Monitor tab's (Overview and XPUs); /dashboard opens it there
         code, ctype, body = self.get("/dashboard")
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
@@ -3662,9 +3662,9 @@ class WebApp(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(body), reading)
         snap.assert_called_once_with(self.svc.config_path)
-        code, _, body = self.get("/api/xpuway")
+        code, _, body = self.get("/api/xeway")
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["name"], "XPUWay")
+        self.assertEqual(json.loads(body)["name"], "XeWay")
 
     def test_only_the_app_files_are_served(self):
         for path in ("/web/..%2Fserver.py", "/web/index.html", "/web/test.py", "/fonts/..%2F..%2Fsetup.py",

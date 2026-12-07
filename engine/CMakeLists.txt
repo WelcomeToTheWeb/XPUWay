@@ -42,7 +42,7 @@ option(STRATA_PORTABLE "ggml-cpu for any AVX2 CPU; OFF: -march=native" ON)
 # Intel oneAPI's icpx is not taken (the contrib-icpx mode was removed on 2026-10-15): intel/llvm reaches every maker's
 # GPUs.
 set(STRATA_LICENSE contrib CACHE STRING "build mode: free or contrib")
-option(XEMAYA_ALLOW_ICPX "XeMaya: accept Intel oneAPI's icpx as the SYCL compiler (Intel GPUs only; XPUWay: OFF, DPC++ 7 as upstream)" OFF)
+option(XEMAYA_ALLOW_ICPX "XeMaya: accept Intel oneAPI's icpx as the SYCL compiler (Intel GPUs only; XeWay: OFF, DPC++ 7 as upstream)" OFF)
 # icpx defaults to -fp-model=fast; precise keeps the host references, the CPU experts and the device kernels on the
 # same IEEE arithmetic as intel/llvm and g++ (as XeStrata's contrib-icpx mode did before c75beb882).
 if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
@@ -319,7 +319,7 @@ set_tests_properties(ple_reader_selftest PROPERTIES RUN_SERIAL ON)
 # ---- Intel Xe foundation --------------------------------------------------
 if(STRATA_ENABLE_XE)
   include(CheckCXXSourceCompiles)
-  # XeMaya: Intel oneAPI's icpx is accepted again with XEMAYA_ALLOW_ICPX=ON (XPUWay default OFF), for Intel GPUs only.  XeStrata
+  # XeMaya: Intel oneAPI's icpx is accepted again with XEMAYA_ALLOW_ICPX=ON (XeWay default OFF), for Intel GPUs only.  XeStrata
   # removed it on 2026-10-15 (c75beb882) to keep one toolchain for every maker; XeMaya is Intel-first and the hosts it
   # targets already carry oneAPI (2026.2: libsycl 9, the same runtime major as intel/llvm 7), so building intel/llvm
   # is not required.  The SYCL 9 checks below apply to it as to intel/llvm.
@@ -489,9 +489,10 @@ if(STRATA_ENABLE_XE)
   target_link_libraries(strata-device PRIVATE strata_core strata_kernels_cpu)   # --cpu: the engine's CPU tests
   add_executable(strata-load src/core/load_main.cpp)
   target_link_libraries(strata-load PRIVATE strata_core)
-  # XPUWay: the Q8_0 hyper-connection read's byte comparison and timing (STRATA_GR_UP_Q8_FAST=0 vs 1); off by default
-  option(XPUWAY_HC_BENCH "Build hc_q8_bench" OFF)
-  option(XPUWAY_MMVQ_BENCH "Build mmvq_bench (the dense decode products of a layer-split card)" OFF)
+  # XeWay: the Q8_0 hyper-connection read's byte comparison and timing (STRATA_GR_UP_Q8_FAST=0 vs 1); off by default
+  option(XEWAY_HC_BENCH "Build hc_q8_bench" OFF)
+  option(XEWAY_MMVQ_BENCH "Build mmvq_bench (the dense decode products of a layer-split card)" OFF)
+  option(XEWAY_EXPERT_BENCH "Build expert_bench (the routed experts of a decode window, full and half width)" OFF)
 
   add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/iq_kernels.cpp
                                     src/kernels/xe/native_mmvq.cpp src/kernels/xe/native_mmvq_wide.cpp
@@ -502,6 +503,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/qsa_decode_attn.cpp src/kernels/xe/kv_stream.cpp
                                     src/kernels/xe/gdn.cpp src/kernels/xe/gr.cpp src/kernels/xe/fused_gr.cpp
                                     src/kernels/xe/cvec.cpp src/kernels/xe/verify_kernels.cpp
+                                    src/kernels/xe/tp_exchange.cpp
                                     src/kernels/xe/s_gemv.cpp src/kernels/xe/s2_gemv.cpp
                                     src/kernels/xe/shared_expert.cpp src/kernels/xe/sampler.cpp
                                     src/kernels/sampler_host.cpp
@@ -526,13 +528,17 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp
                                     src/kernels/xe/qsa_split_attn.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_ngram)
-  if(XPUWAY_HC_BENCH)
+  if(XEWAY_HC_BENCH)
     add_executable(hc_q8_bench src/kernels/hc_q8_bench.cpp)
     target_link_libraries(hc_q8_bench PRIVATE strata_kernels)
   endif()
-  if(XPUWAY_MMVQ_BENCH)
+  if(XEWAY_MMVQ_BENCH)
     add_executable(mmvq_bench src/kernels/mmvq_bench.cpp)
     target_link_libraries(mmvq_bench PRIVATE strata_kernels)
+  endif()
+  if(XEWAY_EXPERT_BENCH)
+    add_executable(expert_bench src/kernels/expert_bench.cpp)
+    target_link_libraries(expert_bench PRIVATE strata_kernels)
   endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/main/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/main/ggml)
@@ -1598,6 +1604,11 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(elementwise_parity PRIVATE strata_kernels)
     target_compile_options(elementwise_parity PRIVATE -fno-fast-math -ffp-contract=off)
     add_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
+    add_executable(tp_exchange_test src/kernels/tp_exchange_test.cpp)
+    target_link_libraries(tp_exchange_test PRIVATE strata_kernels)
+    target_compile_options(tp_exchange_test PRIVATE -fno-fast-math -ffp-contract=off)
+    add_test(NAME tp_exchange_test COMMAND tp_exchange_test)
+    set_tests_properties(tp_exchange_test PROPERTIES SKIP_RETURN_CODE 77)
     # plan v0.3 P6: the i-quant kernels against gguf-py on real rows; needs logs/iq_fixture (tools/iq_fixture.py), so
     # it is built but not registered, as in the CUDA build.
     add_executable(iq_parity src/kernels/iq_parity.cpp)
