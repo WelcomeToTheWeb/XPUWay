@@ -144,10 +144,10 @@ bool tp_ring_reset(TpRing& r, int dev0, int dev1) {
 
 bool tp_ring_failed(const TpRing& r) { return *reinterpret_cast<const volatile uint32_t*>(r.fail) != 0; }
 
-void tp_allreduce(float* v, size_t n, int gpu, const TpRing& r, void* stream) {
+void tp_allreduce(float* v, size_t n, int gpu, const TpRing& r, void* stream, bool exact) {
     // more than the ring holds: exchanges of a ring's size each (both GPUs cut the same pieces)
     if (n > r.cap) {
-        for (size_t off = 0; off < n; off += r.cap) tp_allreduce(v + off, std::min(r.cap, n - off), gpu, r, stream);
+        for (size_t off = 0; off < n; off += r.cap) tp_allreduce(v + off, std::min(r.cap, n - off), gpu, r, stream, exact);
         return;
     }
     sycl::queue& q = Q(stream);
@@ -161,7 +161,7 @@ void tp_allreduce(float* v, size_t n, int gpu, const TpRing& r, void* stream) {
     const bool vec = n % 4 == 0 && reinterpret_cast<uintptr_t>(v) % 16 == 0;
     const size_t items = vec ? n / 4 : n;
     const size_t lanes = std::max<size_t>(kWg, std::min(kMaxLanes, (items + kWg - 1) / kWg * kWg));
-    const bool half = tp_bf16();
+    const bool half = !exact && tp_bf16();
     if (half) {   // XESTRATA_TP_BF16: steps 1 and 3 with BF16 partials (the buffers' first half of each parity)
         q.parallel_for(sycl::nd_range<1>(lanes, kWg), [=](sycl::nd_item<1> it) {
             const uint32_t k = *counter + 1;

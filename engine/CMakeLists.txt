@@ -504,6 +504,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/gdn.cpp src/kernels/xe/gr.cpp src/kernels/xe/fused_gr.cpp
                                     src/kernels/xe/cvec.cpp src/kernels/xe/verify_kernels.cpp
                                     src/kernels/xe/tp_exchange.cpp
+                                    src/kernels/xe/tp_head.cpp
                                     src/kernels/xe/s_gemv.cpp src/kernels/xe/s2_gemv.cpp
                                     src/kernels/xe/shared_expert.cpp src/kernels/xe/sampler.cpp
                                     src/kernels/sampler_host.cpp
@@ -1609,6 +1610,10 @@ if(STRATA_ENABLE_XE)
     target_compile_options(tp_exchange_test PRIVATE -fno-fast-math -ffp-contract=off)
     add_test(NAME tp_exchange_test COMMAND tp_exchange_test)
     set_tests_properties(tp_exchange_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(tp_head_test src/kernels/tp_head_test.cpp)
+    target_link_libraries(tp_head_test PRIVATE strata_kernels)
+    add_test(NAME tp_head_test COMMAND tp_head_test)
+    set_tests_properties(tp_head_test PROPERTIES SKIP_RETURN_CODE 77)
     # plan v0.3 P6: the i-quant kernels against gguf-py on real rows; needs logs/iq_fixture (tools/iq_fixture.py), so
     # it is built but not registered, as in the CUDA build.
     add_executable(iq_parity src/kernels/iq_parity.cpp)

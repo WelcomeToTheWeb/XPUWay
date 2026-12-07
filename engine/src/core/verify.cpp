@@ -18,6 +18,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/tp_head.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/gr.hpp"
@@ -440,6 +441,7 @@ Verifier::~Verifier() {
         if (kv.second) strata::gpu::graph_destroy(kv.second);
     if (arena_b_) strata::gpu::free(arena_b_);
     if (h_commitb_) strata::gpu::free(h_commitb_);
+    if (head_stage_) strata::gpu::free(head_stage_);
     for (auto* m : {&save_bm_, &dcommit_bm_})
         for (auto& kv : *m)
             if (kv.second) strata::gpu::graph_destroy(kv.second);
@@ -609,6 +611,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
+    // the split head: both GPUs cut the vocabulary at the same row (a multiple of 256), GPU 0 the first part
+    // (XESTRATA_TP_HEAD_SPLIT=0: each GPU scores the whole head, as before)
+    static const bool head_split_on = [] {
+        const char* v = strata::env_get("TP_HEAD_SPLIT");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    head_split_ = tp_ring_ != nullptr && head != nullptr && head->loaded() && head_split_on && n_vocab_ > 512;
+    if (head_split_) {
+        head_vn_max_ = ((n_vocab_ + 1) / 2 + 255) / 256 * 256;
+        head_v0_ = tp_gpu_ == 0 ? 0 : head_vn_max_;
+        head_vn_ = tp_gpu_ == 0 ? head_vn_max_ : n_vocab_ - head_vn_max_;
+    }
+    if (tp_peer_ != nullptr && tp_peer_->head_split_ != head_split_) {
+        err = "verify: tensor parallel: one GPU has the native head and the other not";
+        return false;
+    }
 
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
@@ -696,6 +714,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        head_half_ = head_split_ ? b.take<float>(T * (uint64_t) head_vn_max_) : nullptr;
+        head_pick_ = head_split_ ? b.take<float>(4 * T + 4) : nullptr;
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
@@ -1658,6 +1678,24 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 return false;
             }
         }
+        if (head_split_) {
+            // this GPU's share of the vocabulary, its picks, the exchange (exact: ids), the pick of the two
+            try {
+                native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
+                native_mmvq(head_->type(), (const uint8_t*) head_->weights() + (size_t) head_v0_ * head_->row_bytes(),
+                            xq_, head_half_, (int) N, (int) head_vn_, T, cs);
+                strata::kernels::tp_head_pick_local(head_half_, T, (int) head_vn_, (int) head_v0_, (int) n_vocab_,
+                                                    tp_gpu_, head_pick_, cs);
+                strata::kernels::tp_allreduce(head_pick_, (size_t) 4 * T, tp_gpu_, *tp_ring_, cs, true);
+                strata::kernels::tp_head_pick_merge(head_pick_, T, (int) n_vocab_, m_out_, cs);
+                if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_half_, T, (int) head_vn_, m_nf_, cs);
+            } catch (const std::exception& e) {
+                err = std::string("verify head (split): ") + e.what();
+                return false;
+            }
+            stamp(g.n_layers, 1, 0);
+            return true;
+        }
         if (head_ != nullptr && head_->loaded()) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
@@ -2017,6 +2055,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool se = strata::gpu::stream_sync(cs_);
     if (!se) { err = std::string("verify: ") + strata::gpu::last_error(); return false; }
     if (tp_peer_ != nullptr && !tp_peer_->tp_wait(err)) return false;
+    head_dirty(T);
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
     if (rt_dump_) route_trace().write(rt_req_, pos0, T, lb_, le_, ss.k, max_t_, h_route_, h_rw_);
@@ -2039,6 +2078,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                            sampling_.allowed != nullptr)) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
+        if (!full_logits(err)) return false;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
         if (!strata::gpu::stream_sync(cs_)) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
@@ -2051,6 +2091,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         static bool reported = false;
         if (!reported) {
             std::vector<float> h((size_t) T * (size_t) n_vocab_);
+            std::string ferr;
+            if (!full_logits(ferr)) std::fprintf(stderr, "xestrata dbg: %s\n", ferr.c_str());
             strata::gpu::copy(h.data(), head_logits_, h.size() * 4);
             for (int t = 0; t < T && !reported; ++t) {
                 int64_t bad = 0;
@@ -2130,10 +2172,72 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
 
 bool Verifier::read_logits(int rows, float* host, std::string& err) const {
     if (le_ < g_->n_layers) return next_ != nullptr && next_->read_logits(rows, host, err);
+    if (!full_logits(err)) return false;
     const OnDevice on_device(device_);   // a layer split's last stage: its GPU's queue, not the caller's
     if (!strata::gpu::copy(host, head_logits_, (size_t) rows * (size_t) n_vocab_ * 4)) {
         err = "verify: reading the head's logits back failed";
         return false;
+    }
+    return true;
+}
+
+// The split head's whole rows in head_logits_ for the last window: this GPU's half from head_half_, GPU 1's from
+// its head_half_ through pinned host memory (its window is done: run() waited for it).  Once a window.
+bool Verifier::full_logits(std::string& err) const {
+    if (!head_split_ || head_full_) return true;
+    const Verifier* peer = tp_peer_;
+    const int T = head_rows_;
+    if (peer == nullptr || T <= 0 || T > max_t_) { err = "verify: the split head's rows are not on this GPU"; return false; }
+    const size_t pn = (size_t) T * (size_t) peer->head_vn_;
+    if (head_stage_ == nullptr) {
+        const OnDevice on_device(device_);
+        head_stage_ = (float*) strata::gpu::alloc_host((size_t) max_t_ * (size_t) head_vn_max_ * sizeof(float));
+        if (head_stage_ == nullptr) { err = "verify: the split head's host buffer could not be allocated"; return false; }
+    }
+    {
+        const OnDevice on_peer(peer->device_);
+        if (!strata::gpu::copy(head_stage_, peer->head_half_, pn * sizeof(float))) {
+            err = std::string("verify: the split head's other half: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    const OnDevice on_device(device_);
+    const size_t row = (size_t) n_vocab_ * sizeof(float);
+    if (!strata::gpu::copy2d_async(head_logits_ + head_v0_, row, head_half_, (size_t) head_vn_ * sizeof(float),
+                                   (size_t) head_vn_ * sizeof(float), (size_t) T, cs_) ||
+        !strata::gpu::copy2d_async(head_logits_ + peer->head_v0_, row, head_stage_,
+                                   (size_t) peer->head_vn_ * sizeof(float), (size_t) peer->head_vn_ * sizeof(float),
+                                   (size_t) T, cs_) ||
+        !strata::gpu::stream_sync(cs_)) {
+        err = std::string("verify: the split head's rows: ") + strata::gpu::last_error();
+        return false;
+    }
+    head_full_ = true;
+    // XESTRATA_TP_HEAD_CHECK=1 (debug): the whole head on this GPU again, compared to the bit with the rows put
+    // together, and each row's greedy pick with the window's merged one
+    static const bool check = strata::env_get("TP_HEAD_CHECK") != nullptr;
+    if (check) {
+        float* full = nullptr;
+        if (strata::gpu::alloc_device(&full, (size_t) T * (size_t) n_vocab_ * sizeof(float))) {
+            strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, full, (int) g_->n_embd, (int) n_vocab_, T,
+                                         cs_);
+            strata::gpu::stream_sync(cs_);
+            std::vector<float> a((size_t) T * n_vocab_), b(a.size());
+            strata::gpu::copy(a.data(), head_logits_, a.size() * 4);
+            strata::gpu::copy(b.data(), full, b.size() * 4);
+            strata::gpu::free(full);
+            for (int t = 0; t < T; ++t) {
+                int64_t diff = 0, first = -1, am = 0;
+                for (int64_t v = 0; v < n_vocab_; ++v) {
+                    const float x = a[(size_t) t * n_vocab_ + v], y = b[(size_t) t * n_vocab_ + v];
+                    if (std::memcmp(&x, &y, 4) != 0) { if (first < 0) first = v; ++diff; }
+                    if (x > a[(size_t) t * n_vocab_ + am]) am = v;
+                }
+                std::fprintf(stderr, "xestrata tp head check: row %d of %d: %lld logits differ (first %lld), pick %lld, "
+                                     "window's %d\n", t, T, (long long) diff, (long long) first, (long long) am,
+                             ((volatile int32_t*) h_out_)[t]);
+            }
+        }
     }
     return true;
 }
@@ -2481,6 +2585,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify batch: ") + strata::gpu::last_error(); return false; }
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
     if (tp_peer_ != nullptr && !tp_peer_->tp_wait(err)) return false;
+    head_dirty(S);
     if (prof_on_) {   // XESTRATA_VERIFY_PROFILE=1 (measurement): the batch window's stage stamps too
         strata::gpu::copy(prof_h_.data(), prof_, prof_h_.size() * 8);
         accumulate_profile(prof_h_.data());
@@ -3049,6 +3154,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
             err = "verify batch: the sampler parameters' upload failed";
             return false;
         }
+        if (!full_logits(err)) return false;
         strata::kernels::sample_token_rows(head_logits_, S, (int) n_vocab_, h ? slot_hist_d_ : nullptr, h,
                                            slot_params_d_, m_out_, cs_, k_max);
     }
@@ -3091,9 +3197,12 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_mask_ = 0;
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
     const volatile uint32_t* f = h_nf_;
+    // (the split head: GPU 1's half of each row has its own flags, its window done)
+    const volatile uint32_t* f1 = head_split_ && tp_peer_ != nullptr ? tp_peer_->h_nf_ : nullptr;
     for (int t = 0; t < T && t < std::max(max_t_, (int) strata::kernels::kVerifyNarrowT); ++t)
         for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
-            if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
+            if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0 ||
+                (f1 != nullptr && f1[t * strata::kernels::kNonfiniteBlocks + b] != 0)) { nf_mask_ |= 1u << t; break; }
     const std::vector<long long>& inject = nan_inject_list();
     if (!inject.empty()) {
         const long long k = g_nf_windows.fetch_add(1) + 1;
@@ -3110,6 +3219,7 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    if (std::string ferr; !full_logits(ferr)) return false;
     const OnDevice on_device(device_);   // as read_logits
     return strata::gpu::copy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float));
 }
@@ -3122,6 +3232,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         return false;
     }
     // run() synchronized its stream before returning, so the head of this window is complete
+    if (!full_logits(err)) return false;
     std::vector<float> h((size_t) T * (size_t) n_vocab_);
     const OnDevice on_device(device_);   // as read_logits
     if (!strata::gpu::copy(h.data(), head_logits_, h.size() * sizeof(float))) {
@@ -3485,6 +3596,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
                            sampling_.allowed != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
+        if (!full_logits(err)) return false;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
         if (!strata::gpu::stream_sync(cs_)) {
             err = "verify: the head sampling failed";

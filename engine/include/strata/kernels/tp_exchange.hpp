@@ -43,7 +43,8 @@ void tp_ring_close(TpRing& ring, int dev0, int dev1);
 /// Flags, fail word and both counters back to zero (no exchange may be in flight: both GPUs synchronized).
 bool tp_ring_reset(TpRing& ring, int dev0, int dev1);
 /// v[0, n) += the other GPU's v[0, n), on `stream` of GPU `gpu` (0 or 1; the current device).  n <= cap.
-void tp_allreduce(float* v, size_t n, int gpu, const TpRing& ring, void* stream);
+/// `exact`: always in fp32, whatever XESTRATA_TP_BF16 says (values that must cross unrounded: the split head's ids)
+void tp_allreduce(float* v, size_t n, int gpu, const TpRing& ring, void* stream, bool exact = false);
 /// tp_allreduce for wide windows (the prompt path's chunks), never inside a graph capture: the partials cross by
 /// copies (one out, one in, then the sum on the GPU) instead of the sum kernel's reads of host memory.  A
 /// ring takes one form or the other, not both.

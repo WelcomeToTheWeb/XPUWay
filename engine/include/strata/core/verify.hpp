@@ -578,6 +578,19 @@ private:
     Verifier* tp_peer_ = nullptr;   ///< set_tp_peer
     bool tp_noblock_ = false;       ///< the peer's run: return once its window is launched (tp_wait finishes it)
     bool tp_wait(std::string& err);
+    // The split head (XESTRATA_TP_HEAD_SPLIT, on by default in the tensor-parallel layout): this GPU scores the
+    // vocabulary's [head_v0_, head_v0_ + head_vn_) into head_half_ (rows of head_vn_), the greedy picks cross in one
+    // exact exchange (tp_head.hpp), and head_logits_ gets the whole rows only when a reader asks (full_logits: the
+    // sampled and penalized rows, logprobs, read_logits), GPU 1's half through host memory.
+    bool head_split_ = false;
+    int64_t head_v0_ = 0, head_vn_ = 0, head_vn_max_ = 0;
+    float* head_half_ = nullptr;
+    float* head_pick_ = nullptr;          ///< 4 floats a row: each GPU's pick (value, id)
+    mutable bool head_full_ = true;       ///< head_logits_ holds the last window's whole rows
+    mutable int head_rows_ = 0;           ///< the last window's rows
+    mutable float* head_stage_ = nullptr; ///< pinned host memory, GPU 1's half on its way
+    void head_dirty(int rows) { if (head_split_) { head_full_ = false; head_rows_ = rows; } }
+    bool full_logits(std::string& err) const;
     std::vector<int> tap_req_, tap_layers_;   ///< set_taps: the DFlash2 drafter's tap layers (this stage's share)
     std::vector<int> tap_slot_;          ///< layer -> its tap index (-1: not tapped)
     float* tap_dev_ = nullptr;           ///< [max_t][ntap][n_embd], the window's taps (null: none)
