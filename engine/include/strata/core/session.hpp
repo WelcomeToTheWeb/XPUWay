@@ -48,6 +48,10 @@ struct SessionState {
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
     int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
     int64_t gdn_alloc = 0;                ///< allocated GDN rows
+    /// Its checkpoints copy in line, never through the background copy (STRATA_CKPT_ASYNC's one stage serves one
+    /// device and one thread): tensor parallel's GPU 1 session, whose prompt path saves its part from the worker
+    /// thread while GPU 0's saves its own.
+    bool ckpt_in_line = false;
     int qsa_primary() const { return (int) qsa_ord0; }
     QsaState* qsa_states = nullptr;      ///< one per QSA layer of the model; those outside the range stay null
     void* qsa_state_arena = nullptr;

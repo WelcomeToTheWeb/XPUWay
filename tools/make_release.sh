@@ -36,6 +36,9 @@ if [ -n "${TP_BUILD_DIR:-}" ]; then
     [ -x "$TP_BUILD_DIR/xestrata-engine" ] || { echo "$TP_BUILD_DIR/xestrata-engine not found" >&2; exit 1; }
     install -m 755 "$TP_BUILD_DIR/xestrata-engine" "$D/engine/xestrata-engine-tp2"
     FEATURES_TP=" tensor-parallel"
+    # the conversation cache on tensor parallel (xeway's tensor layout keeps it where this is listed)
+    grep -qa "the conversation cache needs both halves of the draft layer" "$TP_BUILD_DIR/xestrata-engine" &&
+        FEATURES_TP="$FEATURES_TP tensor-cache"
 fi
 
 # The libraries the programs load: oneDNN from the build, the SYCL runtime and its Level Zero adapters from the

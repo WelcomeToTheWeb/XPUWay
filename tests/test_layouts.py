@@ -315,6 +315,65 @@ class ManyCards(unittest.TestCase):
         self.assertEqual((rs["keys"], rs["flags_removed"]), ({"images": None}, []))
         self.assertIsNone(X.vision_unstash(cfg))
 
+    def tensor_cache_cfg(self, has_cache, cache_mib="4096"):
+        miss, need, has = X.tp_missing, X.model_need, X.release_has
+        X.tp_missing, X.model_need = (lambda cfg: []), (lambda m: {"resident": 20 * GiB})
+        X.release_has = lambda cfg, f: has_cache if f == "tensor-cache" else has(cfg, f)
+        try:
+            base = base_cfg()
+            base["args"] += ["--pack", "/p/pack", "--mtp", "/p/pack/mtp-rt", "--conversation-cache-mib", cache_mib,
+                             "--conversation-cache-slots", "4", "--conversation-cache-min-tokens", "4096",
+                             "--conversation-save-mib", "8192"]
+            return X.layout_cfg(base, "tensor", cards=[A, B])
+        finally:
+            X.tp_missing, X.model_need, X.release_has = miss, need, has
+
+    def test_tensor_keeps_the_conversation_cache(self):
+        cfg = self.tensor_cache_cfg(True)
+        a = X.arg_of
+        self.assertEqual((a(cfg, "--conversation-cache-mib"), a(cfg, "--conversation-cache-slots"),
+                          a(cfg, "--conversation-cache-min-tokens")), ("4096", "4", "4096"))
+        self.assertIsNone(a(cfg, "--conversation-save"))     # not on disk yet
+        self.assertIsNone(a(cfg, "--conversation-save-mib"))
+        back = X.undo_layout(cfg)
+        self.assertEqual((a(back, "--conversation-save"), a(back, "--conversation-cache-mib")),
+                         ("/s/conv-save-x", "4096"))
+
+    def test_tensor_cache_off_where_the_release_has_none(self):
+        cfg = self.tensor_cache_cfg(False)
+        self.assertEqual(X.arg_of(cfg, "--conversation-cache-mib"), "0")
+        self.assertIsNone(X.arg_of(cfg, "--conversation-cache-slots"))
+
+    def tensor_refresh(self, cfg, has_cache=True):
+        import tempfile
+        miss, need, has = X.tp_missing, X.model_need, X.release_has
+        X.tp_missing, X.model_need = (lambda c: []), (lambda m: {"resident": 20 * GiB})
+        X.release_has = lambda c, f: has_cache if f == "tensor-cache" else has(c, f)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "x.json"
+            path.write_text(json.dumps(cfg))
+            try:
+                said = []
+                m = X.tensor_cache_refresh({"id": "x", "path": str(path), "cfg": cfg}, said.append)
+                return m["cfg"], json.loads(path.read_text()), said
+            finally:
+                X.tp_missing, X.model_need, X.release_has = miss, need, has
+
+    def test_tensor_cache_comes_back_with_the_release(self):
+        old = self.tensor_cache_cfg(False)                   # laid out on a release without it
+        now, disk, said = self.tensor_refresh(old)
+        self.assertEqual((X.arg_of(now, "--conversation-cache-mib"), X.arg_of(disk, "--conversation-cache-mib")),
+                         ("4096", "4096"))
+        self.assertEqual(X.arg_of(now, "--conversation-cache-slots"), "4")
+        self.assertEqual(len(said), 1)
+        same, _, said = self.tensor_refresh(old, has_cache=False)   # still a release without it: unchanged
+        self.assertEqual((X.arg_of(same, "--conversation-cache-mib"), said), ("0", []))
+
+    def test_tensor_cache_off_by_choice_stays_off(self):
+        off = self.tensor_cache_cfg(False, cache_mib="0")
+        now, _, said = self.tensor_refresh(off)
+        self.assertEqual((X.arg_of(now, "--conversation-cache-mib"), said), ("0", []))
+
     def test_tensor_takes_whole_pairs(self):
         X._intel_cards = lambda: [(A, "/sys/a"), (B, "/sys/b"), (C, "/sys/c")]
         cfg = self.tensor_cfg()                              # every card: the one pair there is

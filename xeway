@@ -1018,6 +1018,27 @@ def follow_release(m: dict, say=print) -> dict:
             "moved": {"from": old.name, "to": new.name, "text": text, "engine": engine, "gone": gone}}
 
 
+def tensor_cache_refresh(m: dict, say=print) -> dict:
+    """A tensor-layout config whose conversation cache the layout turned off (--conversation-cache-mib 0: its release's
+    engine had none on tensor parallel), laid out again once its release has one ("tensor-cache" on its BUILDINFO's
+    features line), so the cache comes back without setting the layout again.  A cache that was off before the layout
+    (its restore record holds 0) stays off.  Returns `m`, reread when it changed."""
+    cfg = m["cfg"]
+    if layout_of(cfg)["layout"] != "tensor" or arg_of(cfg, "--conversation-cache-mib") != "0" or \
+            not release_has(cfg, "tensor-cache"):
+        return m
+    rs = (cfg.get("xeway") or {}).get("layout_restore") or {}
+    if (rs.get("args") or {}).get("--conversation-cache-mib") == "0":
+        return m
+    new = plain_ram_cfg({**m, "cfg": layout_cfg(cfg, "tensor", cards=layout_of(cfg)["cards"])})
+    path = Path(m["path"])
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(new, indent=2))
+    tmp.replace(path)
+    say(f"{m['id']}: its release keeps the conversation cache on tensor parallel: the cache is on again")
+    return {**m, "cfg": new}
+
+
 def save_release_policy(m: dict, pin: bool) -> None:
     """xeway set ID release pin|follow: "release_pin" in the config's "xeway" section; follow also forgets the
     releases it failed on (release_skip), so its next start tries the newest again."""
@@ -1111,6 +1132,10 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
             m = follow_release(m, say)
         except (OSError, ValueError) as e:
             say(f"{m['id']}: could not move it to the newest release ({e}); it starts on its own")
+        try:
+            m = tensor_cache_refresh(m, say)
+        except (OSError, ValueError) as e:
+            say(f"{m['id']}: the conversation cache stays as it is ({e})")
         try:
             proc = launch(m)
         except (OSError, KeyError) as e:
@@ -3620,13 +3645,18 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         arg("--tp-pack", h["pack"][1])
         arg("--tp-native", h["native"][1])
         arg("--tp-device", second)
-        # what the engine does not take with it yet: the conversation cache and its saves, the image generator (it
-        # wants VRAM beside every resident expert); pictures and video stay (both cards read the picture rows)
-        # (the config's "parallel" stays: the slots run on both cards)
-        for flag in ("--conversation-save", "--conversation-cache-slots", "--conversation-cache-min-tokens",
-                     "--conversation-save-mib", "--batch", "--batch-groups", "--layer-split", "--split-device"):
+        # what the engine does not take with it yet: the parked conversations on disk (--conversation-save), the
+        # image generator (it wants VRAM beside every resident expert), and the conversation cache itself where the
+        # release's engine has none on tensor parallel ("tensor-cache" missing from its BUILDINFO; tensor_cache_refresh
+        # lays such a config out again once its release has one); pictures and video stay (both cards read the
+        # picture rows) (the config's "parallel" stays: the slots run on both cards)
+        cache = release_has(cfg, "tensor-cache")
+        for flag in ("--conversation-save", "--conversation-save-mib", "--batch", "--batch-groups", "--layer-split",
+                     "--split-device") + (() if cache else ("--conversation-cache-slots",
+                                                            "--conversation-cache-min-tokens")):
             arg(flag, None)
-        arg("--conversation-cache-mib", "0")
+        if not cache:
+            arg("--conversation-cache-mib", "0")
         if "--no-prefill-borrow" not in cfg.get("args", []):
             rs.setdefault("flags_added", []).append("--no-prefill-borrow")
             cfg["args"].append("--no-prefill-borrow")

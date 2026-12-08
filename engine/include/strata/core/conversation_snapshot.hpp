@@ -162,9 +162,15 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
 // on the last one's.  The image is the one-GPU image's layout - the QSA layers' K/V in layer order, then the draft's -
 // with each later GPU's running state in `live.stage_parts` (and every checkpoint's).  Device calls run on the device
 // that holds the state; the caller does not synchronize.
+//
+// Tensor parallel (docs/MULTIGPU.md) uses the same calls: each GPU's session holds every layer at half width, so the
+// image's K/V is GPU 0's QSA layers, then GPU 1's.  Each GPU also holds its half of the draft layer: when any stage
+// sets `own_draft`, the image carries one draft K/V per such stage, in stage order after the QSA layers (the `draft`
+// argument is then not used), and the draft of each is saved and restored on its stage's device.
 struct ConversationStage {
     SessionState* session = nullptr;
     int device = 0;
+    const QsaState* own_draft = nullptr;   ///< tensor parallel: this GPU's half of the draft layer
 };
 bool conversation_split_bytes(const ConversationView& view, const std::vector<ConversationStage>& stages,
                               const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);

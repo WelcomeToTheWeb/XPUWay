@@ -261,6 +261,98 @@ void full_session(int fmt, int mode, int experts) {
     check(spare==a.checkpoints[0].dead,"checkpoint rebuilds spare row over a later completed block");
     check(ss.ple_prev[0]==2 && ss.ple_prev[1]==3,"checkpoint PLE token window");
 }
+// Tensor parallel: two GPUs' sessions, each with every layer and its own half of the draft layer, through the
+// layer split's calls (ConversationStage::own_draft).  Both "GPUs" are device 0 here: the calls only switch devices,
+// so this checks the image's layout (both QSA sets, then both drafts, one checkpoint part) and its A/B/A exactness.
+void tp_pair(int fmt, int mode) {
+    struct Half {
+        Fixture main, draft;
+        SessionState ss;
+        ConversationStateSizes sizes;
+        Half(int fmt, int mode) : main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2) {}
+    };
+    Half h0(fmt,mode), h1(fmt,mode);
+    ModelGeometry& g=h0.main.g;   // full_session's: four layers, one of them QSA (so one QSA layer a GPU)
+    g.n_layers=4; g.n_expert=256;
+    g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
+    check(g.n_qsa_layers()==1,"tensor parallel: one QSA layer in the fixture");
+    std::string err;
+    for (Half* h : {&h0,&h1}) {
+        if (h!=&h0) h->main.g=g;
+        h->ss.max_cells=96; h->ss.qsa_states=&h->main.state;
+        check(conversation_state_sizes(g,h->sizes,err),"tensor parallel: sizes");
+        h->main.alloc(h->ss.gdn_state,h->sizes.gdn); h->main.alloc(h->ss.ple_hist,h->sizes.ple);
+        h->main.alloc(h->main.state.idx_tail,h->sizes.tail); h->main.alloc(h->main.state.idx_dead,h->sizes.dead);
+        h->main.alloc(h->main.state.idx_block_pos,h->sizes.block_pos);
+    }
+    std::vector<int32_t> ids(65);
+    for (size_t i=0;i<ids.size();++i) ids[i]=(int32_t)i+1;
+    std::vector<ConversationImageKey> images;
+    auto fill=[&](uint8_t salt) {   // each GPU's half its own bytes
+        for (Half* h : {&h0,&h1}) {
+            const uint8_t s = h==&h0 ? salt : (uint8_t)((unsigned)salt^0x5aU);
+            h->main.fill(s); h->draft.fill(s);
+            for (const auto& [p,n] : std::vector<std::pair<void*,size_t>>{
+                     {h->ss.gdn_state,h->sizes.gdn},{h->ss.ple_hist,h->sizes.ple},{h->main.state.idx_tail,h->sizes.tail},
+                     {h->main.state.idx_dead,h->sizes.dead},{h->main.state.idx_block_pos,h->sizes.block_pos}})
+                gpu_check(strata::gpu::memset(p,s,n));
+            gpu_check(strata::gpu::copy(h->main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
+                                        h->main.state.idx_dead,h->sizes.dead));
+        }
+        gpu_check(strata::gpu::device_sync());
+    };
+    fill(13);
+    std::vector<ConversationCheckpoint> checkpoints(1);
+    checkpoints[0].ids.assign(ids.begin(),ids.begin()+3);
+    checkpoints[0].stage_parts.resize(1);
+    checkpoints[0].stage_parts[0].ids=checkpoints[0].ids;
+    check(conversation_checkpoint_save(checkpoints[0],h0.ss,g,err) &&
+          conversation_checkpoint_save(checkpoints[0].stage_parts[0],h1.ss,g,err),"tensor parallel: checkpoint and part");
+    const ConversationView view{ids,images,checkpoints,true};
+    const std::vector<ConversationStage> stages{{&h0.ss,0,&h0.draft.state},{&h1.ss,0,&h1.draft.state}};
+    const QsaState& unused=h0.draft.state;   // (the draft argument: not read when every stage has its own)
+    size_t bytes=0;
+    check(conversation_split_bytes(view,stages,g,unused,bytes,err) && bytes>0,"tensor parallel: byte estimate");
+    SavedConversation a,b,restored;
+    check(conversation_split_save(a,view,stages,g,unused,err),"tensor parallel: capture A");
+    check(a.kv.size()==4,"tensor parallel: both GPUs' QSA layer, then both draft halves");
+    check(a.live.stage_parts.size()==1 && a.checkpoints[0].stage_parts.size()==1,"tensor parallel: GPU 1's part");
+    check(a.live.gdn!=a.live.stage_parts[0].gdn && !equal(a.kv[0],a.kv[1]) && !equal(a.kv[2],a.kv[3]),
+          "tensor parallel: the halves hold different bytes");
+    check(a.bytes()<=bytes,"tensor parallel: capture within the estimate");
+    {
+        const std::vector<ConversationStage> mixed{{&h0.ss,0,&h0.draft.state},{&h1.ss,0,nullptr}};
+        SavedConversation x;
+        check(!conversation_split_save(x,view,mixed,g,unused,err),"tensor parallel: a GPU without its draft half refused");
+        const std::vector<ConversationStage> split{{&h0.ss,0},{&h1.ss,0}};
+        check(conversation_split_validate(a,split,g,unused,err)==false,"a tensor-parallel image is not a split's");
+        auto no_part=checkpoints;
+        no_part[0].stage_parts.clear();
+        const ConversationView v2{ids,images,no_part,true};
+        check(!conversation_split_save(x,v2,stages,g,unused,err),"tensor parallel: a checkpoint without GPU 1's part refused");
+    }
+    fill(177);
+    check(conversation_split_save(b,view,stages,g,unused,err),"tensor parallel: capture B");
+    auto bad=a; bad.kv.back().k.pop_back();
+    check(conversation_split_restore(bad,stages,g,unused,err)==ConversationRestore::invalid,
+          "tensor parallel: an invalid GPU 1 draft refused before any write");
+    check(conversation_split_save(restored,view,stages,g,unused,err) && restored.live.gdn==b.live.gdn &&
+          restored.live.stage_parts[0].gdn==b.live.stage_parts[0].gdn && equal(restored.kv[3],b.kv[3]),
+          "tensor parallel: the refusal changed nothing");
+    check(conversation_split_restore(a,stages,g,unused,err)==ConversationRestore::restored,"tensor parallel: restore A");
+    check(conversation_split_save(restored,view,stages,g,unused,err),"tensor parallel: capture restored A");
+    bool same=restored.kv.size()==a.kv.size();
+    for (size_t i=0;same && i<a.kv.size();++i) same=equal(restored.kv[i],a.kv[i]);
+    for (const auto& [x,y] : std::vector<std::pair<const ConversationCheckpoint*,const ConversationCheckpoint*>>{
+             {&restored.live,&a.live},{&restored.live.stage_parts[0],&a.live.stage_parts[0]}})
+        same=same && x->gdn==y->gdn && x->ple==y->ple && x->tails==y->tails && x->dead==y->dead &&
+             x->block_pos==y->block_pos;
+    check(same,"tensor parallel: A/B/A exact on both GPUs, K/V, drafts and running state");
+    check(conversation_checkpoint_restore(a.checkpoints[0],h0.ss,g,err) &&
+          conversation_checkpoint_restore(a.checkpoints[0].stage_parts[0],h1.ss,g,err),
+          "tensor parallel: both halves of a parked checkpoint mount");
+    check(h0.ss.ple_prev[0]==2 && h1.ss.ple_prev[0]==2,"tensor parallel: both PLE token windows");
+}
 }
 
 int main() {
@@ -367,5 +459,6 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) tp_pair(fmt,mode);
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

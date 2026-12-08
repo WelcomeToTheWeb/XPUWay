@@ -230,9 +230,10 @@ double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 // The background copy runs only for a whole-model session: a layer split's stages save their parts from their own
-// threads, and one stage serves one thread.  At least 1 MiB: a smaller state is not worth a thread.
+// threads, and one stage serves one thread (tensor parallel's GPU 1 session too: SessionState::ckpt_in_line).  At
+// least 1 MiB: a smaller state is not worth a thread.
 bool ckpt_async_for(const SessionState& ss, const ModelGeometry& g, size_t gdn) {
-    return ckpt_async_on() && gdn >= ((size_t) 1 << 20) &&
+    return ckpt_async_on() && !ss.ckpt_in_line && gdn >= ((size_t) 1 << 20U) &&
            (!carved(ss) || (ss.layer_lo == 0 && ss.layer_hi == g.n_layers));
 }
 // The stage for `n` bytes on `dev`, with the pinned bounce buffer when `pinned` (a copy into a host vector; the turn
@@ -849,10 +850,25 @@ std::vector<std::pair<const QsaState*, size_t>> split_layers(const std::vector<C
     return out;
 }
 
+// the draft layers an image of these stages holds, each with its stage: one draft on the last stage (a layer split),
+// or each stage's own half (tensor parallel: ConversationStage::own_draft)
+std::vector<std::pair<const QsaState*, size_t>> split_drafts(const std::vector<ConversationStage>& stages,
+                                                             const QsaState& draft) {
+    std::vector<std::pair<const QsaState*, size_t>> out;
+    for (size_t i = 0; i < stages.size(); ++i)
+        if (stages[i].own_draft != nullptr) out.emplace_back(stages[i].own_draft, i);
+    if (out.empty()) out.emplace_back(&draft, stages.size() - 1);
+    return out;
+}
+
 bool split_stages(const std::vector<ConversationStage>& stages, std::string& error) {
     if (stages.size() < 2) return fail(error, "a layer split needs two or more stages");
-    for (const auto& st : stages)
+    size_t own = 0;
+    for (const auto& st : stages) {
         if (st.session == nullptr) return fail(error, "a layer split stage has no session");
+        own += st.own_draft != nullptr;
+    }
+    if (own != 0 && own != stages.size()) return fail(error, "tensor parallel: every GPU needs its half of the draft");
     return true;
 }
 
@@ -887,7 +903,7 @@ bool conversation_split_bytes(const ConversationView& view, const std::vector<Co
     if (!product(ids, {view.ids.size(), sizeof(int32_t)}) ||
         !product(images, {view.images.size(), sizeof(ConversationImageKey)}) ||
         !product(checkpoints, {view.checkpoints.size(), sizeof(ConversationCheckpoint)}) ||
-        !product(layers, {(uint64_t) qsa.size() + 1, sizeof(ConversationKv)}))
+        !product(layers, {(uint64_t) (qsa.size() + split_drafts(stages, draft).size()), sizeof(ConversationKv)}))
         return fail(error, "snapshot metadata byte count overflow");
     for (size_t n : {ids, images, checkpoints, layers})
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
@@ -901,6 +917,13 @@ bool conversation_split_bytes(const ConversationView& view, const std::vector<Co
         for (size_t k : {tails, dead, positions, z.gdn, st.session->ple_hist ? z.ple : 0, ids})
             if (!add(bytes, k)) return fail(error, "snapshot byte count overflow");
     }
+    // the parts' entries: the live state's (one a later stage) and each checkpoint's (SavedConversation::bytes counts
+    // them)
+    size_t entries = stages.size() - 1;
+    for (const auto& c : view.checkpoints) entries += c.stage_parts.size();
+    size_t entry_bytes = 0;
+    if (!product(entry_bytes, {(uint64_t) entries, sizeof(ConversationCheckpoint)}) || !add(bytes, entry_bytes))
+        return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints) {
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
         for (const auto& part : c.stage_parts)
@@ -911,8 +934,10 @@ bool conversation_split_bytes(const ConversationView& view, const std::vector<Co
         const size_t n = conversation_kv_bytes(*st, g, upto, true);
         if (!n || !add(bytes, n)) return fail(error, "invalid or overflowing K/V byte estimate");
     }
-    const size_t n = conversation_kv_bytes(draft, g, upto, false);
-    if (!n || !add(bytes, n)) return fail(error, "invalid or overflowing K/V byte estimate");
+    for (const auto& [dr, stage] : split_drafts(stages, draft)) {
+        const size_t n = conversation_kv_bytes(*dr, g, upto, false);
+        if (!n || !add(bytes, n)) return fail(error, "invalid or overflowing K/V byte estimate");
+    }
     return true;
 }
 
@@ -941,14 +966,15 @@ bool conversation_split_save(SavedConversation& image, const ConversationView& v
     }
     const int64_t upto = (int64_t) view.ids.size();
     const auto qsa = split_layers(stages, g);
-    captured.kv.resize(qsa.size() + 1);
+    const auto drafts = split_drafts(stages, draft);
+    captured.kv.resize(qsa.size() + drafts.size());
     for (size_t j = 0; j < qsa.size(); ++j) {
         const OnDevice on(stages[qsa[j].second].device);
         if (!conversation_kv_save(captured.kv[j], *qsa[j].first, g, upto, true, error)) return false;
     }
-    {
-        const OnDevice on(stages.back().device);
-        if (!conversation_kv_save(captured.kv.back(), draft, g, upto, false, error)) return false;
+    for (size_t d = 0; d < drafts.size(); ++d) {
+        const OnDevice on(stages[drafts[d].second].device);
+        if (!conversation_kv_save(captured.kv[qsa.size() + d], *drafts[d].first, g, upto, false, error)) return false;
     }
     image = std::move(captured);
     return true;
@@ -960,11 +986,14 @@ bool conversation_split_validate(const SavedConversation& image, const std::vect
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
     if (!split_view_validate(view, &image.live, stages, g, error)) return false;
     const auto qsa = split_layers(stages, g);
-    if (image.kv.size() != qsa.size() + 1) return fail(error, "invalid K/V layer count");
+    const auto drafts = split_drafts(stages, draft);
+    if (image.kv.size() != qsa.size() + drafts.size()) return fail(error, "invalid K/V layer count");
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < qsa.size(); ++j)
         if (!conversation_kv_validate(image.kv[j], *qsa[j].first, g, upto, true, error)) return false;
-    return conversation_kv_validate(image.kv.back(), draft, g, upto, false, error);
+    for (size_t d = 0; d < drafts.size(); ++d)
+        if (!conversation_kv_validate(image.kv[qsa.size() + d], *drafts[d].first, g, upto, false, error)) return false;
+    return true;
 }
 
 ConversationRestore conversation_split_restore(const SavedConversation& image,
@@ -975,14 +1004,15 @@ ConversationRestore conversation_split_restore(const SavedConversation& image,
         if (!sync_on(st.device, error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
     const auto qsa = split_layers(stages, g);
+    const auto drafts = split_drafts(stages, draft);
     for (size_t j = 0; j < qsa.size(); ++j) {
         const OnDevice on(stages[qsa[j].second].device);
         if (!conversation_kv_restore(image.kv[j], *qsa[j].first, g, upto, true, error))
             return ConversationRestore::transfer_failed;
     }
-    {
-        const OnDevice on(stages.back().device);
-        if (!conversation_kv_restore(image.kv.back(), draft, g, upto, false, error))
+    for (size_t d = 0; d < drafts.size(); ++d) {
+        const OnDevice on(stages[drafts[d].second].device);
+        if (!conversation_kv_restore(image.kv[qsa.size() + d], *drafts[d].first, g, upto, false, error))
             return ConversationRestore::transfer_failed;
     }
     for (size_t i = 0; i < stages.size(); ++i) {   // conversation_checkpoint_restore synchronizes its device

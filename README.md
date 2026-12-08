@@ -234,7 +234,9 @@ each later card (`split:16,32` for three cards; none shares the layers evenly).
 every projection, and add their results twice a layer (sent between the cards in bf16); each card scores its half
 of the vocabulary. Up to four chats decode faster than on the layer split (tok/s on two B70s: 1 chat about 210
 against 175, 2 chats 225 against 120-140, 4 chats 250 against 225); prompts read about half as fast (the cards' link
-carries the exchange); pictures and video work as on the split, image generation is off. Chats at once draft on both
+carries the exchange); pictures and video work as on the split, image generation is off. Conversations are kept
+in RAM between turns as on the split, on releases that list `tensor-cache` (a chat's next turn after 27K tokens
+starts in 0.3 s instead of 12 s), but not yet on disk across restarts. Chats at once draft on both
 cards, but at six chats the split serves more (about 260 against 315 tok/s). On four, six or eight cards the tensor
 layout runs a pair on each two cards behind the model's one server, each pair its own chats (as vLLM's data parallel
 over tensor-parallel groups); this has not been run on four cards yet. The first switch cuts the

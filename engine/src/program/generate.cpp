@@ -5000,22 +5000,20 @@ int main(int argc, char** argv) {
                                  "--tp-mtp with --mtp), a native pack and no layer split\n");
             return 2;
         }
-        // not yet: the pipelined windows, and the caches that copy a session in and out (each would need GPU 1's
-        // session alike); the prompt cache's checkpoints are turned off.  --batch runs: every slot has a session on
-        // both GPUs and each batch window runs on both (Verifier::run_slot_rows); with --batch-mtp each slot's
-        // drafter has its half on GPU 1 (tp_slot_mtp), in one group (the serial windows, one proposal a slot)
-        if (o.pipeline_windows > 0 || o.conversation_cache_mib > 0 || !o.conversation_save.empty()) {
-            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout does not take --pipeline-windows or the "
-                                 "conversation cache yet\n");
+        // not yet: the pipelined windows and the parked conversations on disk (--conversation-save).  The prompt
+        // cache's checkpoints hold GPU 1's running state as their one stage part, and a parked conversation holds
+        // both GPUs' sessions and draft halves (conversation_split_save with ConversationStage::own_draft).  An idle
+        // batch slot is not parked before its overwrite (park_slot: one session on one GPU), as on a layer split.
+        // --batch runs: every slot has a session on both GPUs and each batch window runs on both
+        // (Verifier::run_slot_rows); with --batch-mtp each slot's drafter has its half on GPU 1 (tp_slot_mtp), in one
+        // group (the serial windows, one proposal a slot)
+        if (o.pipeline_windows > 0 || !o.conversation_save.empty()) {
+            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout does not take --pipeline-windows or "
+                                 "--conversation-save yet\n");
             return 2;
         }
         if (o.batch > 0) o.batch_groups = 1;   // the pipelined slot groups: not yet
-        o.conversation_cache_mib = 0;
         o.no_prefill_borrow = true;   // each prompt path its own buffers: both GPUs' caches keep every expert
-        if (o.prompt_cache > 0)
-            std::fprintf(stderr, "xestrata generate: tensor parallel: the prompt cache off (its checkpoints hold one "
-                                 "GPU's session)\n");
-        o.prompt_cache = 0;
         if (strata::core::kCompiledGeometry.n_head_kv * strata::core::kCompiledGeometry.head_dim != 256) {
             std::fprintf(stderr, "xestrata generate: --tp-pack needs the engine built for a halved geometry "
                                  "(-DSTRATA_GEOMETRY=qwen4_35b_a3b_tp2)\n");
@@ -5089,6 +5087,7 @@ int main(int argc, char** argv) {
                                 strata::core::session_init(g, o.max_context, K, sbuf_t, st.ss, 0, -1) != 0;
         if (session_ok) st.stream = strata::gpu::stream_create();
         if (session_ok && st.stream) st.adapt_stream = strata::gpu::stream_create();
+        st.ss.ckpt_in_line = true;   // its prompt path saves its checkpoint part from the worker thread
         if (!session_ok || !st.stream || !st.adapt_stream || !strata::gpu::event_create(&st.adapt_ev)) {
             std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: the session state failed\n", st.dev);
             return 1;
@@ -8950,6 +8949,17 @@ int main(int argc, char** argv) {
             conv_stages.push_back({&ss, 0});
             for (auto& st : stages) conv_stages.push_back({&st->ss, st->dev});
         }
+        // tensor parallel: both GPUs' sessions (every layer at half width) and each GPU's half of the draft layer
+        if (tp_st && conversations.enabled()) {
+            if (mtp.device() != 0 || !tp_mtp.loaded()) {
+                std::fprintf(stderr, "xestrata serve: tensor parallel: the conversation cache needs both halves of the "
+                                     "draft layer, GPU 0's on CUDA0: off\n");
+                conversations = strata::core::ConversationCache(0, 0);
+            } else {
+                conv_stages.push_back({&ss, 0, &mtp.kv_state()});
+                conv_stages.push_back({&tp_st->ss, tp_st->dev, &tp_mtp.kv_state()});
+            }
+        }
         auto snapshot_bytes = [&](const strata::core::ConversationView& v, size_t& bytes, std::string& e) {
             return conv_stages.empty() ? strata::core::conversation_snapshot_bytes(v, ss, g, mtp.kv_state(), bytes, e)
                                        : strata::core::conversation_split_bytes(v, conv_stages, g, mtp.kv_state(),
@@ -9308,7 +9318,10 @@ int main(int argc, char** argv) {
         // every `prompt_cache_every` tokens from where the request resumed), and the last stage puts them together.
         std::mutex part_mu;
         std::map<int64_t, std::vector<ConvCheckpoint>> part_at;   // position -> one part per stage
-        std::vector<int64_t> part_next(stages.size() + 1, INT64_MAX);
+        std::vector<int64_t> part_next(stages.size() + (tp_st ? 2 : 1), INT64_MAX);
+        // tensor parallel: GPU 1's prompt path runs on the worker ahead of GPU 0's callbacks (their exchanges keep
+        // them in step), so GPU 1 saves its part at a checkpoint position itself, and GPU 0 waits for it there
+        std::condition_variable part_cv;
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed.  `parts`: the stages'
         // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
         // A staged checkpoint (see ckpt_staging): its tokens, and whether it is the tail kind; -1 when none is staged.
@@ -9375,7 +9388,7 @@ int main(int argc, char** argv) {
             c.ids.assign(cur.begin(), cur.begin() + L);
             c.imgs = imgs_below(req_imgs, L);
             if (parts != nullptr) {
-                if (parts->size() != stages.size() + 1) return false;
+                if (parts->size() != stages.size() + (tp_st ? 2 : 1)) return false;
                 c.gdn = std::move((*parts)[0].gdn);
                 c.dev_tag = (*parts)[0].dev_tag;
                 c.ple = std::move((*parts)[0].ple);
@@ -9383,7 +9396,7 @@ int main(int argc, char** argv) {
                 c.dead = std::move((*parts)[0].dead);
                 c.block_pos = std::move((*parts)[0].block_pos);
                 for (size_t i = 1; i < parts->size(); ++i) c.stage_parts.push_back(std::move((*parts)[i]));
-            } else if (stage && ckpt_staging != nullptr && stages.empty() && ckpt_staged_len < 0) {
+            } else if (stage && ckpt_staging != nullptr && stages.empty() && !tp_st && ckpt_staged_len < 0) {
                 std::string e;
                 if (!strata::gpu::device_sync() || !strata::core::conversation_checkpoint_stage(ckpt_staging, ckpt_stream, ss, g,
                                                                                              (size_t) L, e, &c.dev_tag)) {
@@ -9401,6 +9414,13 @@ int main(int argc, char** argv) {
                     ConvCheckpoint part;
                     part.ids = c.ids;
                     if (!strata::gpu::device_sync() || !checkpoint_save(part, st->ss, g)) return false;
+                    c.stage_parts.push_back(std::move(part));
+                }
+                if (tp_st) {   // tensor parallel: GPU 1's half of the session (both read every chunk in step)
+                    const strata::core::OnDevice on(tp_st->dev);
+                    ConvCheckpoint part;
+                    part.ids = c.ids;
+                    if (!strata::gpu::device_sync() || !checkpoint_save(part, tp_st->ss, g)) return false;
                     c.stage_parts.push_back(std::move(part));
                 }
             }
@@ -9482,7 +9502,7 @@ int main(int argc, char** argv) {
             // Keep the prefill's existing chunk geometry. One extra near-tail checkpoint
             // can serve a branch whose shared prefix ends before the final cached state.
             const bool tail_checkpoint = o.prompt_cache_tail && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
-                !multi_gpu && !pp_tail_saved && pp_total - done > std::max<int64_t>(1, o.short_read) &&
+                !multi_gpu && !tp_st && !pp_tail_saved && pp_total - done > std::max<int64_t>(1, o.short_read) &&
                 pp_total - done <= T &&   // this chunk's real size (--prefill auto chunks differ from o.prefill_chunk)
                 !sp.layer_major_mid();
             if (periodic_checkpoint || tail_checkpoint) {
@@ -9500,6 +9520,25 @@ int main(int argc, char** argv) {
                     bool complete = parts.size() == stages.size() + 1;
                     for (const ConvCheckpoint& k : parts) complete = complete && !k.ids.empty();
                     saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
+                } else if (tp_st) {
+                    // tensor parallel: GPU 0's part now (its stream is synchronized), GPU 1's as its worker saved it
+                    // at `done` (it has read this chunk: the chunk's last exchange needed both).  Not GPU 1's state
+                    // read from here: its worker is in the next chunk already, waiting on GPU 0's exchanges.
+                    std::vector<ConvCheckpoint> parts(2);
+                    parts[0].ids.assign(cur.begin(), cur.begin() + done);
+                    bool complete = strata::gpu::device_sync() && checkpoint_save(parts[0], ss, g);
+                    {
+                        std::unique_lock<std::mutex> lk(part_mu);
+                        const bool came = part_cv.wait_for(lk, std::chrono::seconds(20), [&] {
+                            auto it = part_at.find(done);
+                            return it != part_at.end() && it->second.size() == 2;
+                        });
+                        auto it = part_at.find(done);
+                        if (came && it != part_at.end()) parts[1] = std::move(it->second[1]);
+                        part_at.erase(part_at.begin(), part_at.upper_bound(done));
+                    }
+                    complete = complete && !parts[1].ids.empty();
+                    saved = !complete || checkpoint_at(done, &parts);
                 } else {
                     saved = checkpoint_at(done, nullptr, tail_checkpoint && !periodic_checkpoint);
                 }
@@ -9524,6 +9563,27 @@ int main(int argc, char** argv) {
                 const char* why = nullptr;
                 if (tp_st->sp.draft_kv(tp_mtp, R_rows, nxt.data(), T, p0, e, &why)) return true;
                 return e.empty() && tp_mtp.prefill(R_rows, nxt.data(), T, p0, e);   // GPU 0's runs its own beside it
+            };
+            // its part of each periodic checkpoint, on the worker thread when it has read up to `done` (its stream
+            // is synchronized; GPU 0's callback collects the part, see checkpoint_at's caller)
+            tp_st->sp.on_stage_chunk = [&](int64_t done, std::string& e) -> bool {
+                if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[1]) return true;
+                part_next[1] = done + o.prompt_cache_every;
+                ConvCheckpoint part;
+                part.ids.assign(cur.begin(), cur.begin() + done);
+                const bool ok = checkpoint_save(part, tp_st->ss, g);
+                if (!ok && !strata::gpu::device_sync()) { e = "saving GPU 1's checkpoint part failed"; return false; }
+                if (!ok)   // out of memory: the set at `done` is incomplete and GPU 0 skips the checkpoint
+                    std::fprintf(stderr, "xestrata serve: checkpoint at %lld skipped: GPU 1's state could not be copied "
+                                         "out (see above); the request goes on without it\n", (long long) done);
+                {
+                    std::lock_guard<std::mutex> lk(part_mu);
+                    auto& v = part_at[done];
+                    v.resize(2);
+                    if (ok) v[1] = std::move(part);
+                }
+                part_cv.notify_all();
+                return true;
             };
         }
         // LAYER SPLIT, same process only: the conversation cache saves and restores every stage's session itself
@@ -10778,17 +10838,24 @@ int main(int argc, char** argv) {
             // the main session's K/V is replaced by the slot's: K/V retained from a restore described the old one
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
-            if (tp_st) {   // the tensor-parallel layout: a checkpoint holds GPU 0's half only
-                if (at != nullptr) { e = "tensor parallel: a slot's checkpoint holds one GPU's half"; return false; }
+            if (tp_st) {   // the tensor-parallel layout: GPU 1's half alike (a checkpoint's one stage part)
+                if (at != nullptr && at->stage_parts.size() != 1) {
+                    e = "tensor parallel: a slot's checkpoint without GPU 1's half";
+                    return false;
+                }
                 const strata::core::OnDevice on(tp_st->dev);
                 strata::core::SessionState& tf = *tp_st->bslots[(size_t) b];
                 if (!strata::gpu::device_sync()) { e = "batch slot restore: device sync failed"; return false; }
-                strata::core::ConversationCheckpoint ck;
-                ck.ids = bs[(size_t) b].ids;
-                const bool moved = strata::core::conversation_checkpoint_save(ck, tf, g, e) &&
-                                   strata::core::conversation_checkpoint_restore(ck, tp_st->ss, g, e);
-                strata::core::conversation_checkpoint_join(ck.gdn.data());
-                if (!moved) return false;
+                if (at != nullptr) {
+                    if (!strata::core::conversation_checkpoint_restore(at->stage_parts[0], tp_st->ss, g, e)) return false;
+                } else {
+                    strata::core::ConversationCheckpoint ck;
+                    ck.ids = bs[(size_t) b].ids;
+                    const bool moved = strata::core::conversation_checkpoint_save(ck, tf, g, e) &&
+                                       strata::core::conversation_checkpoint_restore(ck, tp_st->ss, g, e);
+                    strata::core::conversation_checkpoint_join(ck.gdn.data());
+                    if (!moved) return false;
+                }
                 for (int64_t j = tf.qsa_ord0; j < tf.qsa_ord0 + tf.qsa_alloc; ++j) {
                     strata::core::ConversationKv img;
                     if (!strata::core::conversation_kv_save(img, tf.qsa_states[j], g, upto, true, e)) return false;
@@ -11900,6 +11967,7 @@ int main(int argc, char** argv) {
                 strata::core::conversation_park_join();   // (STRATA_PARK_ASYNC: the last park's K/V)
                 if (path.empty()) { refuse("missing path"); continue; }
                 if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
+                if (tp_st) { refuse("session files do not support tensor parallel"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 if (!ver.wait_commit(err)) {
@@ -12575,7 +12643,7 @@ int main(int argc, char** argv) {
             // own next turn (ConversationCache::borrows, upstream c9e571e0, #1164).  Everything else is taken whole,
             // as before.  (A layer split restores whole images only, so it never borrows; a file that goes further
             // and a batch slot that holds a longer start of this prompt win as before.)
-            bool borrow = !multi_gpu && !incoming && parked.tokens > std::max(resume, slot_tokens) &&
+            bool borrow = !multi_gpu && !tp_st && !incoming && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
             if (!incoming && !borrow && parked.tokens > std::max(resume, slot_tokens)) {
                 incoming.emplace(conversations.take(parked.index));
@@ -12763,16 +12831,19 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (strata::env_get("SNAPSHOT_VERIFY") != nullptr) {
-                    const strata::core::OnDevice on_draft(conv_stages.empty() ? -1 : conv_stages.back().device);
+                    // GPU 0's draft half is the second last layer under tensor parallel (GPU 1's comes after it)
+                    const bool tp_img = tp_st && !conv_stages.empty();
+                    const strata::core::OnDevice on_draft(conv_stages.empty() ? -1 : tp_img ? 0 : conv_stages.back().device);
+                    const strata::core::ConversationKv& dkv = incoming->kv[incoming->kv.size() - (tp_img ? 2 : 1)];
                     uint64_t draft_hash = 0;
-                    if (!strata::core::conversation_kv_verify(incoming->kv.back(), mtp.kv_state(), g,
+                    if (!strata::core::conversation_kv_verify(dkv, mtp.kv_state(), g,
                                                               int64_t(incoming->live.ids.size()), false, draft_hash, err)) {
                         std::printf("ERR verifying restored draft KV: %s\n", err.c_str());
                         return 1;
                     }
                     std::fprintf(stderr, "xestrata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s "
                                          "resident=%lld\n",
-                                 (unsigned long long) draft_hash, (long long) incoming->kv.back().cells,
+                                 (unsigned long long) draft_hash, (long long) dkv.cells,
                                  mtp.kv_state().kv_mode, in_source,
                                  (long long) mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size);
                 }
@@ -12841,6 +12912,10 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on(stages[i]->dev);
                         if (!checkpoint_restore(cp.stage_parts[i], stages[i]->ss, g)) return false;
                     }
+                    if (tp_st) {   // tensor parallel: GPU 1's half, the one part
+                        const strata::core::OnDevice on(tp_st->dev);
+                        if (!checkpoint_restore(cp.stage_parts[0], tp_st->ss, g)) return false;
+                    }
                     return true;
                 };
                 if (reread && c != nullptr) {
@@ -12856,11 +12931,16 @@ int main(int argc, char** argv) {
                         strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
                         strata::gpu::stream_sync(st->stream);
                     }
+                    if (tp_st) {
+                        const strata::core::OnDevice on(tp_st->dev);
+                        strata::core::session_zero(tp_st->ss, g, nullptr, (void*) tp_st->stream);
+                        strata::gpu::stream_sync(tp_st->stream);
+                    }
                     reread_to = resume;
                     std::fprintf(stderr, "xestrata serve: XESTRATA_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
-                } else if (c == nullptr || !checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
-                           !restore_stages(*c)) {
+                } else if (c == nullptr || !checkpoint_restore(*c, ss, g) ||
+                           c->stage_parts.size() != stages.size() + (tp_st ? 1 : 0) || !restore_stages(*c)) {
                     std::printf("ERR restoring a conversation checkpoint failed\n");
                     return 1;
                 }
@@ -15104,6 +15184,13 @@ int main(int argc, char** argv) {
                         ConvCheckpoint part;
                         part.ids = c.ids;
                         saved = strata::gpu::device_sync() && checkpoint_save(part, st->ss, g);
+                        c.stage_parts.push_back(std::move(part));
+                    }
+                    if (saved && tp_st) {   // tensor parallel: GPU 1's half (checkpoint_at's)
+                        const strata::core::OnDevice on(tp_st->dev);
+                        ConvCheckpoint part;
+                        part.ids = c.ids;
+                        saved = strata::gpu::device_sync() && checkpoint_save(part, tp_st->ss, g);
                         c.stage_parts.push_back(std::move(part));
                     }
                     if (saved) {
