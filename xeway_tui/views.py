@@ -931,10 +931,11 @@ def wiz_rows(app, wz) -> list[dict]:
                                            "for one, or more context. The split point is set on Parameters.",
                                   "helper": "The model on the first card; the second keeps more of its experts (a "
                                             "helper cache, size on Parameters) and is free for image jobs.",
-                                  "tensor": "Both cards run every layer, each half of it: one chat decodes faster "
-                                            "than on the split, prompts read slower, no pictures, and chats at once "
-                                            "decode without drafts. A card pair that cannot run it goes back to the "
-                                            "split."}
+                                  "tensor": "Both cards run every layer, each half of it: up to four chats decode "
+                                            "faster than on the split, prompts read slower, no pictures; from six "
+                                            "chats the split is faster. On four cards or more, a pair on each two "
+                                            "behind one server, each pair its own chats (not yet run on four cards). "
+                                            "A card pair that cannot run it goes back to the split."}
                          .get(opt.get("layout"), "One card leaves the others free for another model.")})
     elif step == "params":
         rc, rp = wz.recommend_now()
@@ -942,7 +943,9 @@ def wiz_rows(app, wz) -> list[dict]:
             {"key": "ctx", "label": "Context", "value": f"{g.left} {X.fmt_ctx(f['ctx'])} {g.right}", "style": "text",
              "kind": "cycle", "help": "The most tokens one chat may hold (prompt + answer). More context, more KV memory."},
             {"key": "par", "label": "Chats at once", "value": f"{g.left} {f['par']} {g.right}" +
-             (f"  on each card, {f['par'] * f['gpus']} in all" if f["layout"] == "replicas" else ""),
+             (f"  on each card, {f['par'] * f['gpus']} in all" if f["layout"] == "replicas" else
+              f"  on each pair, {f['par'] * (f['gpus'] // 2)} in all" if f["layout"] == "tensor" and f["gpus"] > 2
+              else ""),
              "style": "text", "kind": "cycle",
              "help": "How many requests are answered together; each gets its own context."},
             {"key": "kv", "label": "KV cache", "value": f"{g.left} {f['kv'] or 'as configured'} {g.right}"

@@ -250,6 +250,68 @@ class ManyCards(unittest.TestCase):
         three = X.layout_cfg(base_cfg(), "replicas", cards=[A, B, C])
         self.assertEqual(len(three["replicas"]), 3)
 
+    def tensor_cfg(self, cards=None, gpu=A):
+        miss, need = X.tp_missing, X.model_need
+        X.tp_missing, X.model_need = (lambda cfg: []), (lambda m: {"resident": 20 * GiB})
+        try:
+            base = dict(base_cfg(), gpu_pci=gpu)
+            base["args"] += ["--pack", "/p/pack", "--mtp", "/p/pack/mtp-rt"]
+            return X.layout_cfg(base, "tensor", cards=cards)
+        finally:
+            X.tp_missing, X.model_need = miss, need
+
+    def test_tensor_pairs_on_four_cards(self):
+        cfg = self.tensor_cfg()
+        self.assertEqual([r["gpus"] for r in cfg["replicas"]], [[A, B], [C, D]])
+        self.assertEqual((cfg["gpu_pci"], X.arg_of(cfg, "--tp-device")), (A, B))   # the first pair's, the server
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])                     # scopes each pair itself
+        self.assertIs(cfg["replica_shared_arena"], False)
+        self.assertIsNone(X.arg_of(cfg, "--expert-profile-save"))
+        self.assertEqual([r["args"][1].rsplit("/", 1)[1] for r in cfg["replicas"]],
+                         ["expert-profile-x-tensor-p0.bin", "expert-profile-x-tensor-p1.bin"])
+        self.assertEqual(X.layout_of(cfg)["layout"], "tensor")
+        self.assertEqual(X.layout_of(cfg)["cards"], [A, B, C, D])
+        self.assertEqual(X.cards_of(cfg), [A, B, C, D])
+        self.assertEqual(X.gpus_of(cfg), 4)
+        self.assertEqual(X.par_words(cfg), "2+2")
+        back = X.undo_layout(cfg)
+        want = base_cfg()["args"] + ["--pack", "/p/pack", "--mtp", "/p/pack/mtp-rt"]
+        self.assertEqual(sorted(back["args"]), sorted(want))
+        for k in ("replicas", "replica_shared_arena"):
+            self.assertNotIn(k, back)
+        self.assertEqual(back["env"], base_cfg()["env"])
+
+    def test_tensor_on_two_of_four_is_one_pair(self):
+        cfg = self.tensor_cfg(cards=[C, D])
+        self.assertNotIn("replicas", cfg)
+        self.assertEqual((cfg["gpu_pci"], X.arg_of(cfg, "--tp-device")), (C, D))
+        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:2,3")
+        self.assertEqual(X.gpus_of(cfg), 2)
+        self.assertEqual(X.cards_of(cfg), [C, D])
+
+    def test_tensor_takes_whole_pairs(self):
+        X._intel_cards = lambda: [(A, "/sys/a"), (B, "/sys/b"), (C, "/sys/c")]
+        cfg = self.tensor_cfg()                              # every card: the one pair there is
+        self.assertNotIn("replicas", cfg)
+        self.assertEqual(X.cards_of(cfg), [A, B])
+        with self.assertRaises(ValueError):
+            self.tensor_cfg(cards=[A, B, C])                 # three cards named: not pairs
+
+    def test_setup_offers_tensor_pairs(self):
+        sys.path.insert(0, str(ROOT))
+        from xeway_tui import model as M
+        wz = M.Wizard.__new__(M.Wizard)
+        wz.X, wz.cards, wz.snaps, wz.m, wz.host, wz.t = X, [(c, "B70") for c in (A, B, C, D)], [], None, {}, None
+        wz.e = {"one_card": True, "arch": "qwen", "geometry": "qwen4_35b_a3b"}
+        wz.f = {"card": A, "cards": None, "layout": "one", "gpus": 1, "split_at": None, "images": None}
+        wz.need = lambda: None
+        tp = {o["gpus"]: o for o in wz.card_options() if o.get("layout") == "tensor"}
+        self.assertEqual(sorted(tp), [2, 4])                 # a pair, or two pairs; never three cards
+        self.assertIn("2 pairs", tp[4]["label"])
+        self.assertIn("untested", tp[4]["label"])
+        wz.f.update(layout="tensor", gpus=4)
+        self.assertEqual(wz.fit_gpus(), 2)                   # each pair holds the model
+
     def test_split_config_moves_to_other_cards(self):
         two = X.layout_cfg(base_cfg(), "split", split_at=20, cards=[A, B])
         three = X.split_cards_cfg(two, [A, B, C])

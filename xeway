@@ -37,9 +37,10 @@
                            is not tried again for it. pin keeps its release; follow tries the skipped ones again
     xeway set ID layout one|split[:N]|tensor|replicas|helper[:MiB]
                            how a Qwen4-35B-A3B model uses two cards: its layers split between them (the default), or
-                           tensor parallel (both cards run every layer, each half of it: faster decode for one chat,
-                           prompts read slower, no pictures; chats at once decode without drafts, so the split is
-                           faster under load). A card pair that cannot run it goes back to the layer split at the start
+                           tensor parallel (both cards run every layer, each half of it: faster decode up to four
+                           chats, prompts read slower, no pictures; from six chats the split is faster). On four,
+                           six or eight cards tensor runs a pair on each two, behind one server (not yet run on four
+                           cards). A card pair that cannot run it goes back to the layer split at the start
     xeway halves ID       the tensor layout's halves of model ID (its file cut in two and packed; once, about as much
                            disk again as the model)
     xeway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs KEY=VALUE[,KEY=VALUE]]...]
@@ -504,14 +505,25 @@ def running(id_: str | None = None) -> dict | None:
 
 
 # ---- which cards a config uses
+def tp_pairs(cfg: dict) -> list[list[str]]:
+    """The tensor layout's card pairs: one, [first card, --tp-device], or on four cards and more a pair per replica
+    (the server runs each as its own engine); [] for any other layout."""
+    if not arg_of(cfg, "--tp-device"):
+        return []
+    reps = cfg.get("replicas")
+    if isinstance(reps, list) and len(reps) > 1:
+        return [[str(g).lower() for g in ((r or {}).get("gpus") or [])] for r in reps]
+    return [[str(cfg.get("gpu_pci") or "").lower(), arg_of(cfg, "--tp-device").lower()]]
+
+
 def cards_of(cfg: dict) -> list[str]:
     """The PCI addresses of the cards a config's engine uses.  Anything this cannot read for sure counts as every card,
     so a start never takes a card that may be in use."""
     import re
     have = [p for p, _ in _intel_cards()]
-    if arg_of(cfg, "--tp-device"):                  # the tensor layout: its first card and --tp-device
-        two = [str(cfg.get("gpu_pci") or "").lower(), arg_of(cfg, "--tp-device").lower()]
-        return two if all(c in have for c in two) else have
+    if arg_of(cfg, "--tp-device"):                  # the tensor layout: its first card and --tp-device (each pair's)
+        got = [c for pr in tp_pairs(cfg) for c in pr]
+        return got if got and all(c in have for c in got) else have
     env = cfg.get("env") or {}
     sel = env.get("ONEAPI_DEVICE_SELECTOR")
     reps = cfg.get("replicas")
@@ -709,7 +721,7 @@ def start_ram(cfg: dict, need: dict | None) -> float:
         return 8 * GiB + extra
     ft = fit(need, {"cards": 1, "ram": 0, "ram_use": 0, "one_card": True, **_card_room()}, ctx_of(cfg), par_of(cfg))
     if not ft["over"]:
-        return IN_VRAM_RAM + need["conv_cache"] + extra
+        return IN_VRAM_RAM * max(1, len(tp_pairs(cfg))) + need["conv_cache"] + extra
     return ft["over"] + ONE_PINNED + PROC_RAM + need.get("conv_one", need["conv_cache"]) + extra
 
 
@@ -1048,7 +1060,10 @@ def tp_start_failure(cfg: dict) -> str | None:
     "tensor parallel: ..." line (the pair's exchange check, the room for the halves); None for anything else."""
     if not arg_of(cfg, "--tp-device"):
         return None
-    for p in (Path(cfg["log"]) if cfg.get("log") else None,):
+    logs = [Path(cfg["log"])] if cfg.get("log") else []
+    if logs and len(tp_pairs(cfg)) > 1:                 # each pair's engine its own log (the server's .rN suffix)
+        logs += [logs[0].with_name(f"{logs[0].stem}.r{i}{logs[0].suffix}") for i in range(len(tp_pairs(cfg)))]
+    for p in logs:
         try:
             tail = p.read_text(errors="replace").splitlines()[-80:] if p else []
         except OSError:
@@ -1866,9 +1881,9 @@ ONE_CAPS = {"--conversation-cache-mib": ONE_CONV_MIB, "--conversation-cache-slot
 
 
 def gpus_of(cfg: dict) -> int:
-    """How many cards a config runs on: its first, plus its layer split's (the tensor layout: two)."""
+    """How many cards a config runs on: its first, plus its layer split's (the tensor layout: two a pair)."""
     if arg_of(cfg, "--tp-device"):
-        return 2
+        return 2 * len(tp_pairs(cfg))
     if arg_of(cfg, "--layer-split") in (None, "off"):
         return 1
     return 1 + len([d for d in (arg_of(cfg, "--split-device") or "").split(",") if d.strip()])
@@ -3271,7 +3286,9 @@ LAYOUT_WORDS = {"one": "one card", "split": "layer split", "tensor": "tensor par
 # mixer and FFN.  Faster decode for one chat (the 2026-12-07 measurement: +25% at 1-16K, prompts read slower than a
 # split's); the release's second engine (engine/xestrata-engine-tp2, built for the halved shape) runs it.  One chat at
 # a time, no conversation cache or pictures yet; a pair whose kernels cannot reach each other's exchange goes back to
-# the layer split at its start.
+# the layer split at its start.  On four, six or eight cards the layout is a pair on each two: the same halves, one
+# engine a pair, the pairs as the server's replicas (each its own chats).  Not yet run on four cards (2026-12-07: built
+# and tested with one pair and mocked engines only).
 TP_ENGINE = "xestrata-engine-tp2"
 TP_ENV = {"STRATA_ADAPT_NOWAIT": "0", "STRATA_ADAPT_LAG": "0", "STRATA_PIPED_MTP": "1", "STRATA_PREFILL_MMQ": "1",
           "STRATA_PREFILL_GPU_GROUP": "2048", "STRATA_XMX_SPLITK": "1",
@@ -3319,7 +3336,7 @@ def layout_of(cfg: dict) -> dict:
     "16,32" for more (the first layer of each later card); cards: the PCI addresses, the first card first."""
     if arg_of(cfg, "--tp-device"):
         return {"layout": "tensor", "split_at": None, "helper_mib": None,
-                "cards": [str(cfg.get("gpu_pci") or "").lower(), arg_of(cfg, "--tp-device").lower()]}
+                "cards": [c for pr in tp_pairs(cfg) for c in pr]}
     split = arg_of(all_cards_cfg(cfg), "--layer-split")
     try:
         pts = split_list(split)
@@ -3489,6 +3506,7 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
     cfg = undo_layout(cfg)
     if layout == "one":
         return cfg
+    given = cards
     cards, have = _layout_cards(cfg, cards)
     first, second = cards[0], cards[1]
     rs: dict = {"args": {}, "keys": {}, "env": {}}
@@ -3549,9 +3567,12 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         key("gpu_pci", first)
         env("ONEAPI_DEVICE_SELECTOR", "level_zero:" + ",".join(str(i) for i in sorted(have.index(c) for c in cards)))
         own_state("split" if len(cards) == 2 else f"split{len(cards)}")
-    elif layout == "tensor":                 # two cards, each half of every layer (TP_ENGINE, tp_halves)
-        if len(cards) != 2:
-            raise ValueError("the tensor layout runs on two cards")
+    elif layout == "tensor":                 # two cards, each half of every layer (TP_ENGINE, tp_halves); more: pairs
+        if given is None:                    # every card: as many whole pairs as there are
+            cards = cards[:len(cards) // 2 * 2]
+        if len(cards) % 2:
+            raise ValueError(f"the tensor layout runs on pairs of cards: two, four, six or eight, not {len(cards)}")
+        pairs = [cards[i:i + 2] for i in range(0, len(cards), 2)]
         miss = tp_missing(cfg)
         if miss:
             raise ValueError("tensor parallel needs " + "; ".join(miss))
@@ -3589,13 +3610,30 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         key("vision", None)
         key("images", None)
         key("gpu_pci", first)
-        env("ONEAPI_DEVICE_SELECTOR", "level_zero:" + ",".join(str(i) for i in sorted(have.index(c) for c in cards)))
+        if len(pairs) == 1:
+            env("ONEAPI_DEVICE_SELECTOR", "level_zero:" + ",".join(str(i) for i in sorted(map(have.index, cards))))
+        else:                                # the server scopes each pair to its own two cards
+            e = cfg.setdefault("env", {})
+            rs["env"].setdefault("ONEAPI_DEVICE_SELECTOR", e.get("ONEAPI_DEVICE_SELECTOR"))
+            e.pop("ONEAPI_DEVICE_SELECTOR", None)
         # the environment the layout was measured in (2026-12-07): the windows' resident graph needs the adaptive
         # tier's device table in step (no lag, no wait: every expert is resident anyway); the piped drafts, the
         # prompt path's device grouping and split-K products as on the layer split
         for k, v in TP_ENV.items():
             env(k, v)
         own_state("tensor")
+        if len(pairs) > 1:                   # a pair on each two cards: the server's replicas, each its own profile
+            prof = arg_of(cfg, "--expert-profile-save")
+            reps = []
+            for i, pr in enumerate(pairs):
+                a = []
+                if prof:
+                    pp = Path(prof)
+                    a += ["--expert-profile-save", str(pp.with_name(f"{pp.stem}-p{i}{pp.suffix}"))]
+                reps.append({"gpus": pr, **({"args": a} if a else {})})
+            arg("--expert-profile-save", None)
+            key("replicas", reps)
+            key("replica_shared_arena", False)
     elif layout == "helper":                 # the model on the engine's first device, the helper the next (two cards)
         first, second = sorted(cards[:2], key=have.index)
         mib = int(helper_mib or HELPER_MIB)

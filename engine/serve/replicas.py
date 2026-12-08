@@ -16,7 +16,9 @@ ones in "split_pci" (setup --gpus writes both).
                  {"gpus": ["0000:09:00.0"]}]        an entry may add "env" and "args"
 
 or `serve/server.py --replicas 2`.  Nothing changes without it.  A group of two or more cards is a layer split of its
-own (its first card the engine's, the rest --split-device).
+own (its first card the engine's, the rest --split-device), except in a tensor-parallel config (--tp-device): there
+each group is a pair, its second card the pair's --tp-device, the pair scoped to its two cards, no expert arena shared
+and the requests routed by load alone (the layout keeps no prompt cache).  Not yet run on four cards.
 
 Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
 again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
@@ -37,6 +39,9 @@ import time
 
 BLOCK = 64                          # tokens per hashed block of a prompt
 LOAD_TOKENS = 3000                  # the cost of one request already running on a replica, in prompt tokens
+# tensor-parallel replicas keep no prompt cache (the layout does not take it yet), so a conversation gains nothing from
+# going back to its pair: the requests running decide alone
+TP_LOAD_TOKENS = 10 ** 9
 INDEX_MAX = 262144                  # block hashes kept (about 17M tokens of prompts)
 HEAL_COOLDOWN_S = 60.0              # a replica that died is started again at most this often
 
@@ -77,6 +82,8 @@ def gpu_groups(cfg: dict) -> list[list[str]]:
         raise ReplicaConfigError(f"a card is in two replicas: {groups}")
     if len(groups) < 2:
         return []
+    if is_tensor(cfg) and any(len(g) != 2 for g in groups):
+        raise ReplicaConfigError(f"a tensor-parallel config's replicas are pairs of cards, not {groups}")
     return groups
 
 
@@ -99,16 +106,32 @@ def _suffixed(path, i: int):
     return f"{root}.r{i}{ext}"
 
 
+def is_tensor(cfg: dict) -> bool:
+    """A tensor-parallel config (--tp-device): each replica of it is a pair of cards, both running every layer."""
+    return "--tp-device" in (cfg.get("args") or [])[:-1]
+
+
 def replica_cfg(cfg: dict, i: int, gpus: list[str]) -> dict:
-    """The config of replica i: its own cards (the first the engine's, the rest its layer split's), log and
-    learned-profile file; the entry's "env" and "args" added."""
+    """The config of replica i: its own cards (the first the engine's, the rest its layer split's, or a tensor pair's
+    second card), log and learned-profile file; the entry's "env" and "args" added."""
     c = copy.deepcopy(cfg)
     spec = cfg.get("replicas")
     entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
     c.pop("replicas", None)
     c.pop("gpu", None)
     c["gpu_pci"] = gpus[0]
-    if len(gpus) > 1:
+    if is_tensor(cfg):
+        # a tensor pair: its second card the engine's --tp-device; the selector is the replica's own (start_replicas
+        # scopes the pair), so a config-wide one that names another pair's cards goes
+        if len(gpus) != 2:
+            raise ReplicaConfigError(f"a tensor-parallel replica is a pair of cards, not {gpus}")
+        a = c["args"] = list(c["args"])
+        a[a.index("--tp-device") + 1] = gpus[1]
+        c.pop("split_pci", None)
+        c.pop("layer_split", None)
+        if c.get("env"):
+            c["env"] = {k: v for k, v in c["env"].items() if k != "ONEAPI_DEVICE_SELECTOR"}
+    elif len(gpus) > 1:
         c["split_pci"] = list(gpus[1:])
     else:
         c.pop("split_pci", None)

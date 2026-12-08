@@ -533,7 +533,10 @@ class Wizard:
         return ft is None or (ft["tier"] < 3 and (ft.get("fits", True) or self.fit_gpus() != 1))
 
     def fit_gpus(self) -> int:
-        """The cards one copy of the model has: a copy per card and the helper layout fit the model on one."""
+        """The cards one copy of the model has: a copy per card and the helper layout fit the model on one, the
+        tensor layout on a pair (on four cards and more, each pair a copy)."""
+        if self.f["layout"] == "tensor":
+            return min(2, self.f["gpus"])
         return 1 if self.f["layout"] in ("replicas", "helper") else self.f["gpus"]
 
     def host_now(self) -> dict:
@@ -600,9 +603,12 @@ class Wizard:
                 out.append({"gpus": k, "card": None, "cards": cards, "layout": "split",
                             "label": f"{which(cards)}: one engine, layers split" + (f" at {at}" if at else ""),
                             **busy(cards)})
-            if "tensor" in lays and k == 2:     # both cards every layer, each half of it (xeway's tensor layout)
-                row = {"gpus": 2, "card": None, "cards": cards, "layout": "tensor",
-                       "label": f"{which(cards)}: one engine, tensor parallel", **busy(cards)}
+            if "tensor" in lays and k % 2 == 0:  # both cards every layer, each half of it (xeway's tensor layout);
+                # on four cards and more a pair on each two, the pairs behind one server (not yet run on four cards)
+                row = {"gpus": k, "card": None, "cards": cards, "layout": "tensor",
+                       "label": f"{which(cards)}: " + ("one engine, tensor parallel" if k == 2 else
+                                                       f"tensor parallel, {k // 2} pairs (untested on {k} cards)"),
+                       **busy(cards)}
                 miss = []
                 if self.m is not None and hasattr(X, "tp_missing"):
                     try:

@@ -63,6 +63,37 @@ def selectors(exe: str, env: dict) -> list[dict]:
         return list(_SELECTORS[cache_key])
 
 
+def scope_cards(exe: str, env: dict, pcis: list[str]) -> dict:
+    """The child's environment for the GPUs `pcis` together (a tensor-parallel pair: the first is the engine's GPU 0,
+    as GPU_PCI names it; the selector lists them in the backend's own order), checked like scope()."""
+    pcis = [str(p).lower() for p in pcis]
+    if len(pcis) == 1:
+        return scope(exe, env, pcis[0])
+    raw = unfiltered(env)
+    rows = selectors(exe, env)
+    if not rows:
+        tool = Path(exe).parent / "xestrata-device"
+        raise ValueError(f"cannot find the GPU device tool {tool}")
+    backend, index = None, []
+    for pci in pcis:
+        found = [d for d in rows if str(d.get("pci") or "").lower() == pci]
+        if len(found) != 1 or found[0].get("backend") not in BACKENDS:
+            raise ValueError(f"GPU {pci}: cannot find one supported backend in the unfiltered device list")
+        if backend not in (None, found[0]["backend"]):
+            raise ValueError(f"GPUs {', '.join(pcis)}: not all on one backend")
+        backend = found[0]["backend"]
+        i = found[0].get("selector_index")
+        if not isinstance(i, int) or isinstance(i, bool) or i < 0:
+            raise ValueError(f"GPU {pci}: no backend selector index")
+        index.append(i)
+    out = dict(raw, ONEAPI_DEVICE_SELECTOR=f"{BACKENDS[backend]}:{','.join(str(i) for i in sorted(index))}")
+    envvars.put(out, "GPU_PCI", pcis[0])
+    check = _list(exe, out, "--list-devices")
+    if sorted(str(d.get("pci") or "").lower() for d in check) != sorted(pcis):
+        raise ValueError(f"GPUs {', '.join(pcis)}: selector {out['ONEAPI_DEVICE_SELECTOR']} did not select only them")
+    return out
+
+
 def scope(exe: str, env: dict, pci: str) -> dict:
     """The child's environment for `pci`, checked against an unfiltered SYCL list and a filtered one."""
     pci = str(pci).lower()

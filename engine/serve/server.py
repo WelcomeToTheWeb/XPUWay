@@ -12493,11 +12493,12 @@ def start_replicas(cfg: dict, groups: list[list[str]], exe: str, effort_end: lis
     from serve import replicas as rp
     from serve import split as sp
     n = len(groups)
+    tensor = rp.is_tensor(cfg)         # each replica a tensor-parallel pair: every expert resident, no arena to share
     cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
-    arena, arena_fd, arena_note = sp.arena_path(cfg, {"shared_arena": cfg.get("replica_shared_arena", True)})
+    arena, arena_fd, arena_note = sp.arena_path(cfg, {"shared_arena": cfg.get("replica_shared_arena", not tensor)})
     print(f"[xestrata] {n} replicas on the cards {' | '.join(','.join(g) for g in groups)}"
-          f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, "
-          f"a conversation back to its own; {arena_note}",
+          f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one"
+          f"{', each a tensor-parallel pair' if tensor else ', a conversation back to its own'}; {arena_note}",
           flush=True)
     engines: list = [None] * n
     errors: list = []
@@ -12511,8 +12512,12 @@ def start_replicas(cfg: dict, groups: list[list[str]], exe: str, effort_end: lis
             # #68: a selector inherited from the server can hide this replica's card; scope() drops the filters and
             # picks the card by PCI.  A selector the config names is the operator's choice, so it stays.  A group of
             # two or more cards is a layer split: one selector would hide the others from --split-device.
-            if len(groups[i]) == 1 and not any(k in (rc.get("env") or {}) for k in gpu_select.FILTERS):
-                env = gpu_select.scope(exe, env, groups[i][0])
+            # A tensor pair is scoped to both its cards (the first its GPU 0).
+            if not any(k in (rc.get("env") or {}) for k in gpu_select.FILTERS):
+                if len(groups[i]) == 1:
+                    env = gpu_select.scope(exe, env, groups[i][0])
+                elif tensor:
+                    env = gpu_select.scope_cards(exe, env, groups[i])
             envvars.put(env, "GPU_PCI", rc["gpu_pci"])       # its own card, whatever the server's environment names
             engines[i] = StrataEngine(exe, engine_args(rc) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=env, lazy=lazy, cpus=cpus[i] if cpus else None,
@@ -12545,7 +12550,7 @@ def start_replicas(cfg: dict, groups: list[list[str]], exe: str, effort_end: lis
             os.close(arena_fd)
         i, e = errors[0]
         raise SystemExit(f"[xestrata] replica {i} did not start: {e}")
-    load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
+    load = int(cfg.get("replica_load_tokens") or (rp.TP_LOAD_TOKENS if tensor else rp.LOAD_TOKENS))
     return rp.ReplicaEngine(engines, load_tokens=load)
 
 
