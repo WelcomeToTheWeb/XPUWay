@@ -452,3 +452,56 @@ class ManyCards(unittest.TestCase):
         self.assertEqual((mid["gpus"], mid["short"]), (3, "3 cards"))
         big = M.quant_fit(X, e, {"label": "b", "resident": 110 * GiB, "download": 0}, host)
         self.assertEqual((big["gpus"], big["short"]), (4, "4 cards+RAM"))    # more than VRAM: every card, then RAM
+
+
+class TensorFit(unittest.TestCase):
+    """The tensor layout's fit (tp_fit): every expert half on GPU 0 beside the KV, the slots and the reserve.  The
+    figures are Qwen4-35B-A3B Q8_0's halves on a 31.89 GiB B70 (2026-12-08: 262K x 2 with pictures refused, 128K x 2
+    fit)."""
+
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+        self.tmp = tempfile.TemporaryDirectory()
+        pack = Path(self.tmp.name, "pack-tp2-r0")
+        pack.mkdir()
+        rows = [f"{i} 8 8 {i * 427819008} 1671168 0 0 0" for i in range(40)]
+        (pack / "native_experts.txt").write_text("# xestrata native experts xs1: ... (n_expert 256, total 0)\n"
+                                                 + "\n".join(rows) + "\n")
+        with open(pack / "dense.bin", "wb") as f:
+            f.truncate(770196224)
+        fam = {"kv_token": 11400.0, "seq_gib": 0.09, "max_ctx": 1048576}
+        self.patches = [mock.patch.object(X, "tp_halves", lambda cfg: {"pack": [str(pack), str(pack)]}),
+                        mock.patch.object(X, "family_of", lambda m: fam)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def cfg(self, ctx, reserve=None):
+        a = ["--tp-device", "1", "--max-context", str(ctx)] + (["--vram-reserve-mib", str(reserve)] if reserve else [])
+        return {"args": a, "parallel": 2}
+
+    def test_experts_read_from_the_pack(self):
+        self.assertEqual(X.tp_experts(X.tp_halves({})["pack"][0]), (10240, 1671168))
+
+    def test_q8_with_pictures_refused_at_256k_fits_at_128k(self):
+        card = 31.89 * X.GiB
+        ft = X.tp_fit(self.cfg(262144, 5632), card=card)
+        self.assertFalse(ft["fits"])
+        self.assertEqual(ft["best"], 131072)
+        self.assertTrue(X.tp_fit(self.cfg(131072, 5632), card=card)["fits"])
+        words = X.tp_fit_words({"id": "q8"}, ft, 262144, 2)
+        self.assertIn("all 10240 expert halves", words)
+        self.assertIn("xeway set q8 context 131072", words)
+
+    def test_without_pictures_256k_fits(self):
+        self.assertTrue(X.tp_fit(self.cfg(262144), card=31.89 * X.GiB)["fits"])
+
+    def test_not_tensor_or_unpacked_cannot_tell(self):
+        self.assertIsNone(X.tp_fit({"args": ["--max-context", "262144"]}, card=31.89 * X.GiB))
+        Path(X.tp_halves({})["pack"][0], "native_experts.txt").unlink()
+        self.assertIsNone(X.tp_fit(self.cfg(262144, 5632), card=31.89 * X.GiB))

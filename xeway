@@ -790,6 +790,13 @@ def start_plan(m: dict) -> dict:
             held = [c for c, b in _fdinfo_mem(p["pid"])[0].items() if b > 256 * 2 ** 20 and c in cards]
             if held:
                 out["error"] = f"an engine without a server (pid {p['pid']}) holds {cards_words(held)}: end it first"
+    if not out["error"]:
+        try:
+            ft = tp_fit(cfg)
+        except (OSError, ValueError, KeyError):
+            ft = None
+        if ft and not ft["fits"]:
+            out["error"] = tp_fit_words(m, ft, ctx_of(cfg), par_of(cfg))
     if out["error"] or not keep:
         return out
     for sv in keep:
@@ -3453,6 +3460,78 @@ def tp_halves(cfg: dict) -> dict:
     return out
 
 
+# The tensor layout runs only with every expert half resident on both cards (the engine refuses a partial cache:
+# "verify: tensor parallel needs every expert resident on both GPUs").  GPU 0 carries the most: its expert cache is
+# sized from what is free after the dense half, the KV and the batch slots, less the reserve (pictures), the draft
+# head and the prompt path's own buffers.  Calibrated 2026-12-08 on two B70s (engine logs, "expert cache auto"):
+# Q8_0 262K x 2 had 23.08 GiB free and fit 9305 of 10240 slots (1.46 GiB short); 128K x 2 had 25.83 and fit all;
+# UD-Q4_K_XL 524K x 1 had 25.11.  free = card - dense half - KV - (TP_SOLO, or TP_BATCH a slot at 2 or more).
+TP_SOLO = 0.47 * GiB          # one request: its session's buffers past the KV
+TP_BATCH = 1.27 * GiB         # each batch slot past its KV: its drafter, windows and the batch machinery
+TP_PROMPT = 2.81 * GiB        # the prompt path's own buffers when the cache has no slots to lend it
+TP_DRAFT = 0.30 * GiB         # the draft head, bound after the cache
+TP_SPARE = 0.25 * GiB         # left over, for the start-to-start drift of the free memory
+
+
+def tp_experts(pack: str) -> tuple[int, int] | None:
+    """A half pack's expert count and its largest blob (bytes), from its native_experts.txt; None without one."""
+    import re
+    try:
+        lines = Path(pack, "native_experts.txt").read_text().splitlines()
+    except OSError:
+        return None
+    mt = re.search(r"n_expert (\d+)", lines[0]) if lines else None
+    rows = [ln.split() for ln in lines[1:] if ln.strip() and not ln.startswith("#")]
+    try:
+        blob = max(int(r[4]) for r in rows)
+    except (ValueError, IndexError):
+        return None
+    return (int(mt.group(1)) if mt else 256) * len(rows), blob
+
+
+def tp_fit(cfg: dict, ctx: int | None = None, par: int | None = None, card: float | None = None) -> dict | None:
+    """Whether a tensor-layout config's experts all fit beside the rest on GPU 0 at `ctx` x `par` (the config's own
+    by default): {"fits", "need", "free", "experts", "best"} (best: the largest context that fits at `par`, 0 when
+    none does), or None where it cannot tell (no halves packed yet, no family figures, no card read)."""
+    if not arg_of(cfg, "--tp-device"):
+        return None
+    try:
+        pack = tp_halves(cfg)["pack"][0]
+    except ValueError:
+        return None
+    ex = tp_experts(pack)
+    e = family_of({"cfg": undo_layout(cfg)})
+    card = card if card is not None else host_memory().get("card_vram") or 0
+    if ex is None or e is None or not card:
+        return None
+    ctx, par = ctx or ctx_of(cfg), par or par_of(cfg)
+    try:
+        dense = Path(pack, "dense.bin").stat().st_size
+    except OSError:
+        dense = 0
+    res = arg_of(cfg, "--vram-reserve-mib")
+    reserve = (int(res) if res and res.isdigit() else 768) * 2 ** 20
+    n, blob = ex
+    need = n * blob + reserve + TP_DRAFT + TP_PROMPT + TP_SPARE
+
+    def free_at(c: int) -> float:
+        return card - dense - e["kv_token"] * c * par - e["seq_gib"] * GiB * par - \
+            (TP_SOLO if par == 1 else TP_BATCH * par)
+    best = max((c for c in CONTEXTS if c <= e.get("max_ctx", c) and free_at(c) >= need), default=0)
+    return {"fits": free_at(ctx) >= need, "need": need, "free": free_at(ctx), "experts": n, "best": best,
+            "reserve": reserve}
+
+
+def tp_fit_words(m: dict, ft: dict, ctx: int, par: int) -> str:
+    """Why a tensor-layout start would be refused, and what would fit."""
+    pics = f" beside the {ft['reserve'] / GiB:.1f} GiB kept for pictures" if ft["reserve"] > GiB else ""
+    fix = (f"{fmt_ctx(ft['best'])} x {par} fits (xeway set {m['id']} context {ft['best']})" if ft["best"] else
+           f"no context fits {par} at once: fewer requests at once{', or pictures off' if pics else ''}")
+    return (f"{fmt_ctx(ctx)} x {par} does not fit the tensor layout: GPU 0 needs about {ft['need'] / GiB:.1f} GiB "
+            f"to hold all {ft['experts']} expert halves{pics}, and about {max(0, ft['free']) / GiB:.1f} GiB would be "
+            f"free; {fix}")
+
+
 def tp_missing(cfg: dict) -> list[str]:
     """What the tensor layout still needs for this config: the release's second engine, the halves of the model's file,
     their packs (and the MTP draft layer's halves).  [] when it can run."""
@@ -4820,6 +4899,12 @@ def main(argv: list[str]) -> int:
               f"aliases {', '.join(cfg.get('aliases') or []) or 'none'}, context {fmt_ctx(ctx_of(cfg))}, "
               f"concurrency {par_of(cfg)}, {gpus_words(gpus_of(cfg))} ({cards_words(cards_of(cfg))}), vision {vision_words(vision_mode(cfg), video_opts(cfg))}"
               + (f", n-gram table {PLE_WORDS[ple_mode(cfg)]}" if ple_mode(cfg) else ""))
+        try:
+            ft = tp_fit(cfg)
+        except (OSError, ValueError, KeyError):
+            ft = None
+        if ft and not ft["fits"]:            # saved all the same: a start refuses it (start_plan) before stopping anything
+            print("note: " + tp_fit_words(m, ft, ctx_of(cfg), par_of(cfg)))
         if running(m["id"]):
             print("it runs with its old settings: xeway start " + m["id"] + " restarts it")
         return 0
