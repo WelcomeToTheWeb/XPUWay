@@ -47,8 +47,13 @@ bool tp_ring_reset(TpRing& ring, int dev0, int dev1);
 void tp_allreduce(float* v, size_t n, int gpu, const TpRing& ring, void* stream, bool exact = false);
 /// tp_allreduce for wide windows (the prompt path's chunks), never inside a graph capture: the partials cross by
 /// copies (one out, one in, then the sum on the GPU) instead of the sum kernel's reads of host memory.  A
-/// ring takes one form or the other, not both.
-void tp_allreduce_bulk(float* v, size_t n, int gpu, TpRing& ring, void* stream);
+/// ring takes one form or the other, not both.  `bf16`: the partials cross as BF16 (each GPU's own rounded in place
+/// first, so both GPUs still hold the same sum to the bit), half the link's bytes; -1 takes tp_bulk_bf16().  Both
+/// GPUs of a pair must pass the same.
+void tp_allreduce_bulk(float* v, size_t n, int gpu, TpRing& ring, void* stream, int bf16 = -1);
+/// Whether the bulk exchanges cross as BF16: XESTRATA_TP_BULK_BF16 (0 or 1), else what XESTRATA_TP_BF16 says for the
+/// in-graph ones.
+bool tp_bulk_bf16();
 /// The device memory tp_allreduce_bulk copies into: `cap` floats on each GPU (false with `err` when one has no room).
 bool tp_ring_bulk_prepare(TpRing& ring, int dev0, int dev1, std::string& err);
 /// The ring's fail word: a wait ran out since the last reset.

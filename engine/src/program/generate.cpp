@@ -8273,8 +8273,9 @@ int main(int argc, char** argv) {
             sp.set_tp(&tp_ring_pf, 0);
             tp_pf_worker = std::make_unique<strata::core::TpWorker>();
             sp.set_tp_peer(&st.sp, tp_pf_worker.get());
-            std::fprintf(stderr, "xestrata serve: tensor parallel: the prompt path on both GPUs, %lld-token chunks\n",
-                         (long long) sp.chunk());
+            std::fprintf(stderr, "xestrata serve: tensor parallel: the prompt path on both GPUs, %lld-token chunks, "
+                                 "its exchanges in %s (XESTRATA_TP_BULK_BF16)\n",
+                         (long long) sp.chunk(), strata::kernels::tp_bulk_bf16() ? "BF16" : "FP32");
         }
         if (drive.d.remote_count > 0 && o.batch <= 0 && !multi_gpu) attach_prompt_helper(sp, *drive.d.remote[0], "serve");
         // Upstream 3220dbc0e0, a5104df5bf: a GPU that shares the system RAM (the processor's own graphics, from the device's

@@ -53,6 +53,14 @@ inline float from_bf16(uint16_t h) { return sycl::bit_cast<float>((uint32_t) h <
 
 }  // namespace
 
+bool tp_bulk_bf16() {
+    static const bool on = [] {
+        const char* v = strata::env_get("TP_BULK_BF16");
+        return v != nullptr ? std::strtol(v, nullptr, 10) != 0 : tp_bf16();
+    }();
+    return on;
+}
+
 bool tp_ring_open(TpRing& r, size_t cap, int dev0, int dev1, std::string& err) {
     cap = (cap + 3) & ~(size_t) 3;
     {
@@ -258,9 +266,11 @@ bool tp_ring_bulk_prepare(TpRing& r, int dev0, int dev1, std::string& err) {
     return true;
 }
 
-void tp_allreduce_bulk(float* v, size_t n, int gpu, TpRing& r, void* stream) {
+void tp_allreduce_bulk(float* v, size_t n, int gpu, TpRing& r, void* stream, int bf16) {
+    if (bf16 < 0) bf16 = tp_bulk_bf16() ? 1 : 0;
     if (n > r.cap) {
-        for (size_t off = 0; off < n; off += r.cap) tp_allreduce_bulk(v + off, std::min(r.cap, n - off), gpu, r, stream);
+        for (size_t off = 0; off < n; off += r.cap)
+            tp_allreduce_bulk(v + off, std::min(r.cap, n - off), gpu, r, stream, bf16);
         return;
     }
     if (n == 0) return;
@@ -276,6 +286,60 @@ void tp_allreduce_bulk(float* v, size_t n, int gpu, TpRing& r, void* stream) {
     const uint32_t* otherflag = r.flag + 16 * (1 - gpu);
     uint32_t* fail = r.fail;
     float* in = r.scratch[gpu];
+    const bool vec = n % 4 == 0 && reinterpret_cast<uintptr_t>(v) % 16 == 0;
+    if (bf16 != 0) {
+        // BF16 (tp_bulk_bf16): the partial rounded in place and packed into the scratch's first half, copied out; the
+        // other's copied into its second half (n <= cap floats: 2n bytes each), then added.  Half the link's bytes for
+        // one more pass over the rows on the GPU (~0.1 ms for a 4096-token chunk's 33.5 MB)
+        auto* out16 = reinterpret_cast<uint16_t*>(in);
+        uint16_t* in16 = out16 + r.cap;
+        auto* m16 = reinterpret_cast<uint16_t*>(m);        // the parity's buffers, the first half of each
+        const auto* o16 = reinterpret_cast<const uint16_t*>(o);
+        const bool vec16 = vec && r.cap % 4 == 0;   // in16's 8-byte pieces stay aligned
+        if (vec16) {
+            auto* v4 = reinterpret_cast<sycl::float4*>(v);
+            auto* h4 = reinterpret_cast<sycl::vec<uint16_t, 4>*>(out16);
+            q.parallel_for(sycl::range<1>(n / 4), [=](sycl::id<1> i) {
+                const sycl::float4 x = v4[i];
+                const sycl::vec<uint16_t, 4> h(to_bf16(x.x()), to_bf16(x.y()), to_bf16(x.z()), to_bf16(x.w()));
+                h4[i] = h;
+                v4[i] = sycl::float4(from_bf16(h.x()), from_bf16(h.y()), from_bf16(h.z()), from_bf16(h.w()));
+            });
+        } else {
+            q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+                const uint16_t h = to_bf16(v[i]);
+                out16[i] = h;
+                v[i] = from_bf16(h);
+            });
+        }
+        q.memcpy(m16, out16, n * sizeof(uint16_t));
+        q.single_task([=] {
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            *reinterpret_cast<volatile uint32_t*>(myflag) = k;
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        });
+        q.single_task([=] {
+            uint32_t spins = 0;
+            while (read_host(otherflag) < k && read_host(fail) == 0) {
+                if (++spins >= kSpinMax) {
+                    *reinterpret_cast<volatile uint32_t*>(fail) = 1;
+                    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+                }
+            }
+        });
+        q.memcpy(in16, o16, n * sizeof(uint16_t));
+        if (vec16) {
+            auto* v4 = reinterpret_cast<sycl::float4*>(v);
+            const auto* h4 = reinterpret_cast<const sycl::vec<uint16_t, 4>*>(in16);
+            q.parallel_for(sycl::range<1>(n / 4), [=](sycl::id<1> i) {
+                const sycl::vec<uint16_t, 4> h = h4[i];
+                v4[i] += sycl::float4(from_bf16(h.x()), from_bf16(h.y()), from_bf16(h.z()), from_bf16(h.w()));
+            });
+        } else {
+            q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { v[i] += from_bf16(in16[i]); });
+        }
+        return;
+    }
     // one copy out, the flag, the wait, one copy in.  Pieces on the copy engine and the compute queue at once (the
     // link's two directions) gained nothing measurable: the Gen4 x4 link moved 7.1 GB/s one way and 3.5-3.9 GB/s each
     // way at once on a B70 (27-28 and 13 on the x16 one), so the bytes alone set the time
@@ -295,7 +359,6 @@ void tp_allreduce_bulk(float* v, size_t n, int gpu, TpRing& r, void* stream) {
         }
     });
     q.memcpy(in, o, n * sizeof(float));
-    const bool vec = n % 4 == 0 && reinterpret_cast<uintptr_t>(v) % 16 == 0;
     if (vec) {
         auto* v4 = reinterpret_cast<sycl::float4*>(v);
         const auto* i4 = reinterpret_cast<const sycl::float4*>(in);

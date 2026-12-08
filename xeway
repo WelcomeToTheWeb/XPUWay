@@ -3338,7 +3338,8 @@ LAYOUT_WORDS = {"one": "one card", "split": "layer split", "tensor": "tensor par
 # pack, made once by tools/tp_shard.py and the pack step: xeway halves ID), the two partial sums added after each
 # mixer and FFN.  Faster decode for one chat (the 2026-12-07 measurement: +25% at 1-16K, prompts read slower than a
 # split's); the release's second engine (engine/xestrata-engine-tp2, built for the halved shape) runs it.  Chats at
-# once run on both cards, pictures and video as on the split; no conversation cache or image generation yet.  A pair
+# once run on both cards, pictures and video as on the split, the conversation cache in RAM and on disk where the
+# release has it ("tensor-cache", "tensor-save"); no image generation yet.  A pair
 # whose kernels cannot reach each other's exchange goes back to the layer split at its start.  On four, six or eight
 # cards the layout is a pair on each two: the same halves, one engine a pair, the pairs as the server's replicas (each
 # its own chats).  Not yet run on four cards (2026-12-07: built and tested with one pair and mocked engines only).
@@ -3346,7 +3347,9 @@ TP_ENGINE = "xestrata-engine-tp2"
 TP_ENV = {"STRATA_ADAPT_NOWAIT": "0", "STRATA_ADAPT_LAG": "0", "STRATA_PIPED_MTP": "1", "STRATA_PREFILL_MMQ": "1",
           "STRATA_PREFILL_GPU_GROUP": "2048", "STRATA_XMX_SPLITK": "1",
           # the exchanges between the cards in bf16 (both cards round their own half too, so both hold the same sum):
-          # +3-4% at 4-6 chats, the quality probe unchanged (21/24 both, 2026-12-07); the owner's choice of drift
+          # +3-4% at 4-6 chats, the quality probe unchanged (21/24 both, 2026-12-07); the owner's choice of drift.
+          # Engines from 2026-12-08 take the prompt's exchanges with it (XESTRATA_TP_BULK_BF16 follows it): prompts
+          # read 28% faster, the probe 20/24 against 21/24 (one borderline question)
           "XESTRATA_TP_BF16": "1"}
 HELPER_MIB = 4000                 # the helper card's expert cache (the 2026-12-04 trial's)
 _LAYERS: dict = {}
