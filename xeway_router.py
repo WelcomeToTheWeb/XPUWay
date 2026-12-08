@@ -97,6 +97,27 @@ SETTINGS_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeway_
 LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
 
+def read_body(headers, rfile) -> bytes:
+    """A request's body: Content-Length bytes, or a chunked body (Transfer-Encoding: chunked, no length: what clients
+    that stream their upload send) read to its last chunk, so the server gets it whole and the connection is left at
+    the next request."""
+    if "chunked" in (headers.get("Transfer-Encoding") or "").lower():
+        parts = []
+        while True:
+            line = rfile.readline(65537)
+            if not line:
+                raise ValueError("the chunked body ended early")
+            size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+            if size == 0:
+                while rfile.readline(65537) not in (b"\r\n", b"\n", b""):   # the trailer, up to its blank line
+                    pass
+                return b"".join(parts)
+            parts.append(rfile.read(size))
+            rfile.readline(3)                                                # the CRLF after the chunk
+    n = int(headers.get("Content-Length") or 0)
+    return rfile.read(n) if n > 0 else b""
+
+
 def make_handler(table: Table, fetch_models, bench=None):
     """`fetch_models(port, auth)`: a server's /v1/models body (dict) with the client's Authorization, or None.
     `bench`: xeway_bench.Api (options, state, start, stop) with .lan() saying whether the network may start runs."""
@@ -140,8 +161,12 @@ def make_handler(table: Table, fetch_models, bench=None):
 
         def _handle(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
-            n = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(n) if n > 0 else b""
+            try:
+                body = read_body(self.headers, self.rfile)
+            except ValueError as e:
+                self.close_connection = True
+                return self._json(400, {"error": {"type": "invalid_request_error",
+                                                  "message": f"the request's body could not be read: {e}"}})
             if self.command == "GET" and path == "/api/router":
                 chosen = table.find(cookie_model(self.headers.get("Cookie")))
                 backends = table.get()

@@ -126,6 +126,23 @@ class RouterTest(unittest.TestCase):
             self.assertEqual(code, 200, model)
             self.assertEqual(json.loads(body)["server"], server, model)
 
+    def test_chunked_body_reaches_the_server(self):
+        # a client that streams its upload sends no Content-Length: the router read nothing and the server saw no
+        # messages ("messages must be a non-empty list")
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        data = json.dumps({"model": "WebAI-Max", "messages": [{"role": "user", "content": "hi"}]}).encode()
+        c.request("POST", "/v1/chat/completions", body=iter([data[:10], data[10:]]),
+                  headers={"Content-Type": "application/json"}, encode_chunked=True)
+        r = c.getresponse()
+        self.assertEqual((r.status, json.loads(r.read())["server"]), (200, "xeway-unsloth"))
+        self.assertEqual(self.a_seen[-1][2]["messages"], [{"role": "user", "content": "hi"}])
+        c.request("POST", "/v1/chat/completions", body=json.dumps({"model": "WebAI-Max", "messages": []}),
+                  headers={"Content-Type": "application/json"})                 # the same connection, next request
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        r.read()
+        c.close()
+
     def test_key_goes_to_the_server(self):
         code, _ = self.req("POST", "/v1/chat/completions", {"model": "xeway-atomic", "messages": []})
         self.assertEqual(code, 401)          # the router lends no key: the server's own check answers
