@@ -15177,10 +15177,15 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (timed_round && !eos && chain_n == 0)
+                // a round that captured its window's graph is not the window's cost (generate's rule below): served,
+                // the warm-up's rounds captured widths 2-3 at ~2.5 times a window, the plain window's first sample is
+                // the price, and the first two requests after a start drafted almost nothing (two B70s, Qwen4-35B-A3B
+                // Q8_0 tensor parallel, 2026-12-08)
+                const bool priced = timed_round && !eos && !ver.captured_last();
+                if (priced && chain_n == 0)
                     policy.observe(from_sfx, T, a, sfx_match,
                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
+                else if (priced)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }
