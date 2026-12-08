@@ -15280,8 +15280,13 @@ int main(int argc, char** argv) {
                 for (int st = 0; st < n_stages; ++st) {   // every stage's GPU profile (upstream fe9c10ca, b4405a0e)
                     const std::string pr = stage_ver(st).profile_report();
                     if (pr.empty()) continue;
-                    if (st == 0)   // the first card's line keeps its text
+                    if (st == 0) {   // the first card's line keeps its text
                         std::fprintf(stderr, "xestrata decode GPU stages (millions of device-clock ticks per window):%s\n", pr.c_str());
+                        // tensor parallel: GPU 1's half of the same windows, on its own clock
+                        if (strata::core::Verifier* peer = stage_ver(st).tp_peer(); peer != nullptr)
+                            if (const std::string pp = peer->profile_report(); !pp.empty())
+                                std::fprintf(stderr, "xestrata decode GPU stages, tensor parallel GPU 1:%s\n", pp.c_str());
+                    }
                     else
                         std::fprintf(stderr, "xestrata decode GPU stages, stage %d (millions of device-clock ticks per window):%s\n",
                                      st, pr.c_str());

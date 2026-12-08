@@ -1400,7 +1400,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             return false;
         }
         // tensor parallel: the mixer's output projection gave this GPU's partial sum; the other GPU's added
-        if (tp_ring_ != nullptr) tp_allreduce(bo_ + tb * N, (size_t) n * N, tp_gpu_, *tp_ring_, cs);
+        if (tp_ring_ != nullptr) {
+            stamp(l, 15, grp);   // (measurement: stage 16 is then the exchange alone)
+            tp_allreduce(bo_ + tb * N, (size_t) n * N, tp_gpu_, *tp_ring_, cs);
+        }
         stamp(l, 16, grp);
         gr_read_group(1, true, inj_, inj2_);
         stamp(l, 30, grp);   // (measurement: stage 17 split)
@@ -1581,7 +1584,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }   // (ext)
         // tensor parallel: the shared expert's and the routed experts' down rows gave partial sums (the combine is
         // linear in them); the other GPU's added
-        if (tp_ring_ != nullptr) tp_allreduce(bo_ + tb * N, (size_t) n * N, tp_gpu_, *tp_ring_, cs);
+        if (tp_ring_ != nullptr) {
+            stamp(l, 23, grp);   // (measurement: stage 24 is then the exchange alone)
+            tp_allreduce(bo_ + tb * N, (size_t) n * N, tp_gpu_, *tp_ring_, cs);
+        }
         stamp(l, 24, grp);
         if (l == g.n_layers - 1) {
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -1726,6 +1732,14 @@ std::string Verifier::profile_report() {
                                           "attention", "gate", "", "out-proj", "hc-read1+router", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
                                           "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "  s17 hc-read1", "  s17 router+top10", "  s17 plan+doorbell"};
+    // tensor parallel: stamps 15 and 23 sit before the two exchanges, so stages 16 and 24 are the exchanges alone
+    const char* tp_names[kProfPer] = {};
+    if (tp_ring_ != nullptr) {
+        tp_names[15] = "out-proj";
+        tp_names[16] = "TP exchange (mixer)";
+        tp_names[23] = "copy+combine";
+        tp_names[24] = "TP exchange (MoE)";
+    }
     std::string out;
     char b[80];
     double total = 0;
@@ -1734,7 +1748,8 @@ std::string Verifier::profile_report() {
         for (int i = 0; i < kProfPer; ++i) {
             if (prof_sum_[k][i] <= 0) continue;
             if (i < 30) total += prof_sum_[k][i];   // (30-32 split stage 17)
-            std::snprintf(b, sizeof b, " %s %.2f", names[i], prof_sum_[k][i] / 1e6 / (double) prof_windows_);
+            std::snprintf(b, sizeof b, " %s %.2f", tp_names[i] != nullptr ? tp_names[i] : names[i],
+                          prof_sum_[k][i] / 1e6 / (double) prof_windows_);
             out += b;
         }
     }
@@ -2062,6 +2077,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (prof_on_ && G == 1) {       // the window's GPU stage stamps
         strata::gpu::copy(prof_h_.data(), prof_, prof_h_.size() * 8);
         accumulate_profile(prof_h_.data());
+        // tensor parallel: GPU 1's half of the window stamps its own clock (waited for above, tp_wait)
+        // (read on GPU 1's own queue: through GPU 0's the copy fails and the stamps read as zeros)
+        if (tp_peer_ != nullptr && tp_peer_->prof_on_ && tp_peer_->prof_ != nullptr) {
+            const OnDevice peer_device(tp_peer_->device_);
+            if (strata::gpu::copy(tp_peer_->prof_h_.data(), tp_peer_->prof_, tp_peer_->prof_h_.size() * 8))
+                tp_peer_->accumulate_profile(tp_peer_->prof_h_.data());
+        }
     }
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
