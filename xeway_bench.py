@@ -100,6 +100,8 @@ def value_words(key: str, v, X=None) -> str:
         return X.LAYOUT_WORDS.get(v, str(v))
     if key == "extra_args":
         return v or "none"
+    if key == "ple" and X is not None:
+        return X.PLE_WORDS.get(v, str(v))
     return str(v)
 
 
@@ -126,6 +128,10 @@ def toggles(X, m: dict) -> list[dict]:
                 "note": "each chat's longest conversation (more context: less VRAM for experts)"})
     out.append({"key": "kv", "title": "KV cache", "values": list(X.KV_TYPES), "current": X.arg_of(cfg, "--kv") or "int8",
                 "note": "the attention cache's number type"})
+    if X.ple_mode(cfg):
+        out.append({"key": "ple", "title": "N-gram table", "values": list(X.PLE_MODES), "current": X.ple_mode(cfg),
+                    "note": "held in RAM: prompts start a little sooner (~2-9%), decode the same; costs the table's "
+                            "size in RAM (locked when the system's locked-memory limit allows)"})
     out.append({"key": "extra_args", "title": "Engine flags", "values": [], "text": True,
                 "current": (cfg.get("xeway") or {}).get("extra_args", "") or "",
                 "note": "engine flags added for the second run, e.g. --prefill 4096"})
@@ -151,9 +157,13 @@ def parse_value(key: str, s: str):
         if not s.isdigit():
             raise ValueError(f"{key}: a number, not {s!r}")
         return int(s)
+    if key == "ple":
+        if s.lower() not in ("disk", "ram"):
+            raise ValueError(f"ple: disk or ram, not {s!r}")
+        return s.lower()
     if key in ("layout", "kv", "extra_args"):
         return s
-    raise ValueError(f"no setting {key!r} (layout, shared, gpus, concurrency, context, kv, extra_args)")
+    raise ValueError(f"no setting {key!r} (layout, shared, gpus, concurrency, context, kv, ple, extra_args)")
 
 
 def compare_variants(X, m: dict, key: str, values: list) -> list[dict]:
@@ -235,7 +245,7 @@ def check_spec(X, spec: dict) -> tuple[dict, dict]:
     if not 1 <= rep <= 5:
         raise ValueError("repeat: 1 to 5")
     variants = spec.get("variants") or [{"name": "as it is", "settings": {}}]
-    keys = {"layout", "shared", "gpus", "concurrency", "context", "kv", "extra_args"}
+    keys = {"layout", "shared", "gpus", "concurrency", "context", "kv", "ple", "extra_args"}
     for v in variants:
         bad = set(v.get("settings") or {}) - keys
         if bad:

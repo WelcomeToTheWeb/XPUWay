@@ -497,6 +497,7 @@ def presets(app, cv, top, bottom, x0, cw) -> None:
                                        "ok" if p.get("api_key") else "mute")])
     kv(cv, y + 3, x0, cw, "Vision", p.get("vision") or "off")
     extra = [x for x in (f"KV {p['kv']}" if p.get("kv") else "", "shared pass" if p.get("shared") else "",
+                         "n-gram table in RAM" if p.get("ple") == "ram" else "",
                          p.get("extra_args") or "",
                          f"aliases {', '.join(p['aliases'])}" if p.get("aliases") else "") if x]
     if extra:
@@ -655,7 +656,8 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
                                  and label_of(app, app.model_by_id(live[0]))[1] else "", "mute")])
     kv(cv, y + 1, x0, cw, "Runs", f"{X.fmt_ctx(X.ctx_of(cfg))} context x {X.par_of(cfg)} "
        f"chat{'s' if X.par_of(cfg) != 1 else ''} on "
-       f"{X.cards_words(X.cards_of(cfg))}" + (f"   KV {X.arg_of(cfg, '--kv')}" if X.arg_of(cfg, "--kv") else ""))
+       f"{X.cards_words(X.cards_of(cfg))}" + (f"   KV {X.arg_of(cfg, '--kv')}" if X.arg_of(cfg, "--kv") else "") +
+       ("   n-gram table in RAM" if hasattr(X, "ple_mode") and X.ple_mode(cfg) == "ram" else ""))
     kv(cv, y + 2, x0, cw, "Access", [(f"{'network (0.0.0.0)' if X.network_of(cfg) else 'this machine only'}", "text"),
                                       (f"  port {X.port_of(cfg)}", "text"),
                                       (f"  {g.ok} API key" if cfg.get("api_key") else f"  {g.dash} no API key",
@@ -955,6 +957,12 @@ def wiz_rows(app, wz) -> list[dict]:
              else "mute", "kind": "cycle" if len(wz.kv_choices()) > 1 else "info",
              "help": "How the attention cache is stored: int8 halves fp16's memory at almost no cost; q4_0 and k8v4 "
                      "hold even more context."},
+            *([{"key": "ple", "label": "N-gram table",
+                "value": f"{g.left} {getattr(X, 'PLE_WORDS', {}).get(f['ple'] or 'disk', f['ple'] or 'disk')} {g.right}", "style": "text",
+                "kind": "cycle",
+                "help": "Held in RAM, prompts start a little sooner (about 2-9%; decode the same). It takes the "
+                        "table's size in RAM (about 11 GiB for Qwen4, 27 for Flash-Next), locked there when the "
+                        "system allows it (ulimit -l unlimited)."}] if wz.ple_choices() else []),
             {"key": "extra", "label": "Custom flags", "value": f["extra"] or "(none)", "style": "text" if f["extra"]
              else "mute", "kind": "text", "help": "Extra engine flags, e.g. --prefill 2048. Enter types them; a flag "
                                                  "given here replaces the config's own."},

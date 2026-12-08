@@ -447,6 +447,30 @@ class Wizard(Fixture):
         self.assertEqual(self.X.calls[:3], ["fetch", "apply_settings", "save_preset"])
         self.assertIn("start", self.X.calls)
 
+    def test_ngram_table_row(self):
+        self.X.ple_mode = lambda cfg: "disk"
+        self.X.PLE_MODES = ("disk", "ram")
+        self.X.PLE_WORDS = {"disk": "read from disk", "ram": "held in RAM"}
+        self.app.open_wizard(model=self.app.live_view["models"][0])
+        wz = self.app.wizard
+        self.walk_to("params")
+        rows = V.wiz_rows(self.app, wz)
+        r = next(x for x in rows if x["key"] == "ple")
+        self.assertIn("read from disk", r["value"])
+        wz.idx = rows.index(r)
+        self.keys("RIGHT")
+        self.assertEqual(wz.f["ple"], "ram")
+        self.assertIn("held in RAM", self.screen())
+        self.assertEqual(wz.settings()["ple"], "ram")
+        self.keys("RIGHT")
+        self.assertEqual(wz.settings()["ple"], "disk")
+
+    def test_no_ngram_row_without_a_table(self):
+        self.app.open_wizard(model=self.app.live_view["models"][0])
+        self.walk_to("params")
+        self.assertNotIn("ple", [x["key"] for x in V.wiz_rows(self.app, self.app.wizard)])
+        self.assertNotIn("ple", self.app.wizard.settings())
+
     def test_layouts_on_two_cards(self):
         m = self.app.live_view["models"][0]
         self.app.open_wizard(model=m)

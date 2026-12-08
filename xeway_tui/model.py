@@ -313,7 +313,7 @@ class Wizard:
         self.preset_name = (preset or {}).get("name")
         self.f = {"ctx": 131072, "par": 2, "gpus": 1, "card": cards[0][0] if cards else None, "kv": None,
                   "layout": "one", "split_at": None, "helper_mib": getattr(X, "HELPER_MIB", 4000), "cards": None, "shared": False,
-                  "extra": "", "vision": "off", "video": dict(getattr(X, "VIDEO_DEFAULT", {})),
+                  "ple": None, "extra": "", "vision": "off", "video": dict(getattr(X, "VIDEO_DEFAULT", {})),
                   "images": None, "uncensored": True, "port": str(self.free_port()), "network": False,
                   "api_key": False, "key": "", "aliases": "", "save": True,
                   "name": self.preset_name or "", "start": True}
@@ -472,6 +472,7 @@ class Wizard:
         self.f["split_at"] = p.get("split_at") or lay["split_at"]
         self.f["helper_mib"] = p.get("helper_mib") or lay["helper_mib"] or getattr(X, "HELPER_MIB", 4000)
         self.f["shared"] = bool(p.get("shared", X.shared_on(cfg) if hasattr(X, "shared_on") else False))
+        self.f["ple"] = p.get("ple") or (X.ple_mode(cfg) if hasattr(X, "ple_mode") else None)
         have = [c for c, _ in self.cards]
         own = [c for c in (p.get("cards") or lay.get("cards") or []) if c in have]
         if self.f["layout"] != "one" and len(own) > 1:
@@ -654,6 +655,13 @@ class Wizard:
         """Whether the model's release has the shared pass (a layer split's setting)."""
         return self.m is not None and hasattr(self.X, "release_has") and self.X.release_has(self.m["cfg"], "shared-pass")
 
+    def ple_choices(self) -> list:
+        """Where the n-gram table is read from (disk, ram), for a model that has one; [] for the others."""
+        modes = list(getattr(self.X, "PLE_MODES", ()))
+        if self.m is not None:
+            return modes if hasattr(self.X, "ple_mode") and self.X.ple_mode(self.m["cfg"]) else []
+        return modes if (self.e or {}).get("ple") else []
+
     def kv_choices(self) -> list:
         """None keeps the config's (or the engine's) KV type."""
         if (self.e or {}).get("arch") not in ("qwen", "qwen35moe"):
@@ -743,6 +751,8 @@ class Wizard:
                     p["gpus"] = len(f["cards"])
         if f["kv"]:
             p["kv"] = f["kv"]
+        if self.ple_choices():
+            p["ple"] = f["ple"] or "disk"
         if self.e and self.e.get("vision"):
             p["vision"] = f["vision"]
             if f["vision"] == "video":

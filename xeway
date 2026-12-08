@@ -41,12 +41,16 @@
                            chats, prompts read slower, no image generation; from six chats the split is faster). On
                            four, six or eight cards tensor runs a pair on each two, behind one server (not yet run on
                            four cards). A card pair that cannot run it goes back to the layer split at the start
+    xeway set ID ple disk|ram
+                           where a Flash-Next or Qwen4 model's n-gram table is read from: disk (the default; the table
+                           never sits in RAM) or ram (read into RAM at the start, locked there when ulimit -l allows:
+                           prompts start ~2-9% sooner, decode the same; costs the table's size in RAM, ~11-27 GiB)
     xeway halves ID       the tensor layout's halves of model ID (its file cut in two and packed; once, about as much
                            disk again as the model)
     xeway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs KEY=VALUE[,KEY=VALUE]]...]
                            a benchmark of model ID on this machine's cards (TUI section 6, web page /bench through the
                            router): the model as it is, then once for each --vs (settings: layout, shared on|off, gpus,
-                           concurrency, context, kv, extra_args); the config is put back and what ran runs again at the
+                           concurrency, context, kv, ple disk|ram, extra_args); the config is put back and what ran runs again at the
                            end. Without run: the runs so far.  bench show RUN | stop | rm RUN | options ID | lan on|off
                            (lan on: the web page may start runs from the network; off: from this machine only)
     xeway presets         the presets (presets/NAME.json: a model and how it runs)
@@ -478,12 +482,13 @@ def _server_cards(sv: dict) -> list[str]:
 
 
 def server_ram(sv: dict) -> int:
-    """The RAM a server's processes hold and free when it stops: their own, and what the driver page-locks."""
+    """The RAM a server's processes hold and free when it stops: their own, what they lock (an n-gram table held in RAM:
+    file pages, not in RssAnon) and what the driver page-locks."""
     total = 0
     for pid in [sv["pid"]] + [p["pid"] for p in sv["procs"]]:
         try:
             for line in open(f"/proc/{pid}/status"):
-                if line.startswith("RssAnon:"):
+                if line.startswith(("RssAnon:", "VmLck:")):
                     total += int(line.split()[1]) * 1024
         except OSError:
             continue
@@ -716,7 +721,7 @@ def mem_available() -> int:
 
 def start_ram(cfg: dict, need: dict | None) -> float:
     """About how much RAM a one-card model takes once loaded, with its conversation cache full."""
-    extra = READER_RAM if cfg.get("vision") else 0
+    extra = (READER_RAM if cfg.get("vision") else 0) + ple_ram(cfg, need)
     if need is None:
         return 8 * GiB + extra
     ft = fit(need, {"cards": 1, "ram": 0, "ram_use": 0, "one_card": True, **_card_room()}, ctx_of(cfg), par_of(cfg))
@@ -1859,7 +1864,7 @@ def model_need(m: dict) -> dict | None:
     res = arg_of(m["cfg"], "--vram-reserve-mib")       # this layout's own (images), not the full layout's
     reserve = max(0, int(res) - 512) * 2 ** 20 if res and res.isdigit() else 0
     return {"family": e, "resident": max(0, total - ple), "download": total, "conv_cache": conv, "kv_token": kv,
-            "reserve": reserve,
+            "reserve": reserve, "ple": ple if arg_of(m["cfg"], "--ple-gguf") else 0,
             "conv_one": min(conv, ONE_CONV_MIB * 2 ** 20) if gpus_of(cfg) > 1 else conv}
 
 
@@ -3026,7 +3031,7 @@ def vision_words(mode: str, video: dict | None = None) -> str:
 # ---- presets: a model and how it runs, under a name (presets/NAME.json)
 PRESETS = USER_DATA / "presets"
 PRESET_KEYS = ("model", "context", "concurrency", "gpus", "card", "vision", "video", "port", "network", "aliases",
-               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "cards", "shared", "note")
+               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "cards", "shared", "ple", "note")
 
 
 def preset_name_ok(name: str) -> bool:
@@ -3060,7 +3065,7 @@ def preset_of(m: dict) -> dict:
             **({"cards": lay["cards"]} if lay["layout"] != "one" and lay.get("cards") else {}),
             **({"card": one_card_of(cfg)} if one_card_of(cfg) else {}), "vision": vision_mode(cfg), "video": video_opts(cfg), "port": (cfg.get("xeway") or {}).get("port", DEFAULT_PORT),
             "network": network_of(cfg), "aliases": list(cfg.get("aliases") or []),
-            **({"shared": True} if shared_on(cfg) else {})}
+            **({"shared": True} if shared_on(cfg) else {}), **({"ple": ple_mode(cfg)} if ple_mode(cfg) else {})}
 
 
 def save_preset(name: str, p: dict) -> Path:
@@ -3287,6 +3292,8 @@ def apply_settings(m: dict, p: dict, say=None) -> None:
         set_split_point(m, p["split_at"])
     if "shared" in p and bool(p["shared"]) != shared_on(json.loads(Path(m["path"]).read_text())):
         save_shared(m, bool(p["shared"]))
+    if p.get("ple") and p["ple"] != ple_mode(json.loads(Path(m["path"]).read_text())):
+        save_ple(m, p["ple"])
 
 
 # ---- layouts: how a model uses more than one card, as a setting (never a hand-made config of its own)
@@ -3796,6 +3803,58 @@ def save_shared(m: dict, on: bool) -> None:
     m["cfg"] = new
 
 
+# ---- the n-gram table (Flash-Next's and Qwen4's per-layer token table): where the engine reads its rows from
+# "disk": the engine's own choice (--ple-io auto: unbuffered SSD reads, or the file cache where those measure slow);
+# the table never sits in RAM.  "ram": --ple-io ram, the whole table read into RAM at the start and locked there when
+# RLIMIT_MEMLOCK allows it (else kept as file pages the system may take back).  Measured 2026-12-07 on Qwen4 Q4_K_XL,
+# tensor parallel (.out/ple-ab): the first token ~7% sooner at 2K prompts, ~2% at 6.6K, 4 prompts at once ~9% (locked);
+# decode the same.  It costs the table's size in RAM for each engine (a copy per card: one each).
+PLE_MODES = ("disk", "ram")
+PLE_WORDS = {"disk": "read from disk", "ram": "held in RAM"}
+
+
+def ple_mode(cfg: dict) -> str | None:
+    """Where a config's engine reads its n-gram table: "disk" or "ram"; None for a model without one."""
+    if not arg_of(cfg, "--ple-gguf"):
+        return None
+    return "ram" if arg_of(cfg, "--ple-io") == "ram" else "disk"
+
+
+def ple_engines(cfg: dict) -> int:
+    """How many engines (each its own copy of the table) a config runs: one per replica, else one."""
+    reps = cfg.get("replicas")
+    return len(reps) if isinstance(reps, list) and len(reps) > 1 else 1
+
+
+def ple_ram(cfg: dict, need: dict | None) -> int:
+    """The RAM the n-gram table takes when it is held there (0 when read from disk)."""
+    if ple_mode(cfg) != "ram":
+        return 0
+    size = (need or {}).get("ple") or 0
+    if not size:
+        try:
+            size = Path(arg_of(cfg, "--ple-gguf")).stat().st_size
+        except OSError:
+            size = 0
+    return int(size) * ple_engines(cfg)
+
+
+def save_ple(m: dict, mode: str) -> None:
+    """The n-gram table read from disk or held in RAM, in model `m`'s config (a running server keeps its own until it
+    starts again)."""
+    if mode not in PLE_MODES:
+        raise ValueError("the n-gram table is disk (read from the SSD) or ram (held in RAM)")
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    if not arg_of(cfg, "--ple-gguf"):
+        raise ValueError(f"{m['id']} has no n-gram table")
+    set_arg(cfg, "--ple-io", "ram" if mode == "ram" else None)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2))
+    tmp.replace(path)
+    m["cfg"] = cfg
+
+
 KV_TYPES = ("int8", "fp16", "q4_0", "k8v4")      # the engine's --kv choices
 
 
@@ -3971,7 +4030,8 @@ def preset_line(p: dict) -> str:
                else "") +
             f"vision {vision_words(p.get('vision') or 'off', p.get('video'))} {G_DOT} port {p.get('port', DEFAULT_PORT)}, "
             f"{'network' if p.get('network', True) else 'local'}"
-            + (f" {G_DOT} aliases {', '.join(p['aliases'])}" if p.get("aliases") else ""))
+            + (f" {G_DOT} aliases {', '.join(p['aliases'])}" if p.get("aliases") else "")
+            + (f" {G_DOT} n-gram table in RAM" if p.get("ple") == "ram" else ""))
 
 
 G_DOT = "·"
@@ -4609,12 +4669,12 @@ def main(argv: list[str]) -> int:
     if cmd == "set":
         if len(argv) < 5 or argv[3] not in ("port", "alias", "access", "context", "concurrency", "gpus", "card",
                                             "cards", "vision", "apikey", "images", "kv", "flags", "layout", "shared",
-                                            "release"):
+                                            "release", "ple"):
             print("usage: xeway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
                   "concurrency N | gpus N | card xeN | cards xe0,xe2[,..] | vision off|images|video | "
                   "apikey on|off | images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | "
                   "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]]|tensor|helper[:MiB] | shared on|off | "
-                  "release pin|follow")
+                  "release pin|follow | ple disk|ram")
             return 2
         m = next((m for m in models() if m["id"] == argv[2]), None)
         if m is None:
@@ -4669,6 +4729,12 @@ def main(argv: list[str]) -> int:
                 if val not in ("on", "off"):
                     raise ValueError("shared is on or off")
                 save_shared(m, val == "on")
+            elif what == "ple":
+                save_ple(m, val)
+                if val == "ram":
+                    gib = ple_ram(m["cfg"], model_need(m)) / GiB
+                    print(f"the n-gram table (~{gib:.1f} GiB) is read into RAM at the start; it is locked there when "
+                          "the locked-memory limit allows (ulimit -l unlimited; LimitMEMLOCK=infinity for a service)")
             elif what == "layout":
                 kind, _, num = val.partition(":")
                 if num and not num.replace(",", "").isdigit():
@@ -4701,7 +4767,8 @@ def main(argv: list[str]) -> int:
         cfg = next((x["cfg"] for x in models() if x["id"] == m["id"]), m["cfg"])
         print(f"{m['id']}: port {port_of(cfg)}, {'network (0.0.0.0)' if network_of(cfg) else 'this machine only (127.0.0.1)'}, "
               f"aliases {', '.join(cfg.get('aliases') or []) or 'none'}, context {fmt_ctx(ctx_of(cfg))}, "
-              f"concurrency {par_of(cfg)}, {gpus_words(gpus_of(cfg))} ({cards_words(cards_of(cfg))}), vision {vision_words(vision_mode(cfg), video_opts(cfg))}")
+              f"concurrency {par_of(cfg)}, {gpus_words(gpus_of(cfg))} ({cards_words(cards_of(cfg))}), vision {vision_words(vision_mode(cfg), video_opts(cfg))}"
+              + (f", n-gram table {PLE_WORDS[ple_mode(cfg)]}" if ple_mode(cfg) else ""))
         if running(m["id"]):
             print("it runs with its old settings: xeway start " + m["id"] + " restarts it")
         return 0

@@ -106,6 +106,9 @@ def fake_x(tmp: Path, port: int, running=True):
     X.ctx_of = lambda cfg: 131072
     X.arg_of = lambda cfg, f: None
     X.shared_on = lambda cfg: False
+    X.ple_mode = lambda cfg: None
+    X.PLE_MODES = ("disk", "ram")
+    X.PLE_WORDS = {"disk": "read from disk", "ram": "held in RAM"}
     return X
 
 

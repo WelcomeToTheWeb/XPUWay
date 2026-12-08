@@ -753,6 +753,9 @@ class App:
             wz.cycle("kv", wz.kv_choices(), d)
         elif key == "shared":
             f["shared"] = not f["shared"]
+        elif key == "ple":
+            f["ple"] = f["ple"] or "disk"
+            wz.cycle("ple", wz.ple_choices(), d)
         elif key == "split_at":
             n = wz.layers() or 64
             cur = int(f["split_at"]) if str(f["split_at"] or "").isdigit() else n // 2
