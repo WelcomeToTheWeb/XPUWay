@@ -1,4 +1,7 @@
-<p align="center"><img src="docs/images/xeway-logo.png" alt="XeWay logo" width="480"></p>
+<p align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/xeway-logo-transparent.png">
+  <img src="docs/images/xeway-logo.png" alt="XeWay logo" width="480">
+</picture></p>
 
 # XeWay
 

@@ -74,6 +74,10 @@
 .xw-brand__way{color:var(--st-accent-text)}
 /* the logo's chip before the wordmark (the same file as the tab's icon) */
 .xw-mark{width:22px;height:22px;margin-right:7px;vertical-align:-5px;border-radius:5px}
+/* About: the logo on its own navy (its wordmark fades to white, so a light page would lose the "AY") */
+.xw-hero{display:flex;justify-content:center;padding:var(--st-s-6) var(--st-s-4);margin-bottom:var(--st-s-4);
+  border-radius:var(--st-r-lg);background:radial-gradient(ellipse at 50% 0%,#0b5bd0 0%,#0a2a6b 40%,#020b26 85%)}
+.xw-hero img{max-width:100%;height:auto}
 .xw-ver{font:500 11px var(--st-font-mono);color:var(--st-ink-muted);margin-left:8px;padding:1px 6px;border:1px solid var(--st-line);
   border-radius:var(--st-r-sm);letter-spacing:0;vertical-align:middle;white-space:nowrap}
 
