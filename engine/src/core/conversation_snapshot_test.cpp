@@ -50,6 +50,11 @@ struct Fixture {
         p = static_cast<T*>(raw);
     }
     Fixture(int fmt, int mode) {
+        // the heads of the build's own geometry: the kernels (qsa_real_shapes, the ring's pages) are compiled for it,
+        // and a tensor-parallel half has one K/V head, not ModelGeometry's default two
+        g.n_head = strata::core::kCompiledGeometry.n_head;
+        g.n_head_kv = strata::core::kCompiledGeometry.n_head_kv;
+        g.head_dim = strata::core::kCompiledGeometry.head_dim;
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;

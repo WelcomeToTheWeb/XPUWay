@@ -1019,23 +1019,26 @@ def follow_release(m: dict, say=print) -> dict:
 
 
 def tensor_cache_refresh(m: dict, say=print) -> dict:
-    """A tensor-layout config whose conversation cache the layout turned off (--conversation-cache-mib 0: its release's
-    engine had none on tensor parallel), laid out again once its release has one ("tensor-cache" on its BUILDINFO's
-    features line), so the cache comes back without setting the layout again.  A cache that was off before the layout
-    (its restore record holds 0) stays off.  Returns `m`, reread when it changed."""
+    """A tensor-layout config whose conversation cache or its files the layout turned off (its release's engine had
+    none on tensor parallel), laid out again once its release has them ("tensor-cache", "tensor-save" on its
+    BUILDINFO's features line), so they come back without setting the layout again.  A cache that was off before the
+    layout (its restore record holds 0) stays off.  Returns `m`, reread when it changed."""
     cfg = m["cfg"]
-    if layout_of(cfg)["layout"] != "tensor" or arg_of(cfg, "--conversation-cache-mib") != "0" or \
-            not release_has(cfg, "tensor-cache"):
+    if layout_of(cfg)["layout"] != "tensor" or not release_has(cfg, "tensor-cache"):
         return m
-    rs = (cfg.get("xeway") or {}).get("layout_restore") or {}
-    if (rs.get("args") or {}).get("--conversation-cache-mib") == "0":
+    was = ((cfg.get("xeway") or {}).get("layout_restore") or {}).get("args") or {}
+    cache_back = arg_of(cfg, "--conversation-cache-mib") == "0" and was.get("--conversation-cache-mib") != "0"
+    save_back = release_has(cfg, "tensor-save") and not arg_of(cfg, "--conversation-save") and \
+        bool(was.get("--conversation-save"))
+    if not (cache_back or save_back):
         return m
     new = plain_ram_cfg({**m, "cfg": layout_cfg(cfg, "tensor", cards=layout_of(cfg)["cards"])})
     path = Path(m["path"])
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(new, indent=2))
     tmp.replace(path)
-    say(f"{m['id']}: its release keeps the conversation cache on tensor parallel: the cache is on again")
+    say(f"{m['id']}: its release keeps the conversation cache on tensor parallel: " +
+        ("the cache is on again" if cache_back else "its conversations are saved to disk again"))
     return {**m, "cfg": new}
 
 
@@ -3645,15 +3648,16 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         arg("--tp-pack", h["pack"][1])
         arg("--tp-native", h["native"][1])
         arg("--tp-device", second)
-        # what the engine does not take with it yet: the parked conversations on disk (--conversation-save), the
-        # image generator (it wants VRAM beside every resident expert), and the conversation cache itself where the
-        # release's engine has none on tensor parallel ("tensor-cache" missing from its BUILDINFO; tensor_cache_refresh
-        # lays such a config out again once its release has one); pictures and video stay (both cards read the
-        # picture rows) (the config's "parallel" stays: the slots run on both cards)
+        # what the engine does not take with it: the image generator (it wants VRAM beside every resident expert),
+        # and where the release's engine lacks them on tensor parallel the conversation cache ("tensor-cache" on its
+        # BUILDINFO's features line) and its files (--conversation-save: "tensor-save"); tensor_cache_refresh lays
+        # such a config out again once its release has them.  Pictures and video stay (both cards read the picture
+        # rows) (the config's "parallel" stays: the slots run on both cards)
         cache = release_has(cfg, "tensor-cache")
-        for flag in ("--conversation-save", "--conversation-save-mib", "--batch", "--batch-groups", "--layer-split",
-                     "--split-device") + (() if cache else ("--conversation-cache-slots",
-                                                            "--conversation-cache-min-tokens")):
+        save = cache and release_has(cfg, "tensor-save")
+        for flag in ("--batch", "--batch-groups", "--layer-split", "--split-device") + \
+                (() if cache else ("--conversation-cache-slots", "--conversation-cache-min-tokens")) + \
+                (() if save else ("--conversation-save", "--conversation-save-mib")):
             arg(flag, None)
         if not cache:
             arg("--conversation-cache-mib", "0")

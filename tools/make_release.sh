@@ -39,6 +39,9 @@ if [ -n "${TP_BUILD_DIR:-}" ]; then
     # the conversation cache on tensor parallel (xeway's tensor layout keeps it where this is listed)
     grep -qa "the conversation cache needs both halves of the draft layer" "$TP_BUILD_DIR/xestrata-engine" &&
         FEATURES_TP="$FEATURES_TP tensor-cache"
+    # and its files (--conversation-save)
+    grep -qa -- "--conversation-save needs the conversation cache" "$TP_BUILD_DIR/xestrata-engine" &&
+        FEATURES_TP="$FEATURES_TP tensor-save"
 fi
 
 # The libraries the programs load: oneDNN from the build, the SYCL runtime and its Level Zero adapters from the

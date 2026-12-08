@@ -315,10 +315,14 @@ class ManyCards(unittest.TestCase):
         self.assertEqual((rs["keys"], rs["flags_removed"]), ({"images": None}, []))
         self.assertIsNone(X.vision_unstash(cfg))
 
-    def tensor_cache_cfg(self, has_cache, cache_mib="4096"):
+    @staticmethod
+    def features(has_cache, has_save=False):
+        return {f for f, on in (("tensor-cache", has_cache), ("tensor-save", has_save)) if on}
+
+    def tensor_cache_cfg(self, has_cache, cache_mib="4096", has_save=False):
         miss, need, has = X.tp_missing, X.model_need, X.release_has
         X.tp_missing, X.model_need = (lambda cfg: []), (lambda m: {"resident": 20 * GiB})
-        X.release_has = lambda cfg, f: has_cache if f == "tensor-cache" else has(cfg, f)
+        X.release_has = lambda cfg, f: f in self.features(has_cache, has_save)
         try:
             base = base_cfg()
             base["args"] += ["--pack", "/p/pack", "--mtp", "/p/pack/mtp-rt", "--conversation-cache-mib", cache_mib,
@@ -344,11 +348,11 @@ class ManyCards(unittest.TestCase):
         self.assertEqual(X.arg_of(cfg, "--conversation-cache-mib"), "0")
         self.assertIsNone(X.arg_of(cfg, "--conversation-cache-slots"))
 
-    def tensor_refresh(self, cfg, has_cache=True):
+    def tensor_refresh(self, cfg, has_cache=True, has_save=False):
         import tempfile
         miss, need, has = X.tp_missing, X.model_need, X.release_has
         X.tp_missing, X.model_need = (lambda c: []), (lambda m: {"resident": 20 * GiB})
-        X.release_has = lambda c, f: has_cache if f == "tensor-cache" else has(c, f)
+        X.release_has = lambda c, f: f in self.features(has_cache, has_save)
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "x.json"
             path.write_text(json.dumps(cfg))
@@ -373,6 +377,22 @@ class ManyCards(unittest.TestCase):
         off = self.tensor_cache_cfg(False, cache_mib="0")
         now, _, said = self.tensor_refresh(off)
         self.assertEqual((X.arg_of(now, "--conversation-cache-mib"), said), ("0", []))
+
+    def test_tensor_keeps_its_saved_conversations(self):
+        cfg = self.tensor_cache_cfg(True, has_save=True)
+        self.assertEqual(X.arg_of(cfg, "--conversation-save"), "/s/conv-save-x-tensor")   # a folder of its own
+        self.assertEqual(X.arg_of(cfg, "--conversation-save-mib"), "8192")
+        self.assertEqual(X.arg_of(X.undo_layout(cfg), "--conversation-save"), "/s/conv-save-x")
+
+    def test_tensor_saves_come_back_with_the_release(self):
+        old = self.tensor_cache_cfg(True)                    # the cache, but a release without the files
+        self.assertIsNone(X.arg_of(old, "--conversation-save"))
+        now, disk, said = self.tensor_refresh(old, has_save=True)
+        self.assertEqual((X.arg_of(now, "--conversation-save"), X.arg_of(disk, "--conversation-save")),
+                         ("/s/conv-save-x-tensor", "/s/conv-save-x-tensor"))
+        self.assertEqual(len(said), 1)
+        same, _, said = self.tensor_refresh(now, has_save=True)   # nothing left to bring back
+        self.assertEqual((X.arg_of(same, "--conversation-save"), said), ("/s/conv-save-x-tensor", []))
 
     def test_tensor_takes_whole_pairs(self):
         X._intel_cards = lambda: [(A, "/sys/a"), (B, "/sys/b"), (C, "/sys/c")]

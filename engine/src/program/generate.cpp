@@ -5000,16 +5000,15 @@ int main(int argc, char** argv) {
                                  "--tp-mtp with --mtp), a native pack and no layer split\n");
             return 2;
         }
-        // not yet: the pipelined windows and the parked conversations on disk (--conversation-save).  The prompt
-        // cache's checkpoints hold GPU 1's running state as their one stage part, and a parked conversation holds
-        // both GPUs' sessions and draft halves (conversation_split_save with ConversationStage::own_draft).  An idle
-        // batch slot is not parked before its overwrite (park_slot: one session on one GPU), as on a layer split.
+        // not yet: the pipelined windows.  The prompt cache's checkpoints hold GPU 1's running state as their one
+        // stage part, and a parked conversation holds both GPUs' sessions and draft halves (conversation_split_save
+        // with ConversationStage::own_draft), in RAM, from an idle batch slot (park_slot) and on disk
+        // (--conversation-save: the files name the tensor-parallel layout).
         // --batch runs: every slot has a session on both GPUs and each batch window runs on both
         // (Verifier::run_slot_rows); with --batch-mtp each slot's drafter has its half on GPU 1 (tp_slot_mtp), in one
         // group (the serial windows, one proposal a slot)
-        if (o.pipeline_windows > 0 || !o.conversation_save.empty()) {
-            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout does not take --pipeline-windows or "
-                                 "--conversation-save yet\n");
+        if (o.pipeline_windows > 0) {
+            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout does not take --pipeline-windows yet\n");
             return 2;
         }
         if (o.batch > 0) o.batch_groups = 1;   // the pipelined slot groups: not yet
@@ -8973,7 +8972,10 @@ int main(int argc, char** argv) {
         // ---- --conversation-save: the parked conversations in a folder, read back after a restart.  A file is used
         // only by an engine with the same model files, engine version and settings its state depends on.
         strata::core::ConversationDisk disk;
-        if (!o.conversation_save.empty()) {
+        if (!o.conversation_save.empty() && tp_st && conv_stages.empty()) {   // (the cache turned itself off above)
+            std::fprintf(stderr, "xestrata serve: tensor parallel: --conversation-save needs the conversation cache: "
+                                 "off\n");
+        } else if (!o.conversation_save.empty()) {
             std::string fp = "engine=" STRATA_VERSION;
             auto identity = [&](const char* key, const std::string& path) {
                 fp += std::string("\n") + key + "=" + strata::core::conversation_file_identity(path);
@@ -8998,6 +9000,12 @@ int main(int argc, char** argv) {
             fp += "\nkv=" + o.kv + " rot=" + (rot ? rot : "") + " max_context=" + std::to_string(o.max_context) +
                   " mtp_window=" + std::to_string(o.mtp_window) + " turn_token=" + std::to_string(o.turn_token) +
                   " no_ple=" + std::to_string((int) o.no_ple) + " cvec=" + cvec_summary;
+            if (tp_st) {   // tensor parallel: both GPUs' halves, read only by the same pair of halves
+                fp += "\ntensor_parallel=2";
+                identity("tp_pack", o.tp_pack);
+                identity("tp_native", o.tp_native);
+                identity("tp_mtp", o.tp_mtp);
+            }
             if (multi_gpu) {   // a layer split's files hold each GPU's state: read only by the same split
                 fp += "\nsplit=";
                 for (const int64_t k : split_at) fp += std::to_string(k) + ",";
@@ -9010,7 +9018,7 @@ int main(int argc, char** argv) {
             dopt.max_age = std::chrono::hours(o.conversation_save_hours);
             dopt.checkpoints = (size_t) o.conversation_save_checkpoints;
             dopt.compress = o.conversation_save_compress;
-            dopt.stage_parts = multi_gpu ? stages.size() : 0;
+            dopt.stage_parts = multi_gpu ? stages.size() : tp_st ? 1 : 0;   // (tensor parallel: GPU 1's part)
             std::string de;
             if (disk.open(std::move(dopt), de))
                 std::fprintf(stderr, "xestrata serve: conversation save: %s holds %zu usable conversations (%zu MiB in "
@@ -9131,6 +9139,9 @@ int main(int argc, char** argv) {
             const strata::core::QsaState& draft;   ///< the draft layer's K/V saved with the image
             bool main;                               ///< the main session (its retained K/V, a layer split's stages)
             const char* what;                        ///< the log's words after the token count
+            /// tensor parallel's idle slot: both GPUs' slot sessions and draft halves (`session` and `draft` are
+            /// GPU 0's), saved as the main session's conv_stages are
+            const std::vector<strata::core::ConversationStage>* stages = nullptr;
         };
         // STRATA_PARK_ASYNC (upstream f73b3c86a): set by the request around its park - which of the main session's
         // checkpoints it drops right after (they move into the parked image instead of being copied)
@@ -9158,6 +9169,8 @@ int main(int argc, char** argv) {
                              (long long) retained_n);
             size_t estimate = 0;
             if (src.main ? !snapshot_bytes(view, estimate, err)
+                         : src.stages != nullptr
+                         ? !strata::core::conversation_split_bytes(view, *src.stages, g, src.draft, estimate, err)
                          : !strata::core::conversation_snapshot_bytes(view, src.session, g, src.draft, estimate, err)) {
                 std::fprintf(stderr, "xestrata serve: conversation cache: skip parking (%s)\n", err.c_str());
                 err.clear();   // a recoverable miss must not poison the batched draft prefill's error channel
@@ -9251,7 +9264,8 @@ int main(int argc, char** argv) {
                     }
                     src.checks.erase(src.checks.begin() + (std::ptrdiff_t) w, src.checks.end());
                 }
-                if (!src.main || conv_stages.empty()
+                if (src.stages != nullptr ? !strata::core::conversation_split_save(image, view, *src.stages, g, src.draft, err)
+                        : !src.main || conv_stages.empty()
                         ? !strata::core::conversation_snapshot_save(image, view, src.session, g, src.draft, err,
                                                                     std::move(reuse), &reused_bytes,
                                                                     moved.empty() ? nullptr : &moved)
@@ -10916,7 +10930,10 @@ int main(int argc, char** argv) {
         auto park_slot = [&](int b) {
             BSlot& sl = bs[(size_t) b];
             if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
-            if (!conv_stages.empty() || (size_t) b >= bslot_ss.size()) return;   // a slot is one session on one GPU
+            // a layer split's slot is spread over its GPUs' slot sessions: not parked; tensor parallel's is parked from
+            // both GPUs' slot sessions and draft halves (as the main session's conv_stages)
+            if ((!conv_stages.empty() && !tp_st) || (size_t) b >= bslot_ss.size()) return;
+            if (tp_st && ((size_t) b >= tp_st->bslots.size() || (batch_mtp && (size_t) b >= tp_slot_mtp.size()))) return;
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
@@ -10948,10 +10965,16 @@ int main(int argc, char** argv) {
             }
             static const std::vector<ImgKey> no_imgs;
             const std::string what = " from slot " + std::to_string(b);
+            std::vector<strata::core::ConversationStage> slot_stages;
+            if (tp_st) {
+                if (!batch_mtp) return;   // (use_mtp && !batch_mtp returned above; no drafter: no conversation cache)
+                slot_stages.push_back({bslot_ss[(size_t) b].get(), 0, &slot_mtp[(size_t) b]->kv_state()});
+                slot_stages.push_back({tp_st->bslots[(size_t) b].get(), tp_st->dev, &tp_slot_mtp[(size_t) b]->kv_state()});
+            }
             try {
                 if (park_source(ParkSource{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[(size_t) b],
                                            batch_mtp ? slot_mtp[(size_t) b]->kv_state() : mtp.kv_state(), false,
-                                           what.c_str()}, 0))
+                                           what.c_str(), slot_stages.empty() ? nullptr : &slot_stages}, 0))
                     return;
                 std::fprintf(stderr, "xestrata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
                              b, err.empty() ? "the snapshot failed" : err.c_str());
