@@ -44,7 +44,7 @@ The ones the distribution does not package, or packages too old, go into `.lint/
 python3 -m venv .lint/venv && .lint/venv/bin/pip install ruff reuse        # ruff 0.16, reuse 6.2
 npm install --prefix .lint stylelint stylelint-config-recommended         # stylelint 17
 mkdir -p .lint/bin && curl -sSL https://github.com/lycheeverse/lychee/releases/latest/download/lychee-x86_64-unknown-linux-gnu.tar.gz \
-    | tar -xz -C .lint/bin lychee                                          # lychee 0.24
+    | tar -xz -C .lint/bin --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee  # lychee 0.24
 ```
 
 `tools/lint/run.sh` uses the distribution's `reuse` when there is one and `.lint/venv/bin/reuse` otherwise.

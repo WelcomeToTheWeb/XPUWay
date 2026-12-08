@@ -10,7 +10,8 @@
 # contrib build that finds cudnn.h: tools/lint/cudnn-headers.sh puts the headers under $HOME and prints the
 # STRATA_CUDNN_ROOT to configure that build with, so the source is checked here instead of being skipped.
 set -u
-cd "$(git rev-parse --show-toplevel)" || exit 2
+# the engine's root (two folders up), also where it sits inside another repository (XeWay vendors it in engine/)
+cd "$(dirname "$0")/../.." || exit 2
 C=tools/lint
 BUILD=${XESTRATA_LINT_BUILD:-${STRATA_LINT_BUILD:-build/free}}
 CLANG_TIDY=$(find /opt/intel/oneapi/compiler -path '*/bin/compiler/clang-tidy' 2>/dev/null | sort -V | tail -1)
@@ -18,7 +19,7 @@ CLANG_TIDY=$(find /opt/intel/oneapi/compiler -path '*/bin/compiler/clang-tidy' 2
 if [ $# -gt 0 ]; then
   files=("$@")
 else
-  mapfile -t files < <( { git diff --name-only --diff-filter=d HEAD; git ls-files --others --exclude-standard; } | sort -u)
+  mapfile -t files < <( { git diff --name-only --relative --diff-filter=d HEAD; git ls-files --others --exclude-standard; } | sort -u)
 fi
 [ ${#files[@]} -gt 0 ] || { echo "nothing to lint"; exit 0; }
 all=("${files[@]}")
@@ -141,5 +142,5 @@ if [ ${#files[@]} -gt 0 ]; then
   python3 tools/license_class.py "${files[@]}" || status=1
 fi
 REUSE=$(command -v reuse || echo .lint/venv/bin/reuse)
-run reuse "$REUSE" lint --quiet
+run reuse "$REUSE" --root . lint --quiet   # --root: the engine, also inside another repository
 exit $status
