@@ -80,6 +80,7 @@ template<class Op, int W, int G = 4> struct RowsI8Of {
     int64_t K, gpr, nsg;
     int8_t* q;
     float* s;
+    float one = 1.f;   // a kernel argument, so the compiler cannot fold fma(x, one, y) back into x + y
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
         const auto r = static_cast<int64_t>(it.get_group_linear_id());
@@ -122,7 +123,12 @@ template<class Op, int W, int G = 4> struct RowsI8Of {
 #pragma unroll
                     for (int j = 0; j < V; ++j) {
                         if ((j & done) != 0 || (j & m) != 0) continue;
-                        sq[j] = m != 0 ? sq[j] + sq[j + m] : sq[j] + sycl::permute_group_by_xor(sg, sq[j], lane_mask(b));
+                        // across the lanes as fma(other's, one, own): the same bits as their sum, but not the
+                        // shuffle-and-add IGC's SubGroupReductionPattern replaces with its clustered reductions
+                        // (WaveClustered, WaveInterleave), which add in their own order - an order that differed
+                        // with W (the B70, 2026-12-08: rows_i8_width_parity's scales at W 1 and 4 against W 8)
+                        sq[j] = m != 0 ? sq[j] + sq[j + m]
+                                       : sycl::fma(sycl::permute_group_by_xor(sg, sq[j], lane_mask(b)), one, sq[j]);
                     }
                     done |= m;
                 }
