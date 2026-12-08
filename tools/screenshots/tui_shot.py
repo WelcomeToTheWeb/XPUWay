@@ -20,8 +20,8 @@ W, H = 132, 38
 BG, FG = (24, 26, 33), (214, 216, 222)
 COL = {"accent": (0, 135, 255), "head": (0, 135, 255), "key": (0, 135, 255), "sel_dim": (0, 135, 255),
        "mute": (138, 138, 138), "ok": (0, 215, 135), "warn": (255, 175, 0), "bad": (255, 95, 95),
-       "bar_bg": (68, 68, 68), "sel": (255, 255, 255)}
-BOLD = {"accent", "head", "key", "sel", "sel_dim", "bad"}
+       "bar_bg": (68, 68, 68), "sel": (255, 255, 255), "brand": (95, 95, 255)}
+BOLD = {"accent", "head", "key", "sel", "sel_dim", "bad", "brand"}
 F = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"; FB = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
 SIZE = 16
 font, fontb = ImageFont.truetype(F, SIZE), ImageFont.truetype(FB, SIZE)

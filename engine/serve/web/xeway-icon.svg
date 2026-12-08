@@ -1,11 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <!-- SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors -->
   <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22e5f0"/><stop offset=".55" stop-color="#8b93ff"/><stop offset="1" stop-color="#ff6ee7"/></linearGradient></defs>
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0d1236"/>
-  <g stroke="url(#g)" stroke-width="3" stroke-linecap="round" fill="none">
-    <path d="M14 22h-6M14 32h-6M14 42h-6M56 22h-6M56 32h-6M56 42h-6M22 14v-6M32 14v-6M42 14v-6M22 56v-6M32 56v-6M42 56v-6"/>
-    <rect x="14" y="14" width="36" height="36" rx="6"/>
+  <!-- XeWay's chip, as the logo draws it (docs/images/xeway-logo.png): indigo to blue on the logo's navy -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b3a8c"/><stop offset="1" stop-color="#020b26"/></linearGradient>
+    <linearGradient id="chip" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4338ff"/><stop offset=".5" stop-color="#5a6cf0"/><stop offset="1" stop-color="#6aa8f5"/></linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="url(#bg)"/>
+  <g stroke="url(#chip)" stroke-linecap="round" fill="none">
+    <path stroke-width="3.6" d="M25 15V8M32 15V8M39 15V8M25 49v7M32 49v7M39 49v7M15 25H8M15 32H8M15 39H8M49 25h7M49 32h7M49 39h7"/>
+    <rect stroke-width="4" x="15" y="15" width="34" height="34" rx="7"/>
+    <rect stroke-width="3.2" x="23.5" y="23.5" width="17" height="17" rx="4"/>
   </g>
-  <path d="M23 23l18 18M41 23L23 41" stroke="url(#g)" stroke-width="5" stroke-linecap="round"/>
 </svg>

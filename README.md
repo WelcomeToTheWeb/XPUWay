@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/images/xeway-logo.png" alt="XeWay logo" width="480"></p>
+
 # XeWay
 
 **Run large open-weight AI models on your own Intel Arc GPUs.** XeWay builds a fast inference engine for Intel

@@ -50,7 +50,7 @@ def draw(app, cv) -> None:
 
 def header(app, cv) -> None:
     g, lv = app.g, app.live_view
-    x = cv.put(0, 0, " XeWay ", "sel")
+    x = cv.put(0, 0, f" {g.chip}XeWay ", "sel")
     x = cv.put(0, x + 1, app.version, "mute")
     crumb = app.crumb()
     if crumb:
@@ -1232,10 +1232,18 @@ def help_overlay(app, cv) -> None:
     else:
         parts = [lines]
     w = min(cv.w - 4, 48 * cols + 4)
-    h = min(cv.h - 2, max(len(p_) for p_ in parts) + 4)
+    rows = max(len(p_) for p_ in parts)
+    # the logo's chip, the name and version above the keys: only where every key still fits beside it
+    top = len(g.logo) + 1 if g.logo and rows + 4 + len(g.logo) + 1 <= cv.h - 2 else 0
+    h = min(cv.h - 2, rows + 4 + top)
     y, x = (cv.h - h) // 2, (cv.w - w) // 2
     cv.box(y, x, h, w, "accent", "Keys")
+    for i, row in enumerate(g.logo if top else ()):
+        cv.put(y + 2 + i, x + 3, row, "brand")
+    if top:
+        cv.segs(y + 2, x + 10, [("XeWay ", "head"), (app.version, "mute")], w - 13)
+        cv.put(y + 3, x + 10, "Large open-weight AI models on your own Intel Arc GPUs", "text", w - 13)
     for c, part in enumerate(parts):
-        for i, segs in enumerate(part[:h - 4]):
-            cv.segs(y + 2 + i, x + 3 + c * 48, segs, 46)
+        for i, segs in enumerate(part[:h - 4 - top]):
+            cv.segs(y + 2 + top + i, x + 3 + c * 48, segs, 46)
     cv.segs(y + h - 1, x + 3, [(" Esc", "key"), (" closes ", "mute")], w - 6)
