@@ -6068,6 +6068,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             return false;
         }
         Prefill* pr = tp_peer_;
+        pr->embd_rows = embd_rows;   // a picture prompt: GPU 1 embeds the same rows (its residual stream is the same)
         const int dev1 = pr->impl_->device;
         tp_worker_->start([=](std::string& e) {
             const core::OnDevice on(dev1);   // GPU 1's, on the worker thread

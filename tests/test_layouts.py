@@ -289,6 +289,32 @@ class ManyCards(unittest.TestCase):
         self.assertEqual(X.gpus_of(cfg), 2)
         self.assertEqual(X.cards_of(cfg), [C, D])
 
+    def test_tensor_keeps_pictures_and_video(self):
+        miss, need = X.tp_missing, X.model_need
+        X.tp_missing, X.model_need = (lambda cfg: []), (lambda m: {"resident": 20 * GiB})
+        try:
+            base = dict(base_cfg(images=True), vision={"mmproj": "/m/mmproj.gguf", "video": {"enabled": True}})
+            base["args"] += ["--pack", "/p/pack", "--mtp", "/p/pack/mtp-rt"]
+            cfg = X.layout_cfg(base, "tensor", cards=[A, B])
+        finally:
+            X.tp_missing, X.model_need = miss, need
+        self.assertIn("--vision", cfg["args"])
+        self.assertEqual(X.vision_mode(cfg), "video")
+        self.assertNotIn("images", cfg)                      # the image generator stays off on tensor
+        back = X.undo_layout(cfg)
+        self.assertEqual((back["images"], X.vision_mode(back)), ({"quant": "Q8_0"}, "video"))
+
+    def test_tensor_of_older_xeway_gives_its_pictures_back(self):
+        # 1.1.2's tensor layout put the picture reader in its restore record: it is offered again and taken out of it
+        v = {"mmproj": "/m/mmproj.gguf"}
+        cfg = {"args": [], "xeway": {"layout_restore": {"keys": {"vision": v, "images": None},
+                                                        "flags_removed": ["--vision"]}}}
+        self.assertEqual(X.vision_section(cfg), v)
+        self.assertEqual(X.vision_unstash(cfg), v)
+        rs = cfg["xeway"]["layout_restore"]
+        self.assertEqual((rs["keys"], rs["flags_removed"]), ({"images": None}, []))
+        self.assertIsNone(X.vision_unstash(cfg))
+
     def test_tensor_takes_whole_pairs(self):
         X._intel_cards = lambda: [(A, "/sys/a"), (B, "/sys/b"), (C, "/sys/c")]
         cfg = self.tensor_cfg()                              # every card: the one pair there is

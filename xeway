@@ -38,9 +38,9 @@
     xeway set ID layout one|split[:N]|tensor|replicas|helper[:MiB]
                            how a Qwen4-35B-A3B model uses two cards: its layers split between them (the default), or
                            tensor parallel (both cards run every layer, each half of it: faster decode up to four
-                           chats, prompts read slower, no pictures; from six chats the split is faster). On four,
-                           six or eight cards tensor runs a pair on each two, behind one server (not yet run on four
-                           cards). A card pair that cannot run it goes back to the layer split at the start
+                           chats, prompts read slower, no image generation; from six chats the split is faster). On
+                           four, six or eight cards tensor runs a pair on each two, behind one server (not yet run on
+                           four cards). A card pair that cannot run it goes back to the layer split at the start
     xeway halves ID       the tensor layout's halves of model ID (its file cut in two and packed; once, about as much
                            disk again as the model)
     xeway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs KEY=VALUE[,KEY=VALUE]]...]
@@ -2916,7 +2916,23 @@ def vision_section(cfg: dict) -> dict | None:
     if isinstance(v, dict):
         return v
     v = (cfg.get("xeway") or {}).get("vision_off")
-    return v if isinstance(v, dict) else None
+    if isinstance(v, dict):
+        return v
+    v = (((cfg.get("xeway") or {}).get("layout_restore") or {}).get("keys") or {}).get("vision")
+    return v if isinstance(v, dict) else None   # a tensor layout of 1.1.2 and earlier kept it aside
+
+
+def vision_unstash(cfg: dict) -> dict | None:
+    """The picture reader an older tensor layout set aside in its restore record, taken out of it (so putting the
+    layout back does not bring it back over a choice made since)."""
+    rs = (cfg.get("xeway") or {}).get("layout_restore") or {}
+    v = (rs.get("keys") or {}).get("vision")
+    if not isinstance(v, dict):
+        return None
+    rs["keys"].pop("vision")
+    if "--vision" in rs.get("flags_removed", []):
+        rs["flags_removed"].remove("--vision")
+    return v
 
 
 def vision_mode(cfg: dict) -> str:
@@ -2979,7 +2995,9 @@ def save_vision(m: dict, mode: str, video: dict | None = None) -> None:
         while "--vision" in a:
             a.remove("--vision")
     else:
-        v = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else xp.pop("vision_off")
+        v = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else xp.pop("vision_off", None)
+        v = v if isinstance(v, dict) else vision_unstash(cfg)
+        vision_unstash(cfg)
         xp.pop("vision_off", None)
         cfg["vision"] = v
         if "--vision" not in a:
@@ -3284,11 +3302,11 @@ LAYOUT_WORDS = {"one": "one card", "split": "layer split", "tensor": "tensor par
 # "tensor": both cards run every layer, each half of every projection's width (its own half of the model's file and
 # pack, made once by tools/tp_shard.py and the pack step: xeway halves ID), the two partial sums added after each
 # mixer and FFN.  Faster decode for one chat (the 2026-12-07 measurement: +25% at 1-16K, prompts read slower than a
-# split's); the release's second engine (engine/xestrata-engine-tp2, built for the halved shape) runs it.  One chat at
-# a time, no conversation cache or pictures yet; a pair whose kernels cannot reach each other's exchange goes back to
-# the layer split at its start.  On four, six or eight cards the layout is a pair on each two: the same halves, one
-# engine a pair, the pairs as the server's replicas (each its own chats).  Not yet run on four cards (2026-12-07: built
-# and tested with one pair and mocked engines only).
+# split's); the release's second engine (engine/xestrata-engine-tp2, built for the halved shape) runs it.  Chats at
+# once run on both cards, pictures and video as on the split; no conversation cache or image generation yet.  A pair
+# whose kernels cannot reach each other's exchange goes back to the layer split at its start.  On four, six or eight
+# cards the layout is a pair on each two: the same halves, one engine a pair, the pairs as the server's replicas (each
+# its own chats).  Not yet run on four cards (2026-12-07: built and tested with one pair and mocked engines only).
 TP_ENGINE = "xestrata-engine-tp2"
 TP_ENV = {"STRATA_ADAPT_NOWAIT": "0", "STRATA_ADAPT_LAG": "0", "STRATA_PIPED_MTP": "1", "STRATA_PREFILL_MMQ": "1",
           "STRATA_PREFILL_GPU_GROUP": "2048", "STRATA_XMX_SPLITK": "1",
@@ -3595,8 +3613,9 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         arg("--tp-pack", h["pack"][1])
         arg("--tp-native", h["native"][1])
         arg("--tp-device", second)
-        # what the engine does not take with it yet: the conversation cache and its saves, pictures (the config's
-        # "parallel" stays: the slots run on both cards, without their drafts)
+        # what the engine does not take with it yet: the conversation cache and its saves, the image generator (it
+        # wants VRAM beside every resident expert); pictures and video stay (both cards read the picture rows)
+        # (the config's "parallel" stays: the slots run on both cards)
         for flag in ("--conversation-save", "--conversation-cache-slots", "--conversation-cache-min-tokens",
                      "--conversation-save-mib", "--batch", "--batch-groups", "--layer-split", "--split-device"):
             arg(flag, None)
@@ -3604,10 +3623,6 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         if "--no-prefill-borrow" not in cfg.get("args", []):
             rs.setdefault("flags_added", []).append("--no-prefill-borrow")
             cfg["args"].append("--no-prefill-borrow")
-        if "--vision" in cfg.get("args", []):
-            rs.setdefault("flags_removed", []).append("--vision")
-            cfg["args"].remove("--vision")
-        key("vision", None)
         key("images", None)
         key("gpu_pci", first)
         if len(pairs) == 1:

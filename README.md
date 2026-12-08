@@ -234,10 +234,10 @@ each later card (`split:16,32` for three cards; none shares the layers evenly).
 every projection, and add their results twice a layer (sent between the cards in bf16); each card scores its half
 of the vocabulary. Up to four chats decode faster than on the layer split (tok/s on two B70s: 1 chat about 210
 against 175, 2 chats 225 against 120-140, 4 chats 250 against 225); prompts read about half as fast (the cards' link
-carries the exchange) and pictures are off. Chats at once draft on both cards, but at six chats the split serves
-more (about 260 against 315 tok/s). On four, six or eight cards the tensor layout runs a pair on each two cards behind
-the model's one server, each pair its own chats (as vLLM's data parallel over tensor-parallel groups); this has not
-been run on four cards yet. The first switch cuts the
+carries the exchange); pictures and video work as on the split, image generation is off. Chats at once draft on both
+cards, but at six chats the split serves more (about 260 against 315 tok/s). On four, six or eight cards the tensor
+layout runs a pair on each two cards behind the model's one server, each pair its own chats (as vLLM's data parallel
+over tensor-parallel groups); this has not been run on four cards yet. The first switch cuts the
 model's file in two (`xeway halves ID`, about as much disk again). A start that fails on it goes back to the layer
 split. The router's **Settings** page (`http://HOST:32123/settings`) changes the layout, chats at once and context of
 each model from a browser, as the UI's setup does.

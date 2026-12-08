@@ -333,8 +333,10 @@ def server_detail(app, cv, y, x0, cw, sn, mets, bottom) -> int:
         y += 1
     if y <= bottom:
         cfg = (m or {}).get("cfg") or {}
-        img = bool(st.get("image_generation")) or bool(cfg.get("images"))
-        vis = st.get("vision")
+        # the server sends these as {"enabled": ..., "available": ...}: a dict is truthy even when it says no
+        ig, sv = st.get("image_generation"), st.get("vision")
+        img = (ig.get("enabled") is True) if isinstance(ig, dict) else (bool(ig) or bool(cfg.get("images")))
+        vis = (sv.get("available") is True) if isinstance(sv, dict) else bool(sv)
         parts = [(f"{g.ok if vis else g.dash} vision", "ok" if vis else "mute"),
                  (f"  {g.ok if img else g.dash} images", "ok" if img else "mute"),
                  (f"  {g.ok if cfg.get('api_key') else g.dash} API key", "ok" if cfg.get("api_key") else "mute"),
@@ -932,8 +934,8 @@ def wiz_rows(app, wz) -> list[dict]:
                                   "helper": "The model on the first card; the second keeps more of its experts (a "
                                             "helper cache, size on Parameters) and is free for image jobs.",
                                   "tensor": "Both cards run every layer, each half of it: up to four chats decode "
-                                            "faster than on the split, prompts read slower, no pictures; from six "
-                                            "chats the split is faster. On four cards or more, a pair on each two "
+                                            "faster than on the split, prompts read slower, no image generation; from "
+                                            "six chats the split is faster. On four cards or more, a pair on each two "
                                             "behind one server, each pair its own chats (not yet run on four cards). "
                                             "A card pair that cannot run it goes back to the split."}
                          .get(opt.get("layout"), "One card leaves the others free for another model.")})

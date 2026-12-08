@@ -12349,6 +12349,12 @@ int main(int argc, char** argv) {
                         strata::gpu::device_sync();
                         ok = ok && strata::gpu::copy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t));
                     }
+                    // tensor parallel: GPU 1's half of every attention ropes its heads from its own table too
+                    if (tp_st && tp_st->mrope != nullptr) {
+                        const strata::core::OnDevice on(tp_st->dev);
+                        strata::gpu::device_sync();
+                        ok = ok && strata::gpu::copy(tp_st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t));
+                    }
                     return ok;
                 };
                 if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
