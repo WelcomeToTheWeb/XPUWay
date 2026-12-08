@@ -90,6 +90,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -3275,7 +3276,7 @@ def remove_model(m: dict, with_files: bool, say=print, besides: set | frozenset 
     return True
 
 
-def apply_settings(m: dict, p: dict, say=None) -> None:
+def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
     """Write a preset's (or the setup's) settings into model `m`'s config: port, access, aliases, context,
     concurrency, cards, layout, pictures and video.  A preset from before the cards setting means the config's full
     layout.  The cards are checked first, so a refusal leaves the config as it was.  The tensor layout's halves are
@@ -3285,7 +3286,7 @@ def apply_settings(m: dict, p: dict, say=None) -> None:
     if any(TP_ENGINE in x for x in miss):                   # no halves help a release without the engine
         raise ValueError(next(x for x in miss if TP_ENGINE in x))
     if miss:
-        make_tp_halves(m, say or (lambda *a, **k: None))
+        make_tp_halves(m, say or (lambda *a, **k: None), progress)
     if p.get("layout"):
         if layout_style(m["cfg"]) == "split":          # Flash-Next's own split: the cards setting, then the points
             p = {**p, "gpus": 1 if p["layout"] == "one" else
@@ -3472,10 +3473,12 @@ def tp_missing(cfg: dict) -> list[str]:
     return out
 
 
-def make_tp_halves(m: dict, say=print) -> bool:
+def make_tp_halves(m: dict, say=print, progress=None) -> bool:
     """The tensor layout's halves of model `m` (tp_halves): the model's file cut in two (the release's
     tools/tp_shard.py), each half packed like the model (its family's pack options) and given its MTP draft layer.
-    Made once; what exists is kept.  About as much disk again as the model's own files."""
+    Made once; what exists is kept.  About as much disk again as the model's own files.  `progress` hears each step
+    and, while the file is cut, how much of it is written (the halves' bytes so far against the model's)."""
+    progress = progress or (lambda *a, **k: None)
     cfg = undo_layout(m["cfg"])
     e = family_of(m)
     if not e or e.get("geometry") != "qwen4_35b_a3b":
@@ -3491,20 +3494,31 @@ def make_tp_halves(m: dict, say=print) -> bool:
         if free < need * 1.05:
             raise ValueError(f"the halves need about {need / GiB:.0f} GiB on {native.parent}, {free / GiB:.0f} GiB is free")
         say(f"{m['id']}: cutting the model's file in two halves ({need / GiB:.0f} GiB, a few minutes)")
-        r = subprocess.run([py, "-I", str(rel / "tools/tp_shard.py"), str(native), str(native.parent)],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError("tp_shard: " + ((r.stderr or r.stdout).strip().splitlines() or ["failed"])[-1])
+        with tempfile.TemporaryFile("w+") as out:
+            sp = subprocess.Popen([py, "-I", str(rel / "tools/tp_shard.py"), str(native), str(native.parent)],
+                                  stdout=out, stderr=subprocess.STDOUT, text=True)
+            halves = [native.parent / f"tp2-r{c}" for c in (0, 1)]
+            while sp.poll() is None:            # the halves' files as they grow: tp_shard writes them one by one
+                done = sum(f.stat().st_size for d in halves if d.is_dir() for f in d.iterdir()
+                           if f.is_file() and not f.is_symlink())
+                progress(f"cutting the model in two halves: {done / GiB:.0f} of ~{need / GiB:.0f} GiB")
+                time.sleep(1)
+            out.seek(0)
+            text = out.read()
+        if sp.returncode != 0:
+            raise RuntimeError("tp_shard: " + (text.strip().splitlines() or ["failed"])[-1])
     for i in (0, 1):
         pk = Path(h["pack"][i])
         if not (pk / "native_experts.txt").is_file():
             say(f"{m['id']}: packing half {i}")
+            progress(f"packing half {i + 1} of 2 (minutes)")
             r = subprocess.run([py, str(rel / "tools/iq_pack.py"), "--gguf", h["native"][i], "--out", str(pk),
                                 *(e.get("pack_args") or [])], cwd=str(rel), capture_output=True, text=True)
             if r.returncode != 0:
                 raise RuntimeError(f"the pack of half {i}: " + ((r.stderr or r.stdout).strip().splitlines() or ["failed"])[-1])
         if h["mtp"][i] and not (Path(h["mtp"][i]) / "dense.txt").is_file():
             say(f"{m['id']}: the MTP draft layer of half {i}")
+            progress(f"the MTP draft layer of half {i + 1} of 2")
             if geometry_mtp(rel, h["native"][i], pk, say) is None:
                 raise RuntimeError(f"no MTP draft layer for half {i}")
     say(f"{m['id']}: the tensor layout's halves are ready")

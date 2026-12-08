@@ -849,7 +849,7 @@ class App:
                     return ("err", f"configs/{mid}.json was not written")
             progress("writing the settings")
             try:
-                X.apply_settings(m, {**settings, "model": m["id"]}, say=say)
+                X.apply_settings(m, {**settings, "model": m["id"]}, say=say, progress=progress)
             except (ValueError, OSError) as ex:
                 return ("err", f"settings not saved: {ex}")
             if images and not had:
@@ -957,7 +957,7 @@ class App:
         allow = [sv["pid"] for sv in plan["stop"]]
 
         def job(say, progress):
-            X.apply_settings(m, p, say=say)
+            X.apply_settings(m, p, say=say, progress=progress)
             progress(f"starting {self.name_of(m['id'])} (loading takes a few minutes)")
             return X.start(m, allow, say=say)
         self.confirm(f"Start the preset {p['name']}?", [X.preset_line(p), X.plan_words(plan)],
