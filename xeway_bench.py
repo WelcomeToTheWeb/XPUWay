@@ -697,11 +697,76 @@ class Api:
                 err = None
             except Exception as e:
                 tg, err = [], str(e)
+            u = X.update_of(m["id"]) if hasattr(X, "update_of") else None
             ms.append({"id": m["id"], "label": " · ".join(x for x in X.model_label(m, m["id"]) if x),
                        "running": m["id"] in on, "toggles": tg, "error": err,
-                       "note": "a benchmark is running on it" if busy == m["id"] else ""})
+                       "note": "a benchmark is running on it" if busy == m["id"] else "",
+                       "update": X.update_words(u) if u else "",
+                       "update_gb": round(sum(c.get("size") or 0 for c in u["changed"]) / 1e9, 1) if u else 0})
         ms.sort(key=lambda x: (not x["running"], x["label"]))
-        return {"models": ms}
+        ku = X.known_updates() if hasattr(X, "known_updates") else {}
+        with self._upd_lock:
+            job = dict(self._upd) if self._upd else None
+        return {"models": ms, "updates_checked": ku.get("checked"), "update_job": job}
+
+    # ---- the Hub's newer model files (xeway's check_updates / update_size), one job at a time
+    _upd: dict = {}
+    _upd_lock = threading.Lock()
+
+    def _upd_run(self, what: str, model: str | None, fn) -> None:
+        with self._upd_lock:
+            if self._upd.get("status") == "running":
+                raise ValueError(f"busy: {self._upd['what']}")
+            self._upd = {"what": what, "model": model, "status": "running", "progress": "", "started": time.time()}
+
+        def progress(msg):
+            with self._upd_lock:
+                self._upd["progress"] = str(msg).strip()[-160:]
+
+        def go():
+            try:
+                note = fn(progress)
+                status = "done"
+            except Exception as e:      # noqa: BLE001 - the page shows it
+                note, status = str(e), "failed"
+            with self._upd_lock:
+                self._upd.update(status=status, note=note, progress="", ended=time.time())
+            self._opts = (0.0, None)
+        threading.Thread(target=go, daemon=True).start()
+
+    def check_updates(self, say=print) -> dict:
+        """Asks the Hub whether the installed models' files have changed (in the background: a few seconds)."""
+        X = self.X
+
+        def fn(progress):
+            progress("asking the Hub")
+            rows = X.check_updates(say=say)
+            n = sum(1 for u in rows if u["state"] == "update")
+            return f"{n} model(s) have newer files on the Hub" if n else "every installed model is current"
+        self._upd_run("checking the Hub", None, fn)
+        return {"note": "checking the Hub for newer model files"}
+
+    def update(self, req: dict, say=print) -> dict:
+        """Brings model `req["model"]` up to the Hub's files (update_size) in the background; it must be stopped."""
+        X = self.X
+        m = next((x for x in X.models() if x["id"] == req.get("model") and not x.get("error")), None)
+        if m is None:
+            raise ValueError(f"no installed model {req.get('model')!r}")
+        if m["id"] in {sv["id"] for sv in X.servers()}:
+            raise ValueError(f"{m['id']} is running: stop it first (its update replaces the files it reads)")
+        if active():
+            raise ValueError("a benchmark is running: update after it")
+
+        def fn(progress):
+            et = X.size_of_config(m)
+            if et is None:
+                raise ValueError("the Hub did not answer")
+            ok = X.update_size(*et, say=say, progress=progress)
+            if not ok:
+                raise ValueError("the update did not finish (the router's log says why)")
+            return f"{m['id']} updated: start it to use the new files"
+        self._upd_run(f"updating {m['id']}", m["id"], fn)
+        return {"note": f"updating {m['id']}: downloading what changed, then making its packs again (minutes)"}
 
     def apply(self, req: dict, say=print) -> dict:
         """Write `req["settings"]` ({key: value} from settings()) into model `req["model"]`'s config; with

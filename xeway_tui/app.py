@@ -179,7 +179,8 @@ class App:
         if s == "models":
             return [("↑↓", "move"), ("←→", "column"), ("Enter", "set up"), ("i", "install"), ("r", "refresh")]
         if s == "installed":
-            return nav + [("Enter", "start"), ("s", "stop"), ("e", "settings"), ("p", "preset"), ("x", "remove")]
+            return nav + [("Enter", "start"), ("s", "stop"), ("e", "settings"), ("p", "preset"), ("u", "update"),
+                          ("c", "check Hub"), ("x", "remove")]
         if s == "bench":
             b = self.bench
             if b["row"] == self.BENCH_VALUES:
@@ -352,6 +353,52 @@ class App:
                            "preset {} saved")
         elif ch == "x":
             self.ask_remove(m, gr["layouts"])
+        elif ch == "c" and hasattr(self.X, "check_updates"):
+            self.jobs.run("checking the Hub for newer model files",
+                          lambda say, progress: self.X.check_updates(say=say),
+                          lambda rows: self.jobs.note(
+                              "the Hub: " + (", ".join(f"{self.name_of(u.get('config') or u['id'])} has an update"
+                                                       for u in rows or [] if u["state"] == "update")
+                                             or "every installed model is current"),
+                              "warn" if any(u["state"] == "update" for u in rows or []) else "ok"))
+        elif ch == "u" and hasattr(self.X, "update_size"):
+            self.ask_update(m, gr, sv)
+
+    def ask_update(self, m, gr, sv) -> None:
+        """u on Installed: download again what the Hub changed for this model and make its packs again (update_size)."""
+        X = self.X
+        label = X.model_label(m)[0]
+        u = next((X.update_of(i) for i in sorted(gr["ids"] | {m["id"]}) if X.update_of(i)), None)
+        if u is None:
+            self.jobs.say(f"{label}: no update known - c checks the Hub")
+            return
+        if sv is not None:
+            self.jobs.say(f"! {label} is running: stop it first (s), then u")
+            return
+        mb = sum(c.get("size") or 0 for c in u["changed"]) / 1e9
+
+        def job(say, progress):
+            et = X.size_of_config(m)
+            if et is None:
+                return ("err", f"{label}: the Hub did not answer")
+            try:
+                ok = X.update_size(*et, say=say, progress=progress)
+            except ValueError as ex:
+                return ("err", str(ex))
+            return ("ok", ok)
+
+        def then(res):
+            if res and res[0] == "err":
+                self.jobs.say("! " + res[1])
+            elif res:
+                self.jobs.note(f"{label} updated - start it again to use the new files" if res[1] else
+                               f"{label}: the update did not finish (see the Log)", "ok" if res[1] else "warn")
+
+        self.confirm(f"Update {label}?",
+                     [X.update_words(u), f"Downloads about {mb:.0f} GB, then makes its pack (and tensor halves) again.",
+                      "The old files are moved aside, not deleted; its conversation saves too."],
+                     [("go", "Update", "warn")],
+                     lambda: self.jobs.run(f"updating {label}", job, then))
 
     def key_models(self, k, ch) -> None:
         groups = self.cat.groups()

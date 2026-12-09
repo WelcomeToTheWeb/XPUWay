@@ -255,6 +255,21 @@ def make_handler(table: Table, fetch_models, bench=None):
                         return self._json(400, {"error": "a JSON object, please"})
                     log(f"{self.client_address[0]} changes the settings of {req.get('model')}: {req.get('settings')}")
                     return self._json(200, bench.apply(req, say=lambda m: log(f"settings: {m}")))
+                if self.command == "POST" and path in ("/api/settings/update", "/api/settings/check-updates"):
+                    if not ok:
+                        return self._json(403, {"error": why})
+                    ctype = self.headers.get("Content-Type") or ""
+                    if not self.headers.get("X-XeWay-Settings") or "json" not in ctype:
+                        return self._json(400, {"error": "an update needs JSON and the X-XeWay-Settings header"})
+                    req = json.loads(body or b"{}")
+                    if not isinstance(req, dict):
+                        return self._json(400, {"error": "a JSON object, please"})
+                    say = lambda m: log(f"updates: {m}")   # noqa: E731
+                    if path.endswith("check-updates"):
+                        log(f"{self.client_address[0]} checks the Hub for newer model files")
+                        return self._json(200, bench.check_updates(say=say))
+                    log(f"{self.client_address[0]} updates {req.get('model')} to the Hub's files")
+                    return self._json(200, bench.update(req, say=say))
                 return self._json(404, {"error": f"no {self.command} {path}"})
             except ValueError as e:
                 return self._json(400, {"error": str(e)})

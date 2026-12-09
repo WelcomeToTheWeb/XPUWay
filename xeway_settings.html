@@ -63,6 +63,9 @@ button.quiet.bad{color:var(--bad);border-color:var(--bad)}
 .badge.running{color:var(--accent-text);border-color:var(--accent)}
 .badge.done{color:var(--ok);border-color:var(--ok)}
 .badge.failed,.badge.stopped{color:var(--warn);border-color:var(--warn)}
+.badge.update{color:var(--warn);border-color:var(--warn)}
+.hub{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.hub .what{font-size:14px}
 .progress{height:6px;background:var(--surface-2);border-radius:3px;overflow:hidden;margin:10px 0}
 .progress>div{height:100%;background:var(--accent);transition:width .4s}
 table{border-collapse:collapse;width:100%;margin-top:10px;font-variant-numeric:tabular-nums;font-size:14px}
@@ -93,6 +96,8 @@ td.bar{width:28%;text-align:left}
       takes at once, its context and KV cache. A running model takes a change when it starts again: <em>Save and
       restart</em> does that now.</p>
     <div id="why" class="err" hidden></div>
+    <div class="hub"><button class="quiet" id="check">Check the Hub for newer model files</button>
+      <span class="note" id="hubnote"></span></div>
   </section>
   <section class="card" id="models"><p class="empty">Reading the models ...</p></section>
 </main>
@@ -119,6 +124,11 @@ function render() {
   const why = $("why");
   why.hidden = OPTS.may_change;
   why.textContent = OPTS.why_not || "";
+  const job = OPTS.update_job, busy = job && job.status === "running";
+  $("check").disabled = !OPTS.may_change || busy;
+  $("hubnote").textContent = busy ? `${job.what}${job.progress ? ": " + job.progress : " ..."}`
+    : job && job.note ? `${job.status === "failed" ? "failed: " : ""}${job.note}`
+    : OPTS.updates_checked ? `last checked ${new Date(OPTS.updates_checked * 1000).toLocaleString()}` : "not checked yet";
   if (!OPTS.models.length) { $("models").innerHTML = '<p class="empty">No models are installed yet (xeway, n).</p>'; return; }
   $("models").innerHTML = OPTS.models.map((m) => {
     const ch = picked[m.id] || {};
@@ -130,7 +140,10 @@ function render() {
     }).join("");
     const dirty = Object.keys(ch).length > 0;
     return `<div class="run"><div class="run-head"><span class="title">${esc(m.label || m.id)}</span>
-        <span class="meta mono">${esc(m.id)}</span>${m.running ? '<span class="badge running">running</span>' : ""}</div>
+        <span class="meta mono">${esc(m.id)}</span>${m.running ? '<span class="badge running">running</span>' : ""}${m.update ? '<span class="badge update">update</span>' : ""}</div>
+      ${m.update ? `<div class="hub"><span class="what">${esc(m.update)} · about ${esc(m.update_gb)} GB</span>
+        <button class="quiet" data-update="${esc(m.id)}" ${OPTS.may_change && !m.running && !busy ? "" : "disabled"}
+          title="${m.running ? "stop it first" : "the old files are moved aside, not deleted"}">Update</button></div>` : ""}
       ${m.error ? `<div class="err">${esc(m.error)}</div>` : `<div class="form" style="margin-top:12px">${rows}</div>`}
       <div class="actions"><button class="primary" data-save="${esc(m.id)}" ${dirty && OPTS.may_change ? "" : "disabled"}>${m.running ? "Save and restart" : "Save"}</button>
         ${m.running ? `<button class="quiet" data-save-only="${esc(m.id)}" ${dirty && OPTS.may_change ? "" : "disabled"}>Save for the next start</button>` : ""}
@@ -144,6 +157,17 @@ document.addEventListener("click", async (e) => {
     const v = JSON.parse(b.dataset.v), ch = picked[m.id] = picked[m.id] || {};
     if (JSON.stringify(v) === JSON.stringify(t.current)) delete ch[t.key]; else ch[t.key] = v;
     render();
+    return;
+  }
+  const u = e.target.closest("button[data-update]");
+  if (u || e.target.id === "check") {
+    const id = u && u.dataset.update;
+    if (u && !confirm(`Update ${id}? It downloads what the Hub changed and makes its packs again; the old files are moved aside.`)) return;
+    try {
+      const d = await api(u ? "/api/settings/update" : "/api/settings/check-updates", u ? {model: id} : {});
+      $("hubnote").textContent = d.note || "";
+      OPTS = await api("/api/settings"); render();
+    } catch (err) { $("hubnote").textContent = err.message; }
     return;
   }
   const s = e.target.closest("button[data-save],button[data-save-only]");
@@ -169,7 +193,9 @@ async function load() {
   catch (err) { $("models").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 load();
-setInterval(async () => { if (!Object.keys(picked).length) await load(); }, 15000);
+setInterval(async () => {   // every 15 s, every 2 s while an update or a check runs
+  if (!Object.keys(picked).length && (Date.now() % 15000 < 2000 || (OPTS && OPTS.update_job && OPTS.update_job.status === "running"))) await load();
+}, 2000);
 </script>
 </body>
 </html>

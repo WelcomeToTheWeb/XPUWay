@@ -69,6 +69,12 @@
                            fits here
     xeway get FAMILY SIZE download one (resumable, sha256-checked), prepare it (its pack where the family needs one,
                            its tokenizer, its vision encoder and drafter) and write its config
+    xeway updates [--hash] whether the Hub has changed the files of each installed model since they were downloaded
+                           (by sha256, so a changed file of the same size shows too); --hash hashes the files
+                           downloaded before XeWay kept their sha256 (once; about a minute each 40 GB)
+    xeway update ID [--yes] download again what the Hub changed for model ID (the old files are moved aside) and make
+                           again what was made from it: its pack and MTP draft layer, the tensor layout's halves;
+                           its conversation saves are moved aside.  The model must be stopped; settings are kept
 
 A model is configs/ID.json: the server's config, whose "exe" names the release it runs (release/NAME/engine/strata:
 that release's venv, serve/ and libraries are used), plus an "xeway" block of its own: "description", and
@@ -1396,6 +1402,8 @@ def status_lines(snaps: list[dict] | None = None, with_xpus: bool = True) -> lis
             ram = mach.get("ram") if isinstance(mach.get("ram"), dict) else ram
     if ram:                                     # the host's, the same from every server
         out.append(f"ram: {ram.get('used_gib')}/{ram.get('total_gib')} GiB")
+    for u in (s for s in known_updates().get("sizes") or [] if s.get("state") == "update"):   # the last check's
+        out.append(f"update: {update_words(u)} - xeway update {u.get('config') or u['id']}")
     if with_xpus:
         source, cards = xpus(stages_of(snaps))
         out += [xpu_line(c) for c in cards] + [f"(XPUs from {source})"]
@@ -1793,10 +1801,10 @@ def hf_files(repo: str, refresh: bool = False) -> list[dict]:
     return files
 
 
-def hf_url(repo: str, path: str) -> str:
-    """A file's download URL on the Hub (the main branch; curl -L follows the redirect to the CDN)."""
+def hf_url(repo: str, path: str, revision: str | None = None) -> str:
+    """A file's download URL on the Hub (`revision`, else the main branch; curl -L follows the redirect to the CDN)."""
     import urllib.parse
-    return f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(path, safe='/')}"
+    return f"https://huggingface.co/{repo}/resolve/{revision or 'main'}/{urllib.parse.quote(path, safe='/')}"
 
 
 def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
@@ -2369,6 +2377,293 @@ def fetch_plan(e: dict, t: dict) -> dict:
     return {"link": link, "get": get, "bytes": sum(x["size"] for x in get) - have}
 
 
+# ---- model updates on the Hub: what a download was, and whether the Hub has changed it since
+# A model folder keeps xeway-source.json: the repository, the revision it came from, and each file's sha256 with the
+# size and time it had when that sha256 was taken (a file changed since is hashed again).  The Hub's file list gives the
+# sha256 the files have now, so a changed file shows even when its size is the same (Unsloth's Qwen4 Q8_0 shard 1 of
+# 2026-12-07: the MTP layer rewritten, every byte count kept).  What was checked last is kept in the state folder, so
+# status, the terminal UI and the web page show it without asking the Hub.
+SOURCE_FILE = "xeway-source.json"
+UPDATES_FILE = STATE / "updates.json"
+
+
+def hf_revision(repo: str) -> str | None:
+    """The commit the repository's main branch is at now (None: the Hub did not answer)."""
+    try:
+        req = urllib.request.Request(f"https://huggingface.co/api/models/{repo}", headers={"User-Agent": "xeway"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read()).get("sha")
+    except (OSError, ValueError):
+        return None
+
+
+def hf_last_commits(repo: str, paths: list[str]) -> dict:
+    """The last commit (date, title) that changed each of `paths`, from the Hub's expanded file lists (one call a
+    folder).  Missing entries: the Hub did not say."""
+    import urllib.parse
+    out: dict = {}
+    for d in sorted({p.rsplit("/", 1)[0] if "/" in p else "" for p in paths}):
+        try:
+            url = f"https://huggingface.co/api/models/{repo}/tree/main/{urllib.parse.quote(d, safe='/')}?expand=true"
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "xeway"}), timeout=30) as r:
+                rows = json.loads(r.read())
+        except (OSError, ValueError):
+            continue
+        for f in rows if isinstance(rows, list) else []:
+            lc = f.get("lastCommit") or {}
+            if f.get("path") in paths:
+                out[f["path"]] = {"date": lc.get("date") or "", "title": lc.get("title") or ""}
+    return out
+
+
+def source_read(folder: Path) -> dict:
+    """A model folder's download record ({} when it has none)."""
+    try:
+        rec = json.loads((Path(folder) / SOURCE_FILE).read_text())
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def source_write(folder: Path, rec: dict) -> None:
+    path = Path(folder) / SOURCE_FILE
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(rec, indent=1, sort_keys=True))
+    tmp.replace(path)
+
+
+def source_note(folder: Path, name: str, sha256: str, repo: str | None = None, revision: str | None = None) -> None:
+    """Records that file `name` in `folder` has `sha256` now (its size and time with it)."""
+    f = Path(folder) / name
+    rec = source_read(folder)
+    if repo:
+        rec["repo"] = repo
+    if revision:
+        rec["revision"] = revision
+    st = f.stat()
+    rec.setdefault("files", {})[name] = {"sha256": sha256, "size": st.st_size, "mtime": int(st.st_mtime)}
+    source_write(folder, rec)
+
+
+def local_sha256(f: Path, hash_now: bool = False) -> str | None:
+    """File `f`'s sha256 from its folder's record when the file is as recorded (size and time), else hashed when
+    `hash_now` (and recorded), else None."""
+    f = Path(f)
+    if not f.is_file():
+        return None
+    st = f.stat()
+    e = (source_read(f.parent).get("files") or {}).get(f.name) or {}
+    if e.get("sha256") and e.get("size") == st.st_size and e.get("mtime") == int(st.st_mtime):
+        return e["sha256"]
+    if not hash_now:
+        return None
+    sha = sha256_of(f)
+    source_note(f.parent, f.name, sha)
+    return sha
+
+
+def hub_files_of(e: dict, t: dict) -> list[dict]:
+    """Every file of size `t` that comes from the Hub, as the Hub lists it now: repo, path, the local file, bytes and
+    sha256 (the shards, the files beside the model, the vision encoder, the drafter when it is here)."""
+    out = [{"repo": e["repo"], "path": x["path"], "dst": t["dir"] / x["name"], "size": x["size"],
+            "sha256": x["sha256"]} for x in t["files"]]
+    out += [{"repo": p[0], "path": p[1], "dst": p[4], "size": p[2], "sha256": p[3]} for p in t["parts"]]
+    want = []
+    if e.get("mmproj"):
+        want.append((e["mmproj"]["repo"], e["mmproj"]["path"], t["dir"] / Path(e["mmproj"]["path"]).name))
+    if t.get("drafter") and t["drafter"].is_file():
+        want.append((e["repo"], f"{t['sub']}/{t['drafter'].name}", t["drafter"]))
+    for repo, path, dst in want:
+        rec = next((f for f in hf_files(repo) if f["path"] == path), None)
+        if rec:
+            out.append({"repo": repo, "path": path, "dst": dst,
+                        "size": int(((rec.get("lfs") or {}).get("size")) or rec.get("size") or 0),
+                        "sha256": (rec.get("lfs") or {}).get("oid")})
+    return out
+
+
+def _iso_time(s: str) -> float | None:
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return None
+
+
+def check_size(e: dict, t: dict, hash_now: bool = False) -> dict:
+    """Whether installed size `t` matches the Hub: "current", "update" (files the Hub has changed: `changed`, with the
+    commit that changed each), or "unknown" (files whose sha256 is not known here: `unknown`).  A file with no sha256
+    recorded is judged by time first: the Hub's last change to it before the file was written here means the download
+    came after it (current: the Hub's sha256 is recorded for it, by date), a change after it means the Hub has changed
+    it since (an update, which update_size hashes before it acts).  hash_now hashes instead (a minute or so a 40 GB file)."""
+    changed, unknown, undated = [], [], []
+    for x in hub_files_of(e, t):
+        if not x["dst"].is_file() or not x["sha256"]:
+            continue
+        mine = local_sha256(x["dst"], hash_now)
+        if mine is None:
+            undated.append(x)
+        elif mine != x["sha256"]:
+            changed.append({"name": x["dst"].name, "repo": x["repo"], "path": x["path"], "size": x["size"],
+                            "hub": x["sha256"], "local": mine})
+    for repo in sorted({x["repo"] for x in undated}):
+        mine = [x for x in undated if x["repo"] == repo]
+        lc = hf_last_commits(repo, [x["path"] for x in mine])
+        for x in mine:
+            when = _iso_time((lc.get(x["path"]) or {}).get("date") or "")
+            wrote = x["dst"].stat().st_mtime
+            if when is None:
+                unknown.append(x["dst"].name)
+            elif when < wrote:
+                source_note(x["dst"].parent, x["dst"].name, x["sha256"])   # (by date: the Hub's own)
+                rec = source_read(x["dst"].parent)
+                rec["files"][x["dst"].name]["by"] = "date"
+                source_write(x["dst"].parent, rec)
+            else:
+                changed.append({"name": x["dst"].name, "repo": x["repo"], "path": x["path"], "size": x["size"],
+                                "hub": x["sha256"], "local": None, "by": "date"})
+    if changed:
+        by_repo: dict = {}
+        for c in changed:
+            by_repo.setdefault(c["repo"], []).append(c["path"])
+        for repo, paths in by_repo.items():
+            lc = hf_last_commits(repo, paths)
+            for c in changed:
+                if c["repo"] == repo:
+                    c.update(lc.get(c["path"]) or {})
+    state = "update" if changed else "unknown" if unknown else "current"
+    return {"family": e["family"], "label": t["label"], "id": t["id"], "config": t["config"], "dir": str(t["dir"]),
+            "state": state, "changed": changed, "unknown": unknown}
+
+
+def check_updates(hash_now: bool = False, say=print) -> list[dict]:
+    """Every installed size against the Hub (check_size), kept in the state folder for status and the UIs."""
+    out = []
+    for e in CATALOG:
+        if not e.get("repo"):
+            continue
+        try:
+            sizes = [t for t in hf_sizes(e, refresh=True) if t["installed"]]
+        except (OSError, ValueError) as ex:
+            if any(not m.get("error") and family_of(m) is e for m in models()):
+                say(f"{e['family']}: cannot list {e['repo']} ({ex})")
+            continue
+        for t in sizes:
+            if hash_now and any(local_sha256(x["dst"]) is None for x in hub_files_of(e, t) if x["dst"].is_file()):
+                say(f"{e['family']} {t['label']}: hashing its files once (a minute or so each 40 GB)")
+            out.append(check_size(e, t, hash_now))
+    _updates_write({"checked": int(time.time()), "sizes": out})
+    return out
+
+
+def _updates_write(d: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = UPDATES_FILE.with_name(UPDATES_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(d, indent=1))
+    tmp.replace(UPDATES_FILE)
+
+
+def _updates_put(entry: dict) -> None:
+    """One size's entry of the last check replaced (the others as they were)."""
+    d = known_updates() or {"checked": int(time.time()), "sizes": []}
+    d["sizes"] = [s for s in d.get("sizes") or [] if s.get("id") != entry["id"]] + [entry]
+    _updates_write(d)
+
+
+def known_updates() -> dict:
+    """The last check_updates: {"checked": time, "sizes": [...]} ({} when none ran).  No network."""
+    try:
+        d = json.loads(UPDATES_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_of(config_id: str) -> dict | None:
+    """The last check's entry for the size a config runs, when the Hub has changed it."""
+    return next((s for s in known_updates().get("sizes") or []
+                 if s.get("config") == config_id and s.get("state") == "update"), None)
+
+
+def update_words(u: dict) -> str:
+    """One line for an update: what changed on the Hub, and when."""
+    names = ", ".join(c["name"] for c in u["changed"][:3]) + (" ..." if len(u["changed"]) > 3 else "")
+    when = max((c.get("date") or "" for c in u["changed"]), default="")[:10]
+    title = next((c.get("title") for c in u["changed"] if c.get("title")), "")
+    return (f"{u['family']} {u['label']}: the Hub has a newer {names}" + (f" ({when}" if when else "") +
+            (f", \"{title}\"" if title else "") + (")" if when else ""))
+
+
+def size_of_config(m: dict) -> tuple[dict, dict] | None:
+    """The catalog variant and Hub size whose files config `m` runs (None: not a Hub model, or the Hub did not answer)."""
+    if not m or m.get("error"):
+        return None
+    e = family_of(m)
+    folder = Path(arg_of(undo_layout(m["cfg"]), "--native") or "/").parent
+    try:
+        t = next((x for x in hf_sizes(e, refresh=True) if x["dir"] == folder), None) if e and e.get("repo") else None
+    except (OSError, ValueError):
+        return None
+    return (e, t) if t else None
+
+
+def update_size(e: dict, t: dict, say=print, progress=None) -> bool:
+    """Brings installed size `t` up to the Hub: the files the Hub changed are downloaded again (the old ones moved aside
+    into the model folder's .aside-<time>), and what was made from them is made again - the pack and its MTP draft layer,
+    the tensor layout's halves where they were made - while the conversation saves of its configs, written by the old
+    files, are moved aside.  Configs keep their settings.  A running model is not touched: stop it first."""
+    progress = progress or (lambda *a, **k: None)
+    chk = check_size(e, t, hash_now=True)
+    if chk["state"] != "update":
+        say(f"{t['label']}: the same files as the Hub's" if chk["state"] == "current"
+            else f"{t['label']}: cannot tell ({', '.join(chk['unknown'])} not hashed)")
+        return chk["state"] == "current"
+    users = [m for m in models() if not m.get("error") and
+             Path(arg_of(undo_layout(m["cfg"]), "--native") or "/").parent == t["dir"]]
+    busy = [m["id"] for m in users if running(m["id"])]
+    if busy:
+        raise ValueError(f"{', '.join(busy)} runs these files: stop it first (xeway stop ID)")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    aside = t["dir"] / f".aside-{stamp}"
+    aside.mkdir(parents=True)
+    say(f"{t['label']}: {len(chk['changed'])} file(s) changed on the Hub; the old ones go to {aside}")
+    for c in chk["changed"]:
+        (t["dir"] / c["name"]).rename(aside / c["name"])
+    packs_aside = PACKS_DIR / f".aside-{stamp}"
+    def put_aside(p: Path, into: Path) -> None:
+        if p.exists():
+            into.mkdir(parents=True, exist_ok=True)
+            p.rename(into / p.name)
+            say(f"moved aside: {p} (made from the old files)")
+    if t["pack"] is not None:
+        put_aside(Path(t["pack"]), packs_aside)
+    halves_for = []
+    for m in users:
+        cfg = undo_layout(m["cfg"])
+        h = tp_halves(cfg) if (e.get("geometry") == "qwen4_35b_a3b") else None
+        if h and any(Path(x).exists() for x in h["native"]):
+            for x in h["native"]:
+                put_aside(Path(x).parent, aside)
+            for x in h["pack"]:
+                put_aside(Path(x), packs_aside)
+            halves_for.append(m)
+        for d in STATE.glob(f"conv-save-{m['id']}*"):
+            if d.is_dir() and ".aside" not in d.name:
+                d.rename(d.with_name(f"{d.name}.aside-{stamp}"))
+                say(f"moved aside: {d} (conversations computed with the old files)")
+    progress(f"downloading what changed in {t['label']}")
+    t = next((x for x in hf_sizes(e, refresh=True) if x["label"] == t["label"]), t)
+    if fetch(e, t, say=say, progress=progress) is None:   # (an existing config is kept: fetch returns its id)
+        say(f"{t['label']}: the download or the pack did not finish (the old files are in {aside})")
+        return False
+    for m in halves_for:
+        make_tp_halves(next((x for x in models() if x["id"] == m["id"]), m), say=say, progress=progress)
+    _updates_put(check_size(e, t))
+    say(f"{t['label']}: up to date with the Hub" + (f"; restart {', '.join(m['id'] for m in users)} to use it"
+                                                   if users else ""))
+    return True
+
+
 def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
     """Download size `t` of variant `e` (resumable, every file checked against the Hub's sha256): its shards, the files
     that go beside it (a .strata model's tokenizer.json and chat template, a QSA indexer), its vision encoder and its
@@ -2388,11 +2683,14 @@ def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
             how = "symlinked"
         say(f"{name}: the same file as {src.parent.name}'s - {how}")
     procs = []
+    # every file of the family's repository from the one commit main is at now (a repository changed during the
+    # download cannot mix old and new shards), recorded with each file's sha256 (xeway-source.json: update checks)
+    rev = hf_revision(e["repo"]) if plan["get"] else None
     for x in plan["get"]:
         part = x["dst"].with_name(x["dst"].name + ".part")
         procs.append((x, part, subprocess.Popen(
             ["curl", "-fL", "-sS", "-C", "-", "--retry", "20", "--retry-delay", "5", "--retry-all-errors",
-             "-A", "xeway", "-o", str(part), hf_url(x["repo"], x["path"])],
+             "-A", "xeway", "-o", str(part), hf_url(x["repo"], x["path"], rev if x["repo"] == e["repo"] else None)],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)))
     FETCH_PROCS[:] = [pr for _x, _p, pr in procs]
     total = sum(x["size"] for x in plan["get"])
@@ -2415,11 +2713,15 @@ def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
         if x["size"] and part.stat().st_size != x["size"]:
             say(f"{x['name']}: {part.stat().st_size} bytes downloaded, the Hub says {x['size']} - fetch it again")
             return None
-        if x["sha256"] and sha256_of(part) != x["sha256"]:
+        got = sha256_of(part) if x["sha256"] else None
+        if x["sha256"] and got != x["sha256"]:
             part.rename(part.with_suffix(".bad"))
             say(f"{x['name']}: the sha256 does not match the Hub's - kept as .bad, not used")
             return None
         part.rename(x["dst"])
+        if got:
+            source_note(x["dst"].parent, x["dst"].name, got, x["repo"] if x["repo"] == e["repo"] else None,
+                        rev if x["repo"] == e["repo"] else None)
     say(f"{t['label']}: {len(t['files'])} file(s) in {t['dir']}" +
         (f", {len(plan['get'])} downloaded" if plan["get"] else ""))
 
@@ -4740,6 +5042,48 @@ def main(argv: list[str]) -> int:
         print("\nxeway sizes FAMILY lists the sizes it offers here; the terminal UI's setup fetches, packs and "
               "configures one")
         return 0
+    if cmd == "updates":
+        rows = check_updates(hash_now="--hash" in argv)
+        if not rows:
+            print("no installed model from the Hub to check")
+        for u in rows:
+            name = u.get("config") or u["id"]
+            if u["state"] == "update":
+                print(f"{name}: UPDATE - {update_words(u)}\n  xeway update {name}")
+            elif u["state"] == "unknown":
+                print(f"{name}: unknown - the Hub does not date {len(u['unknown'])} file(s) "
+                      f"({', '.join(u['unknown'][:2])}{' ...' if len(u['unknown']) > 2 else ''}): xeway updates --hash")
+            else:
+                print(f"{name}: current")
+        return 0
+    if cmd == "update":
+        if len(argv) < 3:
+            print("usage: xeway update ID [--yes]   (xeway updates lists what the Hub has changed)")
+            return 2
+        et = size_of_config(next((x for x in models() if x["id"] == argv[2]), None))
+        if et is None:
+            print(f"no installed Hub model {argv[2]} (or the Hub did not answer): xeway list names them")
+            return 1
+        e, t = et
+        u = check_size(e, t, hash_now=True)
+        if u["state"] != "update":
+            print(f"{argv[2]}: " + ("the same files as the Hub's" if u["state"] == "current" else "cannot tell"))
+            return 0
+        print(update_words(u))
+        if "--yes" not in argv:
+            if not sys.stdin.isatty():
+                print("not updating without a yes: run it in a terminal or add --yes")
+                return 1
+            if input("update? [y/N] ").strip().lower() != "y":
+                return 1
+        try:
+            ok = update_size(e, t, progress=lambda s: print("\r" + s[:110].ljust(110), end="", flush=True))
+        except ValueError as ex:
+            print(ex)
+            return 1
+        print()
+        notify(f"{argv[2]}: " + ("updated" if ok else "the update did not finish"), ok)
+        return 0 if ok else 1
     if cmd == "get":
         if len(argv) < 4:
             print("usage: xeway get FAMILY SIZE   (xeway sizes lists them)")

@@ -634,7 +634,9 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
             rows.append([(f"{g.no} ", "bad"), (m["id"], "text"), ("  cannot be read", "bad")])
             continue
         on = bool(gr["ids"] & running_ids)
-        rows.append([(f"{g.on if on else g.off} ", "ok" if on else "mute"), (label_of(app, m)[0], "text")])
+        upd = hasattr(X, "update_of") and any(X.update_of(i) for i in gr["ids"] | {m["id"]})
+        rows.append([(f"{g.on if on else g.off} ", "ok" if on else "mute"), (label_of(app, m)[0], "text")] +
+                    ([("  update", "warn")] if upd else []))
     app.installed_i = max(0, min(app.installed_i, len(rows) - 1))
     heading(cv, top, x0, cw, "Installed", f"{len(groups)}")
     split = top + 1 + max(3, min(len(rows), (bottom - top) // 2))
@@ -670,6 +672,21 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
     names = [p["name"] for p in lv["presets"] if not p.get("error") and p.get("model") in gr["ids"]]
     kv(cv, y + 4, x0, cw, "Presets", [(", ".join(names), "text")] if names else
        [("none yet  ", "mute"), ("p", "key"), (" saves these settings as one", "mute")])
+    if hasattr(X, "known_updates"):             # the last check of the Hub (xeway updates; c checks again)
+        ku = X.known_updates()
+        u = next((X.update_of(i) for i in sorted(gr["ids"] | {m["id"]}) if X.update_of(i)), None)
+        mine = next((s for s in ku.get("sizes") or [] if s.get("config") in gr["ids"] | {m["id"]}), None)
+        ago = f" {X.fmt_dur(time.time() - ku['checked'])} ago" if ku.get("checked") else ""
+        if u:
+            line = [(f"{g.warn} newer files on the Hub: ", "warn"), (X.update_words(u).split(": ", 1)[-1], "text"),
+                    ("  ", "mute"), ("u", "key"), (" updates", "mute")]
+        elif mine and mine.get("state") == "current":
+            line = [(f"{g.ok} the same files as the Hub's (checked{ago})  ", "ok"), ("c", "key"),
+                    (" checks again", "mute")]
+        else:
+            line = [("not checked" if not ku else "cannot tell", "mute"), ("  ", "mute"), ("c", "key"),
+                    (" checks the Hub", "mute")]
+        kv(cv, y + 5, x0, cw, "Hub", line)
 
 
 # ------------------------------------------------------------------------------------------------------ Log
@@ -1205,7 +1222,7 @@ HELP = [
     ("Models", [("←→", "families › models › quants"), ("Enter", "set it up (the wizard)"),
                 ("i", "install the quant"), ("r", "ask Hugging Face again")]),
     ("Installed", [("Enter", "start"), ("s", "stop"), ("e", "change settings"), ("p", "save as preset"),
-                   ("x", "remove")]),
+                   ("u", "update to the Hub's newer files"), ("c", "check the Hub"), ("x", "remove")]),
     ("Bench", [("←→", "change a field"), ("Space", "pick a value to compare"), ("Enter", "start"),
                ("s", "stop the run"), ("x", "remove a result")]),
     ("Setup", [("↑↓", "move"), ("←→", "change a value"), ("Enter", "choose / type / do"), ("Esc", "a step back")]),
