@@ -20,13 +20,25 @@ inline const char* env_get(const char* name) noexcept {
     return std::getenv(key + 2);   // STRATA_<name>
 }
 
-/// A speed switch's three values: "auto" (unset, empty or `auto`) -> -1, the switch decides at run time; "0" -> 0,
-/// forced off; anything else -> 1, forced on.  A switch whose value is a number itself (a cycle count) reads the
-/// string and does not use this.
+/// Whether `v` is `word` (lower case), letters compared without case.
+inline bool env_word(const char* v, const char* word) noexcept {
+    for (; *word != '\0'; ++v, ++word) {
+        const char c = (*v >= 'A' && *v <= 'Z') ? (char) (*v - 'A' + 'a') : *v;
+        if (c != *word) return false;
+    }
+    return *v == '\0';
+}
+
+/// A speed switch's three values: "auto" (unset, empty or `auto`) -> -1, the switch decides at run time; "0", `off`,
+/// `false` or `no` -> 0, forced off; anything else (`1`, `on`...) -> 1, forced on.  A switch whose value is a number
+/// itself (a cycle count) reads the string and does not use this.
 inline int env_auto(const char* name) noexcept {
     const char* v = env_get(name);
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) return -1;
-    return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
+    if (v == nullptr || v[0] == '\0' || env_word(v, "auto")) return -1;
+    if (env_word(v, "off") || env_word(v, "false") || env_word(v, "no")) return 0;
+    char* end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    return end != v && x == 0 ? 0 : 1;   // a number: 0 off, any other on; a word: on
 }
 
 }  // namespace strata
