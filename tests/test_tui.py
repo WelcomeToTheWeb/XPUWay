@@ -422,7 +422,7 @@ class Wizard(Fixture):
     def test_full_walk_new_model(self):
         self.keys("n")
         self.assertIsNotNone(self.app.wizard)
-        self.assertIn("Step 1 of 9", self.screen())
+        self.assertIn("Step 1 of 10", self.screen())
         self.walk_to("quant")
         self.keys("DOWN", "ENTER")                              # Q8_0, not here yet
         self.assertEqual(self.app.wizard.name, "cards")
@@ -446,6 +446,41 @@ class Wizard(Fixture):
         self.wait_jobs()
         self.assertEqual(self.X.calls[:3], ["fetch", "apply_settings", "save_preset"])
         self.assertIn("start", self.X.calls)
+
+    def test_engine_options_step(self):
+        opts = [{"key": "prefill", "flag": "--prefill", "title": "Prompt chunk size", "accuracy": "bits",
+                 "values": ["auto", "2048", "4096"], "current": "4096", "about": "How many prompt tokens a pass."},
+                {"key": "aux_cpus", "flag": "--aux-cpus", "title": "Helper threads' cores", "accuracy": "exact",
+                 "values": [None, "auto"], "current": None, "about": "Threads only."}]
+        self.X.engine_options = lambda cfg: [dict(o) for o in opts]
+        self.X.option_flags = lambda: {"--prefill", "--aux-cpus"}
+        self.X.option_words = lambda o, v: "engine default" if v is None else str(v)
+        self.X.ACCURACY = {"exact": ("same answers", "Speed only."), "bits": ("same quality", "Last bits."),
+                           "lossy": ("less accurate", "Trades accuracy.")}
+        self.app.open_wizard(model=self.app.live_view["models"][0])
+        wz = self.app.wizard
+        self.walk_to("options")
+        rows = V.wiz_rows(self.app, wz)
+        r = next(x for x in rows if x["key"] == ("opt", "prefill"))
+        self.assertIn("same quality", r["value"])
+        self.assertEqual(next(x for x in rows if x["key"] == ("opt", "aux_cpus"))["style"], "ok")
+        wz.idx = rows.index(r)
+        self.keys("RIGHT")                                  # 4096 -> auto (round the list)
+        self.assertEqual(wz.f["options"]["prefill"], "auto")
+        out = self.screen()
+        self.assertIn("Engine options", out)
+        self.assertIn("Prompt chunk size *", out)
+        self.assertEqual(wz.summary("options"), "1 changed")
+        self.assertEqual(wz.settings()["options"], {"prefill": "auto", "aux_cpus": None})
+        wz.f["extra"] = "--prefill 1024"
+        self.assertIn("Engine options step", wz.check())
+
+    def test_engine_options_skipped_for_a_new_model(self):
+        self.X.engine_options = lambda cfg: []
+        self.keys("n")
+        self.walk_to("quant")
+        self.keys("DOWN", "ENTER")                              # Q8_0, not here yet
+        self.assertIn("once it is installed", self.app.wizard.skipped("options"))
 
     def test_ngram_table_row(self):
         self.X.ple_mode = lambda cfg: "disk"

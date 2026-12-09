@@ -290,8 +290,9 @@ def installed_state(t: dict) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------------------------------- wizard
-STEPS = ["family", "model", "quant", "cards", "params", "vision", "images", "access", "finish"]
+STEPS = ["family", "model", "quant", "cards", "params", "options", "vision", "images", "access", "finish"]
 STEP_TITLE = {"family": "Family", "model": "Model", "quant": "Quant", "cards": "Cards", "params": "Parameters",
+              "options": "Engine options",
               "vision": "Vision", "images": "Image gen", "access": "Access", "finish": "Finish"}
 
 
@@ -311,12 +312,14 @@ class Wizard:
         self.t: dict | None = None
         self.m: dict | None = model if model and not model.get("error") else None
         self.preset_name = (preset or {}).get("name")
-        self.f = {"ctx": 131072, "par": 2, "gpus": 1, "card": cards[0][0] if cards else None, "kv": None,
-                  "layout": "one", "split_at": None, "helper_mib": getattr(X, "HELPER_MIB", 4000), "cards": None, "shared": False,
-                  "ple": None, "extra": "", "vision": "off", "video": dict(getattr(X, "VIDEO_DEFAULT", {})),
-                  "images": None, "uncensored": True, "port": str(self.free_port()), "network": False,
-                  "api_key": False, "key": "", "aliases": "", "save": True,
-                  "name": self.preset_name or "", "start": True}
+        self.f: dict = {"ctx": 131072, "par": 2, "gpus": 1, "card": cards[0][0] if cards else None, "kv": None,
+                        "layout": "one", "split_at": None, "helper_mib": getattr(X, "HELPER_MIB", 4000), "cards": None,
+                        "shared": False,
+                        "ple": None, "extra": "", "options": {},
+                        "vision": "off", "video": dict(getattr(X, "VIDEO_DEFAULT", {})),
+                        "images": None, "uncensored": True, "port": str(self.free_port()), "network": False,
+                        "api_key": False, "key": "", "aliases": "", "save": True,
+                        "name": self.preset_name or "", "start": True}
         self.had_images = False
         if self.m is not None:
             self.take_model(self.m, preset)
@@ -341,7 +344,18 @@ class Wizard:
         if step == "images":
             why = self.X.images_supported(self.m["cfg"] if self.m else None, e)
             return why
+        if step == "options":
+            if not hasattr(self.X, "engine_options"):
+                return "this XeWay has no engine options"
+            if self.m is None:
+                return "set once it is installed (Installed, e): they depend on its engine"
+            if not self.options():
+                return "its engine has none to set here"
         return ""
+
+    def options(self) -> list[dict]:
+        """The engine options this model is offered (ENGINE_OPTIONS that apply to its config)."""
+        return self.X.engine_options(self.m["cfg"]) if self.m is not None and hasattr(self.X, "engine_options") else []
 
     def summary(self, step: str) -> str:
         """The choice a done step shows in the checklist."""
@@ -359,6 +373,9 @@ class Wizard:
             return X.card_name(f["card"]) if f["gpus"] == 1 and f["card"] else f"{f['gpus']} cards"
         if step == "params":
             return f"{X.fmt_ctx(f['ctx'])} x {f['par']}"
+        if step == "options":
+            n = sum(1 for o in self.options() if f["options"].get(o["key"], o["current"]) != o["current"])
+            return f"{n} changed" if n else "as they are"
         if step == "vision":
             return f["vision"]
         if step == "images":
@@ -467,6 +484,8 @@ class Wizard:
             "extra": (cfg.get("xeway") or {}).get("extra_args", ""),
             "images": (cfg.get("images") or {}).get("quant") or ("Q8_0" if cfg.get("images") else None)})
         self.had_images = bool(cfg.get("images"))
+        cur = {o["key"]: o["current"] for o in (X.engine_options(cfg) if hasattr(X, "engine_options") else [])}
+        self.f["options"] = {**cur, **{k: v for k, v in (p.get("options") or {}).items() if k in cur}}
         lay = X.layout_of(cfg) if hasattr(X, "layout_of") else {"layout": "one", "split_at": None, "helper_mib": None}
         self.f["layout"] = p.get("layout") or lay["layout"]
         self.f["split_at"] = p.get("split_at") or lay["split_at"]
@@ -724,6 +743,9 @@ class Wizard:
             for tok in f["extra"].split():
                 if not tok.startswith("--") and tok == f["extra"].split()[0]:
                     return f"custom flags start with --: {tok!r}"
+            clash = sorted(set(f["extra"].split()) & (X.option_flags() if hasattr(X, "option_flags") else set()))
+            if clash and self.options():
+                return f"custom flags {', '.join(clash)}: set them on the Engine options step instead"
         return ""
 
     def settings(self, for_preset: bool = False) -> dict:
@@ -736,6 +758,8 @@ class Wizard:
              "aliases": [a.strip() for a in f["aliases"].split(",") if a.strip()],
              "api_key": bool(f["api_key"]) if for_preset else (f["key"] if f["api_key"] else False),
              "extra_args": f["extra"].strip()}
+        if f["options"] and self.options():
+            p["options"] = dict(f["options"])
         if self.layouts() != ["one"] or f["layout"] != "one":
             p["layout"] = f["layout"]
             if f["layout"] == "split" and f["split_at"]:

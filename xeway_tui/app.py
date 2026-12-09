@@ -792,6 +792,13 @@ class App:
 
     def wiz_change(self, wz, r, d) -> None:
         f, X, key = wz.f, self.X, r["key"]
+        if isinstance(key, tuple) and key[0] == "opt":
+            o = next((x for x in wz.options() if x["key"] == key[1]), None)
+            if o is not None:
+                vals = o["values"]
+                cur = f["options"].get(o["key"], o["current"])
+                f["options"][o["key"]] = vals[((vals.index(cur) if cur in vals else 0) + d) % len(vals)]
+            return
         if key == "ctx":
             wz.cycle("ctx", wz.contexts(), d)
         elif key == "par":

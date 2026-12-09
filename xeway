@@ -3369,7 +3369,8 @@ def vision_words(mode: str, video: dict | None = None) -> str:
 # ---- presets: a model and how it runs, under a name (presets/NAME.json)
 PRESETS = USER_DATA / "presets"
 PRESET_KEYS = ("model", "context", "concurrency", "gpus", "card", "vision", "video", "port", "network", "aliases",
-               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "cards", "shared", "ple", "note")
+               "api_key", "kv", "extra_args", "layout", "split_at", "helper_mib", "cards", "shared", "ple", "options",
+               "note")
 
 
 def preset_name_ok(name: str) -> bool:
@@ -3403,7 +3404,8 @@ def preset_of(m: dict) -> dict:
             **({"cards": lay["cards"]} if lay["layout"] != "one" and lay.get("cards") else {}),
             **({"card": one_card_of(cfg)} if one_card_of(cfg) else {}), "vision": vision_mode(cfg), "video": video_opts(cfg), "port": (cfg.get("xeway") or {}).get("port", DEFAULT_PORT),
             "network": network_of(cfg), "aliases": list(cfg.get("aliases") or []),
-            **({"shared": True} if shared_on(cfg) else {}), **({"ple": ple_mode(cfg)} if ple_mode(cfg) else {})}
+            **({"shared": True} if shared_on(cfg) else {}), **({"ple": ple_mode(cfg)} if ple_mode(cfg) else {}),
+            **({"options": {o["key"]: o["current"] for o in engine_options(cfg)}} if engine_options(cfg) else {})}
 
 
 def save_preset(name: str, p: dict) -> Path:
@@ -3624,8 +3626,13 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
                       cards=cards if gpus > 1 else None, split_at=p.get("split_at") if gpus > 1 else None)
     if p.get("vision") and (p["vision"] != vision_mode(m["cfg"]) or p["vision"] == "video"):
         save_vision(m, p["vision"], p.get("video"))
+    clash = sorted(set((p.get("extra_args") or "").split()) & option_flags()) if p.get("options") else []
+    if clash:
+        raise ValueError(f"custom flags {', '.join(clash)}: set them on the Engine options step instead")
     if any(k in p for k in ("api_key", "kv", "extra_args")):
         save_extras(m, api_key=p.get("api_key"), kv=p.get("kv"), extra=p.get("extra_args"))
+    if p.get("options"):
+        save_options(m, p["options"])
     if p.get("layout") == "split" and p.get("split_at") and layout_style(m["cfg"]) == "split" and gpus > 1:
         set_split_point(m, p["split_at"])
     if "shared" in p and bool(p["shared"]) != shared_on(json.loads(Path(m["path"]).read_text())):
@@ -4293,6 +4300,134 @@ def save_ple(m: dict, mode: str) -> None:
 
 
 KV_TYPES = ("int8", "fp16", "q4_0", "k8v4")      # the engine's --kv choices
+# what each KV type costs in accuracy (the setup's KV cache row; the labels are ACCURACY's)
+KV_ACCURACY = {"fp16": "exact", "int8": "lossy", "q4_0": "lossy", "k8v4": "lossy"}
+KV_LABEL = {"fp16": "same answers", "int8": "very slightly less accurate", "q4_0": "less accurate",
+            "k8v4": "less accurate"}
+KV_WORDS = {"fp16": "the reference: the attention cache as the model computes it, twice int8's memory",
+            "int8": "very slightly less accurate (8-bit codes with a scale for each 64 values), half fp16's memory",
+            "q4_0": "less accurate (4 bits after a rotation), half int8's memory: more context",
+            "k8v4": "less accurate (8-bit keys keep the attention scores, 4-bit values), between int8 and q4_0"}
+
+# ---- engine options: the engine's own switches worth a choice, for the setup's Engine options step (a feature, not
+# hand-written flags).  Each says what it costs in accuracy: "exact" the answers do not change; "bits" no accuracy is
+# traded, but the sums are grouped another way, so a reply can differ in its last bits (at a near tie, now and then
+# another word); "lossy" less accurate, for speed or memory.  An option is offered where it applies: "needs" (mtp: the
+# config drafts; native: it reads prompts batched; mmap: the RAM expert mode; batch: more than one chat) and, for a
+# flag, where the release's engine lists it.  None among the values is the engine's own default (the flag left out).
+ACCURACY = {"exact": ("same answers", "Speed only: the answers do not change."),
+            "bits": ("same quality", "No accuracy is traded: the sums are grouped another way, so a reply can differ "
+                                     "in its last bits (at a near tie, now and then another word)."),
+            "lossy": ("less accurate", "Trades accuracy for speed or memory.")}
+ENGINE_OPTIONS = [
+    {"key": "spec", "flag": "--spec", "title": "Drafted tokens per check", "needs": "mtp", "accuracy": "bits",
+     "values": ["auto", "2", "3", "4", "6", "8"], "words": {"auto": "auto (measured at the start)"},
+     "about": "The drafter guesses this many tokens ahead and the model checks them all in one pass: more is faster "
+              "when the guesses land (code, repeated text), slower when they miss. The model checks every guess, so "
+              "nothing it would not write gets through."},
+    {"key": "suffix_draft", "flag": "--suffix-draft", "title": "Drafts from earlier text", "needs": "mtp",
+     "accuracy": "bits", "values": [None, "0", "2", "4", "6"],
+     "words": {None: "after 3 tokens (default)", "0": "off (the drafter only)", "2": "after 2 tokens",
+               "4": "after 4 tokens", "6": "after 6 tokens"},
+     "about": "Where a reply repeats text already in the conversation (code being edited, quotes), drafts are copied "
+              "from it once this many tokens match. Fewer drafts more often, more misses less."},
+    {"key": "lookup_chain", "flag": "--lookup-chain", "title": "Longer drafts from earlier text", "needs": "mtp",
+     "accuracy": "bits", "values": [None, "2", "4"], "words": {None: "off (default)", "2": "up to 2 more",
+                                                              "4": "up to 4 more"},
+     "about": "After the drafter's guesses, add up to this many copied from an earlier repeat. Measured here on "
+              "2026-12-01: no gain on chats."},
+    {"key": "prefill", "flag": "--prefill", "title": "Prompt chunk size", "needs": "native", "accuracy": "bits",
+     "values": ["auto", "1024", "2048", "4096", "8192", "16384"],
+     "words": {"auto": "auto (the largest the VRAM can lend)"},
+     "about": "How many prompt tokens are read in one pass. Larger reads long prompts sooner; with several chats the "
+              "others wait longer between their words while a chunk is read (4096 is XeWay's default)."},
+    {"key": "decode_share", "env": "XESTRATA_BATCH_DECODE_SHARE", "old_env": "STRATA_BATCH_DECODE_SHARE",
+     "title": "Chats' share while a prompt is read", "needs": "batch", "accuracy": "bits",
+     "values": [None, "0.25", "0.75"], "words": {None: "half (default)", "0.25": "a quarter (prompts sooner)",
+                                                 "0.75": "three quarters (chats smoother)"},
+     "about": "While a long prompt is read, the chats already answering get this share of the time: less reads the "
+              "prompt sooner, more keeps their words coming. Measured 2026-12-08: a trade-off, neither faster overall."},
+    {"key": "adapt_async", "flag": "--adapt-async", "title": "Expert swaps between windows", "needs": "mmap",
+     "accuracy": "bits", "values": [None, "0"], "words": {None: "on (default)", "0": "off (the same answers every run)"},
+     "about": "The experts kept on the GPU change between verify windows instead of a window waiting for the swap. "
+              "Off makes repeated runs of one prompt give identical answers, a little slower."},
+    {"key": "aux_cpus", "flag": "--aux-cpus", "title": "Helper threads' cores", "accuracy": "exact",
+     "values": [None, "auto"], "words": {None: "where they start (default)", "auto": "spare cores"},
+     "about": "Moves the engine's helper threads (expert swaps, prompt helpers, the GPU runtime's) to cores the CPU "
+              "expert workers do not use. Threads only, never a result."},
+    {"key": "cache_spread", "flag": "--prompt-cache-spread", "switch": True, "title": "Conversation checkpoints",
+     "accuracy": "bits", "values": [False, True], "words": {False: "the most recent (default)", True: "spread back"},
+     "about": "Keep a conversation's saved points spread back from its end instead of the most recent: a client that "
+              "rewrites earlier turns (some agents trim old ones) reads again about what it changed, not the whole "
+              "conversation."},
+]
+
+
+def option_words(o: dict, v) -> str:
+    return o.get("words", {}).get(v, "engine default" if v is None else str(v))
+
+
+def engine_options(cfg: dict) -> list[dict]:
+    """The ENGINE_OPTIONS that apply to config `cfg`, each with its "current" value (one the list lacks is added)."""
+    a = cfg.get("args") or []
+    need = {"mtp": "--mtp" in a or "--spec" in a or "--draft" in a, "native": "--native" in a,
+            "mmap": "--mmap-experts" in a, "batch": par_of(cfg) > 1, None: True}
+    try:
+        listed = release_flags(release_of(undo_layout(cfg)))
+    except (OSError, ValueError):
+        listed = None
+    env = cfg.get("env") or {}
+    out = []
+    for o in ENGINE_OPTIONS:
+        if not need.get(o.get("needs")):
+            continue
+        if o.get("flag") and listed is not None and o["flag"] not in listed and o["flag"] not in a:
+            continue
+        if o.get("switch"):
+            cur = o["flag"] in a
+        elif o.get("flag"):
+            cur = arg_of(cfg, o["flag"])
+        else:
+            cur = env.get(o["env"], env.get(o.get("old_env") or "", None))
+        vals = list(o["values"]) + ([cur] if cur not in o["values"] else [])
+        out.append({**o, "values": vals, "current": cur})
+    return out
+
+
+def option_flags() -> set:
+    return {o["flag"] for o in ENGINE_OPTIONS if o.get("flag")}
+
+
+def save_options(m: dict, opts: dict) -> None:
+    """Write the engine options {key: value} (None: the engine's default) that apply to model `m`; others are left."""
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    have = {o["key"]: o for o in engine_options(cfg)}
+    for k, v in opts.items():
+        o = have.get(k)
+        if o is None:
+            continue
+        if v not in o["values"]:
+            raise ValueError(f"{o['title']}: one of {', '.join(option_words(o, x) for x in o['values'])}")
+        if o.get("switch"):
+            a = cfg.setdefault("args", [])
+            if v and o["flag"] not in a:
+                a.append(o["flag"])
+            while not v and o["flag"] in a:
+                a.remove(o["flag"])
+        elif o.get("flag"):
+            set_arg(cfg, o["flag"], v)
+        else:
+            e = cfg.setdefault("env", {})
+            e.pop(o.get("old_env") or "", None)
+            if v is None:
+                e.pop(o["env"], None)
+            else:
+                e[o["env"]] = v
+    path.write_text(json.dumps(cfg, indent=2))
+    m["cfg"] = cfg
+
+
 
 
 def new_api_key() -> str:

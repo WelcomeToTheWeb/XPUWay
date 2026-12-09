@@ -969,11 +969,16 @@ def wiz_rows(app, wz) -> list[dict]:
               else ""),
              "style": "text", "kind": "cycle",
              "help": "How many requests are answered together; each gets its own context."},
-            {"key": "kv", "label": "KV cache", "value": f"{g.left} {f['kv'] or 'as configured'} {g.right}"
-             if len(wz.kv_choices()) > 1 else "set by this family", "style": "text" if len(wz.kv_choices()) > 1
-             else "mute", "kind": "cycle" if len(wz.kv_choices()) > 1 else "info",
-             "help": "How the attention cache is stored: int8 halves fp16's memory at almost no cost; q4_0 and k8v4 "
-                     "hold even more context."},
+            {"key": "kv", "label": "KV cache", "value": f"{g.left} {f['kv'] or 'as configured'} {g.right}" +
+             (f"   {X.KV_LABEL[f['kv']]}" if f["kv"] in getattr(X, "KV_LABEL", {}) else "")
+             if len(wz.kv_choices()) > 1 else "set by this family",
+             "style": ("warn" if getattr(X, "KV_ACCURACY", {}).get(f["kv"]) == "lossy" and f["kv"] != "int8" else
+                       "text") if len(wz.kv_choices()) > 1 else "mute",
+             "kind": "cycle" if len(wz.kv_choices()) > 1 else "info",
+             "help": ("How the attention cache is stored. " + f"{f['kv']}: {X.KV_WORDS[f['kv']]}."
+                      if f["kv"] in getattr(X, "KV_WORDS", {}) else
+                      "How the attention cache is stored: int8 halves fp16's memory at almost no cost; q4_0 and k8v4 "
+                      "hold even more context.")},
             *([{"key": "ple", "label": "N-gram table",
                 "value": f"{g.left} {getattr(X, 'PLE_WORDS', {}).get(f['ple'] or 'disk', f['ple'] or 'disk')} {g.right}", "style": "text",
                 "kind": "cycle",
@@ -1004,6 +1009,21 @@ def wiz_rows(app, wz) -> list[dict]:
              "kind": "action", "help": "The most chats whose KV stays a modest share of VRAM at 128K or more, then "
                                        "the largest context that fits."},
             cont]
+    elif step == "options":
+        tone = {"exact": "ok", "bits": "text", "lossy": "warn"}
+        opts = wz.options()
+        pick = {o["key"]: f["options"].get(o["key"], o["current"]) for o in opts}
+        w = max((len(X.option_words(o, pick[o["key"]])) for o in opts), default=0)    # the labels in one column
+        for o in opts:
+            v = pick[o["key"]]
+            short, long_ = X.ACCURACY[o["accuracy"]]
+            changed = v != o["current"]
+            rows.append({"key": ("opt", o["key"]), "label": o["title"] + (" *" if changed else ""),
+                         "value": f"{g.left} {X.option_words(o, v).ljust(w)} {g.right}   {short}",
+                         "style": tone[o["accuracy"]],
+                         "kind": "cycle", "help": f"{o['about']} {short.capitalize()}: {long_[:1].lower()}{long_[1:]}" +
+                         (f" (was {X.option_words(o, o['current'])})" if changed else "")})
+        rows.append(cont)
     elif step == "vision":
         rows.append({"key": "vision", "label": "Pictures and video", "value": f"{g.left} {f['vision']} {g.right}",
                      "style": "text", "kind": "cycle",
@@ -1099,6 +1119,7 @@ def wizard_body(app, cv, top, bottom, x0, cw) -> None:
         "quant": "Pick a quant: smaller downloads fit more easily, larger ones answer better.",
         "cards": "Pick where it runs.",
         "params": "How much it holds and how many chats it answers at once.",
+        "options": "The engine's own switches. Each says what it costs: same answers, same quality, or less accurate.",
         "vision": "Whether chats may include pictures and video.",
         "images": "Add an image generator beside the chat model.",
         "access": "Who may connect, on which port, and whether they need a key.",
