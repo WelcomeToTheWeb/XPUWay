@@ -301,8 +301,23 @@ class ManyCards(unittest.TestCase):
         self.assertIn("--vision", cfg["args"])
         self.assertEqual(X.vision_mode(cfg), "video")
         self.assertNotIn("images", cfg)                      # the image generator stays off on tensor
+        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), "512")    # and so does the VRAM kept for it
         back = X.undo_layout(cfg)
         self.assertEqual((back["images"], X.vision_mode(back)), ({"quant": "Q8_0"}, "video"))
+        self.assertEqual(X.arg_of(back, "--vram-reserve-mib"), str(X.IMAGE_RESERVE_MIB))
+
+    def test_tensor_drops_a_picture_reserve_left_without_pictures(self):
+        miss, need = X.tp_missing, X.model_need
+        X.tp_missing, X.model_need = (lambda cfg: []), (lambda m: {"resident": 20 * GiB})
+        try:
+            base = base_cfg(images=True)
+            base.pop("images")                              # pictures turned off, their reserve left behind
+            base["args"] += ["--pack", "/p/pack", "--mtp", "/p/pack/mtp-rt"]
+            cfg = X.layout_cfg(base, "tensor", cards=[A, B])
+        finally:
+            X.tp_missing, X.model_need = miss, need
+        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), "512")
+        self.assertEqual(X.arg_of(X.undo_layout(cfg), "--vram-reserve-mib"), "512")   # not back with the undo
 
     def test_tensor_of_older_xeway_gives_its_pictures_back(self):
         # 1.1.2's tensor layout put the picture reader in its restore record: it is offered again and taken out of it

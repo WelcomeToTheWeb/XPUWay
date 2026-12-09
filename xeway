@@ -4062,6 +4062,11 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         if "--no-prefill-borrow" not in cfg.get("args", []):
             rs.setdefault("flags_added", []).append("--no-prefill-borrow")
             cfg["args"].append("--no-prefill-borrow")
+        if arg_of(cfg, "--vram-reserve-mib") == str(IMAGE_RESERVE_MIB):   # the pictures' VRAM goes with them
+            if cfg.get("images"):
+                arg("--vram-reserve-mib", "512")       # (back with the pictures when the layout is undone)
+            else:
+                set_arg(cfg, "--vram-reserve-mib", "512")   # left from pictures turned off: of no use anywhere
         key("images", None)
         key("gpu_pci", first)
         if len(pairs) == 1:
@@ -4432,6 +4437,12 @@ def images_off(m: dict) -> None:
     cfg.pop("image_models", None)
     if arg_of(cfg, "--vram-reserve-mib") == str(IMAGE_RESERVE_MIB):
         set_arg(cfg, "--vram-reserve-mib", "512")
+    rs = (cfg.get("xeway") or {}).get("layout_restore") or {}    # a layout that took them out: not back with it
+    if (rs.get("keys") or {}).get("images"):
+        rs["keys"]["images"] = None
+        rs["keys"].pop("image_models", None)
+    if (rs.get("args") or {}).get("--vram-reserve-mib") == str(IMAGE_RESERVE_MIB):
+        rs["args"]["--vram-reserve-mib"] = "512"
     path.write_text(json.dumps(cfg, indent=2))
     m["cfg"] = cfg
 
