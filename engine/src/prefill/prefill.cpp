@@ -6076,6 +6076,37 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         const int dev1 = pr->impl_->device;
         core::TpLayerGate* gate = tp_gate_ != nullptr && pr->tp_gate_ == tp_gate_ ? tp_gate_ : nullptr;
         if (gate != nullptr) gate->arm();
+        // A stop between chunks (should_stop: a decoding slot's BYIELD) is GPU 0's to decide, and GPU 1 stops at the
+        // same chunk: GPU 0 records each answer in order, GPU 1's run waits for the answer of the same call.  Once GPU
+        // 0's run has returned, a call it never answered is a stop.  GPU 1 deciding alone (it has no should_stop)
+        // read one chunk more than GPU 0, and its exchanges waited for a GPU 0 that had stopped (2026-12-09).
+        struct StopMirror {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::vector<char> said;
+            bool done = false;
+            size_t asked = 0;
+        } mirror;
+        const std::function<bool()> stop0 = should_stop, stop1 = pr->should_stop;
+        if (stop0) {
+            should_stop = [&] {
+                const bool v = stop0();
+                {
+                    std::lock_guard<std::mutex> l(mirror.mu);
+                    mirror.said.push_back(v ? 1 : 0);
+                }
+                mirror.cv.notify_all();
+                return v;
+            };
+            pr->should_stop = [&] {
+                std::unique_lock<std::mutex> l(mirror.mu);
+                const size_t k = mirror.asked++;
+                mirror.cv.wait(l, [&] { return k < mirror.said.size() || mirror.done; });
+                return k < mirror.said.size() ? mirror.said[k] != 0 : true;
+            };
+        } else {
+            pr->should_stop = nullptr;   // GPU 0 never stops between chunks, so GPU 1 does not either
+        }
         tp_worker_->start([=](std::string& e) {
             const core::OnDevice on(dev1);   // GPU 1's, on the worker thread
             const bool ok = pr->run_impl(tokens, n, pos0, e);
@@ -6083,8 +6114,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             return ok;
         });
         const bool own = run_impl(tokens, n, pos0, err);
+        {
+            std::lock_guard<std::mutex> l(mirror.mu);
+            mirror.done = true;
+        }
+        mirror.cv.notify_all();
         if (!own && gate != nullptr) gate->abort();
         bool ok = tp_worker_->join(own, err);
+        should_stop = stop0;
+        pr->should_stop = stop1;
         // A wait that ran out set the ring's fail word, and every later wait on the ring would then pass at once and add
         // a partial the other GPU had not written yet.  This prompt's sums are not to be trusted: it fails, and the
         // ring starts clean for the next one, once both GPUs' prompt streams are drained (no exchange in flight).

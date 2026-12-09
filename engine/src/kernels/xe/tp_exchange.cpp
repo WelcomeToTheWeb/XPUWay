@@ -26,12 +26,12 @@ inline uint32_t read_host(const uint32_t* p) {
     return v;
 }
 
-// A wait gives up after this many reads of the flag and sets the fail word: 2^25 reads of host memory, about half a
-// minute at a read's ~1 us round trip over PCIe (the B70's): past a first window's kernel builds on the other GPU
-// (a whole TP start, builds included, took 24-26 s on the B70 pair, 2026-12-08), and short of the engine's 60 s
-// watchdog (XESTRATA_WATCHDOG_S), so a wait that runs out fails the step with its message instead of the watchdog
-// stopping the engine first (2^26, about a minute, lost that race in every TP stall seen through 2026-12-08).
-constexpr uint32_t kSpinMax = 1u << 25u;
+// A wait gives up after this many reads of the flag and sets the fail word: 2^24 reads of host memory, about half a
+// minute at a read's ~1.9 us round trip measured on the B70 pair (2^25 ran ~63 s on the GPU behind the x4 link,
+// 2026-12-09): past a first window's kernel builds on the other GPU (a whole TP start, builds included, took 24-26 s
+// there, 2026-12-08), and short of the engine's 60 s watchdog (XESTRATA_WATCHDOG_S), so a wait that runs out fails
+// the step with its message instead of the watchdog stopping the engine first.
+constexpr uint32_t kSpinMax = 1u << 24u;
 constexpr int kWg = 256;
 // work-groups an exchange spreads over: enough lanes that each moves a few 16-byte pieces of a wide window's rows
 constexpr size_t kMaxLanes = (size_t) 64 * kWg;
