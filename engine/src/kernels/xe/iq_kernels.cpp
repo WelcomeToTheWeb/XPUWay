@@ -72,6 +72,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -2730,11 +2731,24 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, cons
 
 const float* hadamard_device_signs(const float* host, int width) {
     if (host == nullptr || width <= 0) return nullptr;
+    struct Entry {
+        std::mutex mu;
+        float* d = nullptr;
+    };
     static std::mutex mu;
-    static std::map<std::tuple<int, const float*, int>, float*> table;   // (engine device, host vector, width)
+    static std::map<std::tuple<int, const float*, int>, std::unique_ptr<Entry>> table;   // (engine device, host, width)
     auto& rt = core::Runtime::get();
-    std::lock_guard<std::mutex> lock(mu);
-    float*& d = table[std::make_tuple(core::current_device(), host, width)];
+    Entry* en = nullptr;
+    // (the map's lock only finds the entry; the wait is under the entry's own lock: a tensor-parallel exchange queued
+    // before it spins until the other GPU's thread queues its half, and that thread may need this map too)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto& e = table[std::make_tuple(core::current_device(), host, width)];
+        if (!e) e = std::make_unique<Entry>();
+        en = e.get();
+    }
+    std::lock_guard<std::mutex> lock(en->mu);
+    float*& d = en->d;
     if (d == nullptr) {
         d = sycl::malloc_device<float>((size_t) width, rt.device(), rt.context());
         if (d == nullptr) throw core::DeviceError("hadamard_device_signs: device allocation failed");

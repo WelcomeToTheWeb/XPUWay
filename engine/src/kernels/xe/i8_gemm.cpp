@@ -36,6 +36,7 @@
 #include <dnnl.hpp>
 #include <dnnl_sycl.hpp>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <tuple>
@@ -262,17 +263,27 @@ bool kitchen_ok(sycl::queue& q) {
 // is a pass over X.
 const int8_t* kitchen_tiles(sycl::queue& q, const int8_t* X, int64_t T, int64_t K) {
     struct Buf {
+        std::mutex mu;
         int8_t* p = nullptr;
         size_t bytes = 0;
     };
     static std::mutex mu;
-    static std::unordered_map<sycl::device, Buf> bufs;
+    static std::unordered_map<sycl::device, std::unique_ptr<Buf>> bufs;
     const int64_t Tp = (T + 127) / 128 * 128;
     const size_t need = (size_t) (Tp * K);
     int8_t* d = nullptr;
+    Buf* bp = nullptr;
+    // (the map's lock only finds the entry; the wait is under the entry's own lock: a tensor-parallel exchange queued
+    // before it spins until the other GPU's thread queues its half, and that thread may need this map too)
     {
         std::lock_guard<std::mutex> lock(mu);
-        Buf& b = bufs[q.get_device()];
+        auto& e = bufs[q.get_device()];
+        if (!e) e = std::make_unique<Buf>();
+        bp = e.get();
+    }
+    {
+        std::lock_guard<std::mutex> lock(bp->mu);
+        Buf& b = *bp;
         if (b.bytes < need) {
             q.wait();   // the products that read the old buffer
             if (b.p != nullptr) {

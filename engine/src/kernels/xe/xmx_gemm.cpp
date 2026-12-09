@@ -23,6 +23,7 @@
 #define STRATA_DEVICE_ARCH_TAG_TU xe_xmx_gemm
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <mutex>
 #include "strata/kernels/device_arch_tag.hpp"
 #include "device_caps.hpp"
@@ -210,18 +211,33 @@ bool splitk_on() {
     }();
     return on;
 }
-// the partial sums' scratch, one buffer a queue (a stream's products run in order on it), grown as needed
+// the partial sums' scratch, one buffer a queue (a stream's products run in order on it), grown as needed.  The map's
+// lock only finds the queue's entry: growing waits for the queue under the entry's own lock, never the map's, since a
+// tensor-parallel exchange queued before it spins until the other GPU's half arrives, and the other GPU's thread must
+// still reach its own product to queue that half (XeWay: a shared lock held across the wait hung both GPUs' prompt
+// paths at the first 1024-token chunk, 2026-12-08)
 float* splitk_scratch(sycl::queue& q, size_t floats) {
+    struct Buf {
+        std::mutex mu;
+        float* p = nullptr;
+        size_t n = 0;
+    };
     static std::mutex mu;
-    static std::map<sycl::queue*, std::pair<float*, size_t>> bufs;
-    std::lock_guard<std::mutex> lk(mu);
-    auto& b = bufs[&q];
-    if (b.second < floats) {
-        if (b.first != nullptr) { q.wait(); sycl::free(b.first, q); }
-        b.first = sycl::malloc_device<float>(floats, q);
-        b.second = b.first != nullptr ? floats : 0;
+    static std::map<sycl::queue*, std::unique_ptr<Buf>> bufs;
+    Buf* b = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto& e = bufs[&q];
+        if (!e) e = std::make_unique<Buf>();
+        b = e.get();
     }
-    return b.first;
+    std::lock_guard<std::mutex> lk(b->mu);
+    if (b->n < floats) {
+        if (b->p != nullptr) { q.wait(); sycl::free(b->p, q); }
+        b->p = sycl::malloc_device<float>(floats, q);
+        b->n = b->p != nullptr ? floats : 0;
+    }
+    return b->p;
 }
 template<typename E>
 bool launch_split(sycl::queue& q, const E* X, const E* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,

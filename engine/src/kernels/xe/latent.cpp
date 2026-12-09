@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -249,11 +250,24 @@ const float* latent_colscale_dev(int layer, int width) {
     if (stored != width)
         throw core::DeviceError("latent_colscale_dev: layer " + std::to_string(layer) + " stores " +
                                 std::to_string(stored) + " values, the caller wants " + std::to_string(width));
+    struct Entry {
+        std::mutex mu;
+        float* d = nullptr;
+    };
     static std::mutex mu;
-    static std::map<std::tuple<int, const float*, int>, float*> table;   // (engine device, host vector, width)
+    static std::map<std::tuple<int, const float*, int>, std::unique_ptr<Entry>> table;   // (engine device, host, width)
     auto& rt = core::Runtime::get();
-    std::lock_guard<std::mutex> lock(mu);
-    float*& d = table[std::make_tuple(core::current_device(), host, width)];
+    Entry* en = nullptr;
+    // (the map's lock only finds the entry; the wait is under the entry's own lock: a tensor-parallel exchange queued
+    // before it spins until the other GPU's thread queues its half, and that thread may need this map too)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto& e = table[std::make_tuple(core::current_device(), host, width)];
+        if (!e) e = std::make_unique<Entry>();
+        en = e.get();
+    }
+    std::lock_guard<std::mutex> lock(en->mu);
+    float*& d = en->d;
     if (d == nullptr) {
         d = sycl::malloc_device<float>((size_t) width, rt.device(), rt.context());
         if (d == nullptr) throw core::DeviceError("latent_colscale_dev: device allocation failed");

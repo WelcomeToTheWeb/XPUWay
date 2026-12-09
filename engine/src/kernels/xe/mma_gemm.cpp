@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <mutex>
+#include <memory>
 #include <type_traits>
 #include <unordered_map>
 
@@ -572,13 +573,23 @@ int64_t k_slices(const sycl::queue& q, int64_t T, int64_t tiles, int64_t K) {
 // one buffer for each GPU, on its device
 float* k_scratch(sycl::queue& q, size_t floats) {
     struct Scratch {
+        std::mutex mu;
         float* buf = nullptr;
         size_t cap = 0;
     };
     static std::mutex mu;
-    static std::unordered_map<sycl::device, Scratch> per_device;
-    std::lock_guard<std::mutex> lock(mu);
-    Scratch& s = per_device[q.get_device()];
+    static std::unordered_map<sycl::device, std::unique_ptr<Scratch>> per_device;
+    Scratch* sp = nullptr;
+    // (the map's lock only finds the entry; the wait is under the entry's own lock: a tensor-parallel exchange queued
+    // before it spins until the other GPU's thread queues its half, and that thread may need this map too)
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto& e = per_device[q.get_device()];
+        if (!e) e = std::make_unique<Scratch>();
+        sp = e.get();
+    }
+    std::lock_guard<std::mutex> lock(sp->mu);
+    Scratch& s = *sp;
     if (floats > s.cap) {
         q.wait();   // the products queued before may still read the old one
         if (s.buf != nullptr) sycl::free(s.buf, q);
