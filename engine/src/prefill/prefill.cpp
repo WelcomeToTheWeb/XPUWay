@@ -6084,7 +6084,24 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         });
         const bool own = run_impl(tokens, n, pos0, err);
         if (!own && gate != nullptr) gate->abort();
-        return tp_worker_->join(own, err);
+        bool ok = tp_worker_->join(own, err);
+        // A wait that ran out set the ring's fail word, and every later wait on the ring would then pass at once and add
+        // a partial the other GPU had not written yet.  This prompt's sums are not to be trusted: it fails, and the
+        // ring starts clean for the next one, once both GPUs' prompt streams are drained (no exchange in flight).
+        if (tp_ring_ != nullptr && strata::kernels::tp_ring_failed(*tp_ring_)) {
+            const int dev0 = impl_->device;
+            if (impl_->cs != nullptr) strata::gpu::stream_sync(impl_->cs);
+            {
+                const core::OnDevice on(dev1);
+                if (pr->impl_->cs != nullptr) strata::gpu::stream_sync(pr->impl_->cs);
+            }
+            const bool clean = strata::kernels::tp_ring_reset(*tp_ring_, dev0, dev1);
+            if (ok || err.empty())
+                err = "prefill: tensor parallel: a GPU stopped answering the other's exchanges (a wait ran out)";
+            if (!clean) err += "; zeroing the exchange ring failed";
+            ok = false;
+        }
+        return ok;
     }
     if (tp_ring_ != nullptr) return run_impl(tokens, n, pos0, err);   // (layer-major has no exchanges)
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 (off unset); a prompt it does not take reads chunk-major,
