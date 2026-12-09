@@ -178,6 +178,128 @@ class FollowRelease(unittest.TestCase):
                 setattr(X, k, v)
             X.STATE = state
 
+    def _start_env(self, plan=lambda m: {"error": None, "stop": [], "cards": []}, launch_code=None):
+        """start()'s moving parts replaced, in the style of test_start_goes_back_when_the_new_engine_dies.  `plan` is
+        what start_plan returns for a model (called again after the config moved); records what start() stopped and
+        started on self.stopped / self.launched."""
+        self.stopped, self.launched = [], []
+        self.addCleanup(setattr, X, "STATE", X.STATE)     # never the real state dir
+        X.STATE = self.root / "state"
+        X.STATE.mkdir()
+
+        class Lock:
+            def close(self):
+                pass
+
+        class Proc:
+            def __init__(self, code):
+                self.returncode = code
+            def poll(self):
+                return self.returncode
+
+        def fake_stop(sv, say):
+            self.stopped.append(sv["id"])
+            return True
+
+        def fake_launch(m):
+            self.launched.append(m["cfg"]["exe"])
+            X.log_path(m["id"]).write_text("log\n")
+            return Proc(launch_code)
+
+        saved = {k: getattr(X, k) for k in ("launch", "start_plan", "_lock", "port_busy", "loaded", "router_settings",
+                                            "serve_port", "cards_words", "serve_host", "behind_router", "_stop_one")}
+        X.start_plan, X._stop_one, X.launch = plan, fake_stop, fake_launch
+        X._lock = lambda: Lock()
+        X.port_busy = lambda p: False
+        X.loaded = lambda p: True
+        X.router_settings = lambda: {"on": False}
+        X.serve_port = lambda c: 1
+        X.cards_words = lambda c: "no cards"
+        X.serve_host = lambda c: "127.0.0.1"
+        X.behind_router = lambda c: False
+
+        def restore():
+            for k, v in saved.items():
+                setattr(X, k, v)
+        self.addCleanup(restore)
+
+    def test_a_refused_replan_after_the_move_stops_nothing(self):
+        old, _ = self.rel("r12"), self.rel("r13")   # r13: the release it moves to
+        m0 = self.cfg(old)
+
+        def plan_of_disk(m):                       # the plan follows the config as it is on disk now
+            exe = json.loads(m["path"].read_text())["exe"]
+            if "/r13/" in exe:                     # the moved config does not fit
+                return {"error": "200K x 4 does not fit on GPU 0", "stop": [], "cards": []}
+            return {"error": None, "stop": [{"id": "m", "pid": 4242}], "cards": []}
+
+        self._start_env(plan_of_disk)
+        said = []
+        self.assertFalse(X.start(m0, say=said.append))
+        self.assertEqual(self.stopped, [])         # the running server was left alone
+        self.assertEqual(self.launched, [])
+        self.assertTrue(any("does not fit" in s for s in said))
+        self.assertIn("/r12/", json.loads(m0["path"].read_text())["exe"])   # the config is put back as it was
+
+    def test_a_stop_that_would_now_grow_is_refused_before_any_stop(self):
+        old, _ = self.rel("r12"), self.rel("r13")   # r13: the release it moves to
+        m0 = self.cfg(old)
+
+        def plan_of_disk(m):
+            exe = json.loads(m["path"].read_text())["exe"]
+            stop = [{"id": "m", "pid": 4242}] if "/r12/" in exe else [{"id": "m", "pid": 4242}, {"id": "other", "pid": 7}]
+            return {"error": None, "stop": stop, "cards": []}
+
+        self._start_env(plan_of_disk)
+        said = []
+        self.assertFalse(X.start(m0, allow=[4242], say=said.append))
+        self.assertEqual(self.stopped, [])
+        self.assertTrue(any("would now also stop other" in s for s in said))
+
+    def test_a_missing_release_file_stops_nothing(self):
+        old = self.rel("r12")
+        m0 = self.cfg(old, release_pin=True)       # stays on r12; its engine file is what goes missing
+        (old / "engine/strata").unlink()
+        m0["cfg"]["exe"] = str(old / "engine/strata")
+
+        def plan(m):
+            return {"error": None, "stop": [{"id": "m", "pid": 4242}], "cards": []}
+
+        self._start_env(plan)
+        said = []
+        self.assertFalse(X.start(m0, say=said.append))
+        self.assertEqual(self.stopped, [])         # the running server was left alone
+        self.assertEqual(self.launched, [])
+        self.assertTrue(any("cannot start" in s and "is missing" in s for s in said))
+
+    def test_the_move_happens_before_the_stop_when_all_is_well(self):
+        old, new = self.rel("r12"), self.rel("r13")
+        m0 = self.cfg(old)
+
+        def plan(m):
+            return {"error": None, "stop": [{"id": "m", "pid": 4242}], "cards": []}
+
+        self._start_env(plan)
+        said = []
+        self.assertTrue(X.start(m0, say=said.append))
+        self.assertEqual(self.stopped, ["m"])
+        self.assertEqual(self.launched, [str(new / "engine/strata")])       # started on the release it moved to
+        self.assertIn("/r13/", json.loads(m0["path"].read_text())["exe"])
+
+    def test_no_move_means_no_second_plan(self):
+        old = self.rel("r12")
+        m0 = self.cfg(old, release_pin=True)
+        calls = []
+
+        def plan(m):
+            calls.append(m["cfg"])
+            return {"error": None, "stop": [{"id": "m", "pid": 4242}], "cards": []}
+
+        self._start_env(plan)
+        self.assertTrue(X.start(m0, say=lambda s: None))
+        self.assertEqual(len(calls), 1)            # nothing rewrote the config: the first plan still stands
+        self.assertEqual(self.stopped, ["m"])
+
     def test_other_shape_stays(self):
         old = self.rel("r12-qwen4", geometry="qwen4_35b_a3b")
         self.rel("r13")                      # Flash-Next shape, same bytes in this fake

@@ -844,14 +844,25 @@ def log_path(id_: str) -> Path:
     return STATE / f"server-{id_}.log"
 
 
+def launch_gap(m: dict) -> str | None:
+    """What launch() would find missing before it starts anything: the release's python, its server.py and the config's
+    engine.  start() asks it before stopping the old server, so a start that cannot run leaves it alone."""
+    cfg = m["cfg"]
+    rel = release_of(cfg)
+    for p in (rel / ".venv/bin/python", rel / "serve/server.py", Path(cfg["exe"])):
+        if not p.exists():
+            return f"{p} is missing (release {rel})"
+    return None
+
+
 def launch(m: dict) -> subprocess.Popen:
     """Start model `m`'s server detached, its output in log_path() (the caller stopped the old one)."""
     cfg = m["cfg"]
     rel = release_of(cfg)
+    gap = launch_gap(m)
+    if gap:
+        raise FileNotFoundError(gap)
     py, server = rel / ".venv/bin/python", rel / "serve/server.py"
-    for p in (py, server, Path(cfg["exe"])):
-        if not p.exists():
-            raise FileNotFoundError(f"{p} is missing (release {rel})")
     env = dict(os.environ)
     libs = [str(rel / "engine/lib")] + ([str(rel / ".venv/lib")] if (rel / ".venv/lib/libsycl.so.9").exists() else [])
     env["LD_LIBRARY_PATH"] = ":".join(libs)
@@ -1100,7 +1111,8 @@ def release_back(m: dict, code, say=print) -> dict | None:
 
 def tp_start_failure(cfg: dict) -> str | None:
     """Why a tensor-layout server that exited before it was ready could not run on its cards: the engine's
-    "tensor parallel: ..." line (the pair's exchange check, the room for the halves); None for anything else."""
+    "tensor parallel: ..." line (the pair's exchange check, the room for the halves) or its window's refusal of a card
+    that cannot hold every expert ("tensor parallel needs every expert resident"); None for anything else."""
     if not arg_of(cfg, "--tp-device"):
         return None
     logs = [Path(cfg["log"])] if cfg.get("log") else []
@@ -1112,7 +1124,8 @@ def tp_start_failure(cfg: dict) -> str | None:
         except OSError:
             continue
         for line in reversed(tail):
-            if "tensor parallel" in line and ("tensor parallel:" in line or "does not fit" in line):
+            if "tensor parallel" in line and ("tensor parallel:" in line or "does not fit" in line
+                                               or "needs every expert resident" in line):
                 return line.split("tensor parallel", 1)[1].lstrip(": ,").strip()[:160]
     return None
 
@@ -1136,6 +1149,44 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
         if new:
             say(f"! not starting {m['id']}: it would now also stop {', '.join(new)}; start it again to confirm")
             return False
+        # The move to the newest release and the cache refresh rewrite the config: both happen before anything stops,
+        # so the plan below is the plan of the config that starts, and a start it refuses leaves the running server
+        # alone.  The engine's own fit check only comes at its start, which is after the stop (the 262K tensor start
+        # of 2026-12-08: it stopped production, then failed in the engine).
+        same = m["cfg"]
+        try:
+            m = follow_release(m, say)
+        except (OSError, ValueError) as e:
+            say(f"{m['id']}: could not move it to the newest release ({e}); it starts on its own")
+        try:
+            m = tensor_cache_refresh(m, say)
+        except (OSError, ValueError) as e:
+            say(f"{m['id']}: the conversation cache stays as it is ({e})")
+        def refuse(why: str) -> bool:
+            # a start refused after the move puts the config back as it was, so the running server's config and the
+            # next start's plan are the ones it had (the move is tried again then, with its way back)
+            say(why)
+            if m.get("moved"):
+                try:
+                    Path(m["path"]).write_text(m["moved"]["text"])
+                except OSError as e:
+                    say(f"{m['id']}: could not put its config back ({e})")
+            return False
+
+        if m["cfg"] is not same:
+            plan = start_plan(m)                    # the config moved: plan it again, still before the stop
+            if plan["error"]:
+                return refuse(f"! not starting {m['id']}: {plan['error']}")
+            new = [sv["id"] for sv in plan["stop"] if allow is not None and sv["pid"] not in allow]
+            if new:
+                return refuse(f"! not starting {m['id']}: it would now also stop {', '.join(new)}; "
+                              "start it again to confirm")
+        try:
+            gap = launch_gap(m)
+        except (OSError, KeyError) as e:
+            return refuse(f"cannot start {m['id']}: {e}")
+        if gap:
+            return refuse(f"cannot start {m['id']}: {gap}")
         for sv in plan["stop"]:
             if not _stop_one(sv, say):
                 return False
@@ -1145,14 +1196,6 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
             return False
         say(f"starting {m['id']} on {cards_words(plan['cards'])}, {serve_host(m['cfg'])}:{port}" +
             (f" (behind the router on {port_of(m['cfg'])})" if behind_router(m["cfg"]) else "") + " ...")
-        try:
-            m = follow_release(m, say)
-        except (OSError, ValueError) as e:
-            say(f"{m['id']}: could not move it to the newest release ({e}); it starts on its own")
-        try:
-            m = tensor_cache_refresh(m, say)
-        except (OSError, ValueError) as e:
-            say(f"{m['id']}: the conversation cache stays as it is ({e})")
         try:
             proc = launch(m)
         except (OSError, KeyError) as e:

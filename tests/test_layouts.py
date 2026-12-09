@@ -520,3 +520,31 @@ class TensorFit(unittest.TestCase):
         self.assertIsNone(X.tp_fit({"args": ["--max-context", "262144"]}, card=31.89 * X.GiB))
         Path(X.tp_halves({})["pack"][0], "native_experts.txt").unlink()
         self.assertIsNone(X.tp_fit(self.cfg(262144, 5632), card=31.89 * X.GiB))
+
+
+class TpStartFailure(unittest.TestCase):
+    """The tensor layout's start failures that send the model back to the layer split."""
+
+    def failure(self, lines):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text("\n".join(lines) + "\n")
+            cfg = {**base_cfg(), "log": str(log)}
+            cfg["args"] = cfg["args"] + ["--tp-device", B]
+            return X.tp_start_failure(cfg)
+
+    def test_room_for_the_halves(self):
+        why = self.failure(["xestrata generate: tensor parallel, CUDA0: every expert of its half does not fit (x)"])
+        self.assertIn("does not fit", why)
+
+    def test_every_expert_resident(self):
+        # 2026-12-08: the 262K start died on this line and the launcher left production down
+        why = self.failure(["start", "xestrata generate: verify: tensor parallel needs every expert resident on both GPUs"])
+        self.assertEqual(why, "needs every expert resident on both GPUs")
+
+    def test_other_errors_are_not_layout_failures(self):
+        self.assertIsNone(self.failure(["xestrata generate: out of memory", "tensor parallel exchanges in BF16"]))
+
+    def test_split_layout_never_falls_back(self):
+        self.assertIsNone(X.tp_start_failure(base_cfg()))
