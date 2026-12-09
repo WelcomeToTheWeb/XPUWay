@@ -17,6 +17,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/tp_layer_gate.hpp"
 #include "strata/core/tp_worker.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/platform/env.hpp"
@@ -241,6 +242,9 @@ public:
     /// `worker` beside this one, over the same chunks (both laid out for the same chunk).
     void set_tp(strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_gpu_ = gpu; }
     void set_tp_peer(Prefill* peer, core::TpWorker* worker) { tp_peer_ = peer; tp_worker_ = worker; }
+    /// The tensor-parallel layout: both GPUs' prompt paths meet `gate` before each layer of each chunk (the slots'
+    /// windows may run there, between the prompt's layers: tp_layer_gate.hpp); nullptr: no meeting.
+    void set_tp_gate(core::TpLayerGate* gate) { tp_gate_ = gate; }
 
     const PrefillStats& stats() const { return stats_; }
     void set_stats(const PrefillStats& stats) { stats_ = stats; }
@@ -357,6 +361,7 @@ private:
     int tp_gpu_ = 0;
     Prefill* tp_peer_ = nullptr;
     core::TpWorker* tp_worker_ = nullptr;
+    core::TpLayerGate* tp_gate_ = nullptr;
     PrefillStats stats_;
 };
 

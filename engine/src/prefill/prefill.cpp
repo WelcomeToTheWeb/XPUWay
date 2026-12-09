@@ -3109,6 +3109,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (int64_t l = LB; l < LE; ++l) {
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
+            // the tensor-parallel layout: the slots' windows may run before this layer, with neither GPU's prompt work
+            // queued (tp_layer_gate.hpp)
+            if (tp_gate_ != nullptr && tp_ring_ != nullptr &&
+                !tp_gate_->at_layer(tp_gpu_, p0, l, [] { return strata::gpu::device_sync(); }, err)) return false;
             const core::LayerView v(*m.wt, l);
             // STRATA_KVA: a state-only layer advances its state and writes nothing to R; STRATA_KVA_SKIP=moe runs the
             // whole attention half and skips the MoE half; `kva_subst` replays the block input from a capture (oracle)
@@ -6070,11 +6074,16 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         Prefill* pr = tp_peer_;
         pr->embd_rows = embd_rows;   // a picture prompt: GPU 1 embeds the same rows (its residual stream is the same)
         const int dev1 = pr->impl_->device;
+        core::TpLayerGate* gate = tp_gate_ != nullptr && pr->tp_gate_ == tp_gate_ ? tp_gate_ : nullptr;
+        if (gate != nullptr) gate->arm();
         tp_worker_->start([=](std::string& e) {
             const core::OnDevice on(dev1);   // GPU 1's, on the worker thread
-            return pr->run_impl(tokens, n, pos0, e);
+            const bool ok = pr->run_impl(tokens, n, pos0, e);
+            if (!ok && gate != nullptr) gate->abort();   // GPU 0's side waits at the gate no longer
+            return ok;
         });
         const bool own = run_impl(tokens, n, pos0, err);
+        if (!own && gate != nullptr) gate->abort();
         return tp_worker_->join(own, err);
     }
     if (tp_ring_ != nullptr) return run_impl(tokens, n, pos0, err);   // (layer-major has no exchanges)

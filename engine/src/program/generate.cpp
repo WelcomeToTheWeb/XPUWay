@@ -170,6 +170,7 @@
 #include <cstring>
 #include <fstream>
 #include "strata/core/tp_worker.hpp"
+#include "strata/core/tp_layer_gate.hpp"
 #include "strata/kernels/tp_exchange.hpp"
 #include <iterator>
 #include <sstream>
@@ -13643,9 +13644,18 @@ int main(int argc, char** argv) {
                     if (!run_ok) { e = run_err; return false; }
                     return true;
                 }
+                // XESTRATA_TP_LAYER_GATE=1: on the tensor-parallel layout the slots' windows run between a chunk's
+                // layers instead of only between chunks (item 3 of the 2026-12-08 list; off until measured)
+                static const bool tp_gate_on = [&] {
+                    const bool on = strata::env_auto("TP_LAYER_GATE") == 1;
+                    if (on && tp_st) std::fprintf(stderr, "xestrata batch: the slots' windows run between the prompt's layers "
+                                                          "(XESTRATA_TP_LAYER_GATE)\n");
+                    return on;
+                }();
                 for (int64_t q = a0; q < b0;) {
                     int64_t r = std::min(b0, q + C);
                     const auto tq = Clock::now();
+                    bool gated = false;
                     // XESTRATA_PREFILL_CPU_SHARE_BATCH: this chunk takes the CPU share only with no slot decoding
                     // (the slots' windows between the chunks use the pool)
                     const bool gate = prefill_cpu_share_batch();
@@ -13738,10 +13748,58 @@ int main(int argc, char** argv) {
                                          (long long) r, (long long) n);
                             run_ok = true;
                         }
+                    } else if (tp_gate_on && tp_st && decode_share > 0.0 && batch_on()) {
+                        // XESTRATA_TP_LAYER_GATE: the tensor-parallel layout's windows between this chunk's layers
+                        // (tp_layer_gate.hpp): each GPU drains its prompt work, the windows run, the chunk goes on.  The
+                        // same share as between chunks: windows for decode_share of the time, the prompt the rest.
+                        static strata::core::TpLayerGate tp_gate;
+                        // A layer is queued long before the GPU runs it, so the decision counts layers, not the host's
+                        // clock: windows every `every` layers, from the GPU's measured time a layer (the wall between two
+                        // drained meetings over the layers between them) and the last windows' time.
+                        static double layer_ms = 0.0;    // the prompt's GPU time a layer, measured (kept between reads)
+                        double win_ms = 0.0;
+                        int64_t since = 0, every = 1;
+                        Clock::time_point mark = Clock::now();
+                        tp_gate.due = [&](int64_t, int64_t) -> bool {
+                            if (!batch_on()) return false;
+                            return ++since >= every;
+                        };
+                        tp_gate.windows = [&](std::string& we) -> bool {
+                            const auto tw = Clock::now();   // both GPUs drained: the prompt's work since `mark` is done
+                            if (since > 0) {
+                                const double per = std::chrono::duration<double, std::milli>(tw - mark).count() / (double) since;
+                                layer_ms = layer_ms > 0.0 ? 0.5 * layer_ms + 0.5 * per : per;
+                            }
+                            in_prompt_read = true;
+                            const bool ok = batch_step();
+                            in_prompt_read = false;
+                            if (!ok) { batch_fatal = true; we = "a batch window between the prompt's layers failed"; }
+                            win_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
+                            il_ms += win_ms;
+                            const double want = win_ms * (1.0 - decode_share) / decode_share;   // the prompt's time
+                            every = layer_ms > 0.0 ? std::max<int64_t>(1, (int64_t) std::lround(want / layer_ms)) : 1;
+                            since = 0;
+                            mark = Clock::now();
+                            return ok;
+                        };
+                        const int64_t w0 = tp_gate.windows_run();
+                        sp.set_tp_gate(&tp_gate);
+                        tp_st->sp.set_tp_gate(&tp_gate);
+                        run_ok = sp.run(ids.data() + q, r - q, q, e);
+                        sp.set_tp_gate(nullptr);
+                        tp_st->sp.set_tp_gate(nullptr);
+                        tp_gate.due = nullptr;
+                        tp_gate.windows = nullptr;
+                        gated = tp_gate.windows_run() > w0;
+                        il_parts += tp_gate.windows_run() - w0;
+                        std::fprintf(stderr, "xestrata batch: prompt chunk to %lld: %lld window turns between its layers "
+                                             "(every %lld layers; a layer %.1f ms, a turn %.1f ms)\n", (long long) r,
+                                     (long long) (tp_gate.windows_run() - w0), (long long) every, layer_ms, win_ms);
                     } else {
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }
                     if (gate) strata::prefill::Prefill::set_share_blocked(false);
+                    if (batch_fatal) return false;
                     if (!run_ok) return false;
                     q = r;
                     if (q >= b0) continue;
@@ -13795,7 +13853,7 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "xestrata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                      (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     }
-                    if (decode_share <= 0.0 || !batch_on()) continue;
+                    if (decode_share <= 0.0 || !batch_on() || gated) continue;   // (gated: the windows ran in the chunk)
                     const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     const auto td = Clock::now();
                     in_prompt_read = true;
