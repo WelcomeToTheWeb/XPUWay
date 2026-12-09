@@ -1851,7 +1851,7 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
                              for x in t["files"]) and \
             all(p[4].is_file() and p[4].stat().st_size == p[2] for p in t["parts"])
         t["config"] = next((m["id"] for m in models() if not m.get("error") and
-                            Path(arg_of(m["cfg"], "--native") or "/").parent == t["dir"]), None)
+                            Path(arg_of(undo_layout(m["cfg"]), "--native") or "/").parent == t["dir"]), None)
         out.append(t)
     return sorted(out, key=lambda t: t["download"])
 
