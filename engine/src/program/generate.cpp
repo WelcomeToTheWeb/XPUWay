@@ -6017,11 +6017,18 @@ int main(int argc, char** argv) {
         // The batched prompt path's chunk buffers are allocated later, so reserve room for them here.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
-        // a layer split's first stage: its prompt path's buffers and ring, counted (see stage_room)
+        // a layer split's first stage: its prompt path's buffers and ring, counted (see stage_room).  The tensor
+        // layout's GPU 0 too, with the bulk exchanges' device copy (tp_ring_bulk_prepare: a chunk's rows of floats):
+        // its cache must hold every expert, and upstream's estimate below kept 2880 MiB out of it at a 4096-token
+        // chunk where the prompt path took ~1.1 GiB (Q8_0 halves on two B70s, 2026-12-09: 1.42 GiB went after the
+        // cache with the verify windows and the draft heads, at 32K x 4, 128K x 2 and 262K x 2 alike).
+        const bool tp_start = !o.tp_pack.empty();
+        const uint64_t tp_bulk = tp_start ? (uint64_t) o.prefill_chunk * (uint64_t) g.n_embd * sizeof(float) : 0;
         const int64_t prefill_mib =
             (o.prefill_chunk > 0 && !borrow)
-                ? (multi_gpu ? (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk) >> 20) + 1
-                             : 160 + (o.prefill_chunk * 680) / 1024)
+                ? (multi_gpu || tp_start
+                       ? (int64_t) ((strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk) + tp_bulk) >> 20u) + 1
+                       : 160 + (o.prefill_chunk * 680) / 1024)
                 : 0;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t mtp_bind = 0, reserve = 0, slots = 0, lat_rings = 0;
@@ -6143,9 +6150,10 @@ int main(int argc, char** argv) {
         }
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "xestrata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
-                             "draft head; %lld MiB of it the matrix library's) -> %d slots\n",
+                             "draft head, +%lld MiB for the prompt path's buffers; %lld MiB of it the matrix library's) "
+                             "-> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
-                     (long long) (blas_bytes >> 20), o.expert_cache);
+                     (long long) prefill_mib, (long long) (blas_bytes >> 20), o.expert_cache);
         // #496 (upstream e1ee248, 4731a9b): the verify window cannot start without a cache, and a cache too small to
         // lend the prompt path a 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without
         // --prefill) makes it allocate its own on top - more than the reserve.  When the default reserve leaves less
