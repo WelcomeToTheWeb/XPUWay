@@ -290,6 +290,7 @@ def installed_state(t: dict) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------------------------------- wizard
+IMAGE_GB = {"Q8_0": 20, "Q6_K": 16, "Q4_K_M": 12}     # Qwen-Image-2.1-Turbo's download, about, per quant
 STEPS = ["family", "model", "quant", "cards", "params", "options", "vision", "images", "access", "finish"]
 STEP_TITLE = {"family": "Family", "model": "Model", "quant": "Quant", "cards": "Cards", "params": "Parameters",
               "options": "Engine options",
@@ -306,6 +307,7 @@ class Wizard:
         self.step = 0
         self.idx = 0                    # the row under the cursor in the current step
         self.err = ""
+        self._disk = None               # (key, time, X.disk_need) - Wizard.disk keeps it a few seconds
         self.edit = None                # (field, buffer) while a text field is typed
         self.gi = self.vi = self.ti = 0
         self.e: dict | None = None
@@ -705,11 +707,32 @@ class Wizard:
             self.f["key"] = self.X.new_api_key()
 
     # -- checks and the result
+    def disk(self) -> dict | None:
+        """The disk a Finish that downloads needs (X.disk_need, with the pictures when they are added too), or None
+        when nothing is downloaded.  Kept a few seconds: the summary is drawn often, the files are stat'ed each time."""
+        X, f = self.X, self.f
+        if self.m is not None or self.t is None or not hasattr(X, "disk_need"):
+            return None
+        extra = int(IMAGE_GB.get(f["images"], 20) * 1e9) if f["images"] and not self.had_images else 0
+        key = (self.t.get("id"), extra)
+        now = time.monotonic()
+        if self._disk is not None and self._disk[0] == key and now - self._disk[1] < 5:
+            return self._disk[2]
+        try:
+            need = X.disk_need(self.e, self.t, extra=extra)
+        except (OSError, ValueError, KeyError):
+            need = None
+        self._disk = (key, now, need)
+        return need
+
     def check(self) -> str:
         """Why Finish cannot go ahead ("" when it can)."""
         f, X = self.f, self.X
         if self.e is None or (self.m is None and self.t is None):
             return "pick a family, a model and a quant first"
+        need = self.disk()
+        if need is not None and X.disk_error(need):
+            return X.disk_error(need)
         if not f["gpus"]:
             return "no card can run this model here"
         if not f["port"].isdigit() or not 1024 <= int(f["port"]) <= 65535:
@@ -793,11 +816,16 @@ class Wizard:
         if self.m is None and self.t is not None:
             out.append((f"Download {self.t['label']}: {self.t['download'] / 1e9:.1f} GB from {self.e['repo']}, "
                         "check every file, pack it for the engine", "text"))
+            need = self.disk()
+            if need is not None:
+                err = X.disk_error(need)
+                out.append((err, "bad") if err else
+                           (f"  {need['free'] / 1e9:.0f} GB free on that disk: it fits", "mute"))
         out.append(("Write the settings into " + (f"configs/{self.m['id']}.json" if self.m else
                                                    f"configs/{(self.t or {}).get('id', '?')}.json"), "text"))
         if f["images"] and not self.had_images:
             out.append((f"Add image generation (Qwen-Image-2.1-Turbo {f['images']}, about "
-                        f"{ {'Q8_0': 20, 'Q6_K': 16, 'Q4_K_M': 12}.get(f['images'], 20)} GB download)", "text"))
+                        f"{IMAGE_GB.get(f['images'], 20)} GB download)", "text"))
         elif not f["images"] and self.had_images:
             out.append(("Take image generation out (its files stay)", "text"))
         if f["save"]:

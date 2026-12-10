@@ -2726,14 +2726,34 @@ def update_size(e: dict, t: dict, say=print, progress=None) -> bool:
     return True
 
 
+FETCH_HEADROOM = 4 * GiB
+
+
+def disk_need(e: dict, t: dict, plan: dict | None = None, extra: int = 0) -> dict:
+    """What a fetch of size `t` needs on its disk: the bytes still to download (a resumed download counts what its
+    .part files hold), `extra` more (pictures added with it), the headroom kept free, and what the disk has."""
+    plan = plan or fetch_plan(e, t)
+    return {"bytes": plan["bytes"] + extra, "headroom": FETCH_HEADROOM, "free": disk_free(Path(t["dir"]))}
+
+
+def disk_error(need: dict) -> str:
+    """Why the disk cannot take a download ("" when it can)."""
+    short = need["bytes"] + need["headroom"] - need["free"]
+    if short <= 0:
+        return ""
+    return (f"not enough disk: {need['bytes'] / 1e9:.1f} GB to download + {need['headroom'] / GiB:.0f} GiB kept free, "
+            f"{need['free'] / 1e9:.1f} GB free - free {short / 1e9:.1f} GB more or pick a smaller quant")
+
+
 def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
     """Download size `t` of variant `e` (resumable, every file checked against the Hub's sha256): its shards, the files
     that go beside it (a .strata model's tokenizer.json and chat template, a QSA indexer), its vision encoder and its
     drafter; build the pack the GGUF families need and the tokenizer the server reads; write its config.  Returns the
     new config's id, or None (every failure says why)."""
     plan = fetch_plan(e, t)
-    if disk_free(t["dir"]) < plan["bytes"] + 4 * GiB:
-        say(f"not enough disk: {plan['bytes'] / 1e9:.0f} GB to download, {disk_free(t['dir']) / 1e9:.0f} GB free")
+    err = disk_error(disk_need(e, t, plan))
+    if err:
+        say(err)
         return None
     t["dir"].mkdir(parents=True, exist_ok=True)
     for name, src in plan["link"].items():
