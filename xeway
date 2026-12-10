@@ -3814,15 +3814,27 @@ def tp_halves(cfg: dict) -> dict:
 
 # The tensor layout runs only with every expert half resident on both cards (the engine refuses a partial cache:
 # "verify: tensor parallel needs every expert resident on both GPUs").  GPU 0 carries the most: its expert cache is
-# sized from what is free after the dense half, the KV and the batch slots, less the reserve (pictures), the draft
-# head and the prompt path's own buffers.  Calibrated 2026-12-08 on two B70s (engine logs, "expert cache auto"):
-# Q8_0 262K x 2 had 23.08 GiB free and fit 9305 of 10240 slots (1.46 GiB short); 128K x 2 had 25.83 and fit all;
-# UD-Q4_K_XL 524K x 1 had 25.11.  free = card - dense half - KV - (TP_SOLO, or TP_BATCH a slot at 2 or more).
-TP_SOLO = 0.47 * GiB          # one request: its session's buffers past the KV
-TP_BATCH = 1.27 * GiB         # each batch slot past its KV: its drafter, windows and the batch machinery
-TP_PROMPT = 2.81 * GiB        # the prompt path's own buffers when the cache has no slots to lend it
+# sized from what is free after the dense half and the sessions, less the reserve (pictures), the draft head and the
+# prompt path's own buffers.  free = card - dense half - sessions x TP_KV_SHARE x kv_token x context - TP_FIXED, the
+# sessions being one a batch slot and one more (a single request: one).  Fitted 2026-12-09 to the engine's own
+# figure ("expert cache auto: N GiB free") at five starts on two B70s, int8 KV: Q8_0 262K x 2 23.08, 128K x 2 25.83,
+# 32K x 4 27.30; UD-Q4_K_XL 128K x 6 22.64, 512K x 1 25.11.  The formula is within 0.2 GiB of each and never above
+# (0.66 below at x 6).  The first form (a KV and a slot term fitted on the two x 2 starts alone) was 3 GiB low at x 4
+# and 8 at x 6, and refused Q8_0 200K x 4, which the engine has room for.
+TP_KV_SHARE = 0.66            # a TP session's bytes a token against the family's kv_token (half the KV heads, and more)
+TP_FIXED = 2.75 * GiB         # the rest gone before the cache is sized: the dense half's buffers, the head, the runtime
 TP_DRAFT = 0.30 * GiB         # the draft head, bound after the cache
 TP_SPARE = 0.25 * GiB         # left over, for the start-to-start drift of the free memory
+
+
+def tp_prompt(cfg: dict) -> float:
+    """What GPU 0 keeps out of its expert cache for the prompt path's own buffers (the tensor layout lends it no cache
+    slots): upstream's estimate, 160 MiB and 680 KiB a token of the chunk, which a TP engine before 2026-12-10 took
+    as it is.  Later engines count the buffers (Prefill::bytes_needed: ~1.1 GiB at 4096 against this 2.81), so this
+    is an upper bound.  --prefill auto is a 2048-token chunk there (no cache to lend from); none is counted as auto."""
+    v = arg_of(cfg, "--prefill")
+    chunk = int(v) if v and v.isdigit() and int(v) > 0 else 2048
+    return (160 + chunk * 680 / 1024) * 2 ** 20
 
 
 def tp_experts(pack: str) -> tuple[int, int] | None:
@@ -3864,11 +3876,11 @@ def tp_fit(cfg: dict, ctx: int | None = None, par: int | None = None, card: floa
     res = arg_of(cfg, "--vram-reserve-mib")
     reserve = (int(res) if res and res.isdigit() else 768) * 2 ** 20
     n, blob = ex
-    need = n * blob + reserve + TP_DRAFT + TP_PROMPT + TP_SPARE
+    need = n * blob + reserve + TP_DRAFT + tp_prompt(cfg) + TP_SPARE
+    sessions = 1 if par == 1 else par + 1
 
     def free_at(c: int) -> float:
-        return card - dense - e["kv_token"] * c * par - e["seq_gib"] * GiB * par - \
-            (TP_SOLO if par == 1 else TP_BATCH * par)
+        return card - dense - sessions * TP_KV_SHARE * e["kv_token"] * c - TP_FIXED
     best = max((c for c in CONTEXTS if c <= e.get("max_ctx", c) and free_at(c) >= need), default=0)
     return {"fits": free_at(ctx) >= need, "need": need, "free": free_at(ctx), "experts": n, "best": best,
             "reserve": reserve}

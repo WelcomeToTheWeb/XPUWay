@@ -472,7 +472,7 @@ class ManyCards(unittest.TestCase):
 class TensorFit(unittest.TestCase):
     """The tensor layout's fit (tp_fit): every expert half on GPU 0 beside the KV, the slots and the reserve.  The
     figures are Qwen4-35B-A3B Q8_0's halves on a 31.89 GiB B70 (2026-12-08: 262K x 2 with pictures refused, 128K x 2
-    fit)."""
+    fit; 2026-12-09: 32K x 4 had 27.30 GiB free where the cache was sized)."""
 
     def setUp(self):
         import tempfile
@@ -496,25 +496,44 @@ class TensorFit(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def cfg(self, ctx, reserve=None):
+    def cfg(self, ctx, reserve=None, par=2, prefill=None):
         a = ["--tp-device", "1", "--max-context", str(ctx)] + (["--vram-reserve-mib", str(reserve)] if reserve else [])
-        return {"args": a, "parallel": 2}
+        return {"args": a + (["--prefill", str(prefill)] if prefill else []), "parallel": par}
 
     def test_experts_read_from_the_pack(self):
         self.assertEqual(X.tp_experts(X.tp_halves({})["pack"][0]), (10240, 1671168))
 
     def test_q8_with_pictures_refused_at_256k_fits_at_128k(self):
         card = 31.89 * X.GiB
-        ft = X.tp_fit(self.cfg(262144, 5632), card=card)
+        ft = X.tp_fit(self.cfg(262144, 5632, prefill=4096), card=card)   # the 12-08 config's chunk
         self.assertFalse(ft["fits"])
         self.assertEqual(ft["best"], 131072)
-        self.assertTrue(X.tp_fit(self.cfg(131072, 5632), card=card)["fits"])
+        self.assertTrue(X.tp_fit(self.cfg(131072, 5632, prefill=4096), card=card)["fits"])
         words = X.tp_fit_words({"id": "q8"}, ft, 262144, 2)
         self.assertIn("all 10240 expert halves", words)
         self.assertIn("xeway set q8 context 131072", words)
 
     def test_without_pictures_256k_fits(self):
         self.assertTrue(X.tp_fit(self.cfg(262144), card=31.89 * X.GiB)["fits"])
+
+    def test_free_never_above_the_engines(self):
+        # the engine's "expert cache auto: N GiB free" at the starts the formula was fitted to (Q8_0, int8 KV)
+        for ctx, par, engine in ((262144, 2, 23.08), (131072, 2, 25.83), (32768, 4, 27.30)):
+            free = X.tp_fit(self.cfg(ctx, par=par), card=31.89 * X.GiB)["free"] / X.GiB
+            self.assertLessEqual(free, engine, (ctx, par))
+            self.assertGreater(free, engine - 0.3, (ctx, par))
+
+    def test_q8_200k_four_at_once_fits(self):
+        # refused by the first form, which was 3 GiB low at four requests
+        ft = X.tp_fit(self.cfg(204800, 512, par=4, prefill=4096), card=31.89 * X.GiB)
+        self.assertTrue(ft["fits"])
+        self.assertGreater(ft["free"] - ft["need"], 1.0 * X.GiB)
+
+    def test_prompt_buffers_follow_the_chunk(self):
+        self.assertAlmostEqual(X.tp_prompt(self.cfg(1, prefill=4096)) / 2 ** 20, 2880)
+        self.assertAlmostEqual(X.tp_prompt(self.cfg(1, prefill=1024)) / 2 ** 20, 840)
+        self.assertEqual(X.tp_prompt(self.cfg(1)), X.tp_prompt(self.cfg(1, prefill=2048)))
+        self.assertEqual(X.tp_prompt({"args": ["--prefill", "auto"]}), X.tp_prompt(self.cfg(1, prefill=2048)))
 
     def test_not_tensor_or_unpacked_cannot_tell(self):
         self.assertIsNone(X.tp_fit({"args": ["--max-context", "262144"]}, card=31.89 * X.GiB))
