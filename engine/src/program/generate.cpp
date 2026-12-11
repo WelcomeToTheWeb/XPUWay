@@ -169,6 +169,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include "strata/core/tp_agree.hpp"
 #include "strata/core/tp_worker.hpp"
 #include "strata/core/tp_layer_gate.hpp"
 #include "strata/kernels/tp_exchange.hpp"
@@ -9346,6 +9347,29 @@ int main(int argc, char** argv) {
         // tensor parallel: GPU 1's prompt path runs on the worker ahead of GPU 0's callbacks (their exchanges keep
         // them in step), so GPU 1 saves its part at a checkpoint position itself, and GPU 0 waits for it there
         std::condition_variable part_cv;
+        // tensor parallel: after each chunk both GPUs' drafters make their prompt K/V the same way (E-9 on both, or the
+        // drafter's own pass on both: its ring exchanges need the other GPU's), see tp_agree.hpp
+        strata::core::TpAgree tp_agree;
+        // the longest one GPU waits there for the other's word: under the watchdog's 60 s, longer than a chunk's read
+        constexpr std::chrono::milliseconds kTpAgreeWait{45000};
+        // both GPUs ask, at the chunk starting at p0, whether E-9 would take it (`can`: this GPU's answer); the answer
+        // is both GPUs' AND.  false with `e` set: the other GPU never came.  A disagreement is logged each time.
+        auto tp_agree_on = [&](int gpu, int64_t p0, bool can, const char* why, std::string& e) -> int {
+            bool both = false, theirs = false;
+            if (tp_agree.meet(gpu, p0, can, both, theirs, kTpAgreeWait) != strata::core::TpAgree::Result::kAgreed) {
+                e = "tensor parallel: GPU " + std::to_string(1 - gpu) + " did not reach the end of the prompt chunk at " +
+                    std::to_string(p0) + " (draft K/V)";
+                return -1;
+            }
+            if (can != theirs && can)   // said once per disagreement, by the GPU that could
+                std::fprintf(stderr, "xestrata serve: tensor parallel: at the chunk from token %lld GPU %d could batch "
+                                     "the draft layer's prompt K/V and GPU %d could not; both run the drafter's own "
+                                     "pass\n", (long long) p0, gpu, 1 - gpu);
+            else if (can != theirs)
+                std::fprintf(stderr, "xestrata serve: tensor parallel: at the chunk from token %lld GPU %d declined the "
+                                     "batched draft K/V: %s\n", (long long) p0, gpu, why != nullptr ? why : "(no reason)");
+            return both ? 1 : 0;
+        };
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed.  `parts`: the stages'
         // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
         // A staged checkpoint (see ckpt_staging): its tokens, and whether it is the tail kind; -1 when none is staged.
@@ -9485,7 +9509,15 @@ int main(int argc, char** argv) {
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
-                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                if (tp_st && dkv.try_batched && tp_mtp.loaded()) {   // tensor parallel: GPU 1 takes the same branch
+                    const bool can = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why, true);
+                    if (!e.empty()) return false;
+                    const int both = tp_agree_on(0, p0, can, why, e);
+                    if (both < 0) return false;
+                    if (both == 1) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                } else if (dkv.try_batched) {
+                    batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                }
                 // the tensor-parallel layout: the drafter's own pass on each GPU from its own rows (GPU 1's prompt
                 // path runs its own beside this one), not mirrored from GPU 0's
                 if (tp_st && use_mtp && mtp.loaded() && !batched && e.empty()) {
@@ -9581,11 +9613,17 @@ int main(int argc, char** argv) {
         // the tensor-parallel layout: GPU 1's drafter takes its half of the prompt's draft K/V from its own rows
         if (tp_st) {
             tp_st->sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-                if (!use_mtp || !tp_mtp.loaded()) return true;
+                if (!use_mtp || !tp_mtp.loaded() || !mtp.loaded()) return true;
                 std::vector<int32_t> nxt((size_t) T);
                 for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
                 const char* why = nullptr;
-                if (tp_st->sp.draft_kv(tp_mtp, R_rows, nxt.data(), T, p0, e, &why)) return true;
+                // the same branch as GPU 0's (tp_agree_on): E-9 here while GPU 0 runs the drafter's own pass would
+                // leave GPU 0's drafter ring exchanges with no partner
+                const bool can = tp_st->sp.draft_kv(tp_mtp, R_rows, nxt.data(), T, p0, e, &why, true);
+                if (!e.empty()) return false;
+                const int both = tp_agree_on(1, p0, can, why, e);
+                if (both < 0) return false;
+                if (both == 1 && tp_st->sp.draft_kv(tp_mtp, R_rows, nxt.data(), T, p0, e, &why)) return true;
                 return e.empty() && tp_mtp.prefill(R_rows, nxt.data(), T, p0, e);   // GPU 0's runs its own beside it
             };
             // its part of each periodic checkpoint, on the worker thread when it has read up to `done` (its stream

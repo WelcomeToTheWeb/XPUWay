@@ -190,8 +190,10 @@ public:
     /// another device, too little scratch; STRATA_MTP_BATCH=0), the caller runs the drafter's own pass.  Not
     /// bit-identical to that pass (FP16 products instead of Q8_1 activations): the drafts may differ, never the
     /// target's logits.  `why` (optional): on a decline (false, `err` empty) the reason, a static string.
+    /// `check_only`: every decline test and nothing else (no GPU work): true when a call without it would batch
+    /// (the tensor-parallel layout asks both GPUs first, so both take the same branch: core/tp_agree.hpp).
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
-                  std::string& err, const char** why = nullptr);
+                  std::string& err, const char** why = nullptr, bool check_only = false);
     Prefill();
     ~Prefill();
     Prefill(const Prefill&) = delete;
