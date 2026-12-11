@@ -11850,6 +11850,25 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // the decode windows' and the drafters' rings back to zero after a wait ran out (see the serve loop): both GPUs
+        // drained first, so no exchange is in flight.  false: a GPU did not drain or a ring could not be zeroed.
+        auto tp_rings_heal = [&]() -> bool {
+            const bool v = tp_ring.fail != nullptr && strata::kernels::tp_ring_failed(tp_ring);
+            const bool d = tp_ring_mtp.fail != nullptr && strata::kernels::tp_ring_failed(tp_ring_mtp);
+            if (!v && !d) return true;
+            bool ok = strata::gpu::device_sync();
+            {
+                const strata::core::OnDevice on(tp_st->dev);
+                ok = strata::gpu::device_sync() && ok;
+            }
+            if (ok && v) ok = strata::kernels::tp_ring_reset(tp_ring, 0, tp_st->dev);
+            if (ok && d) ok = strata::kernels::tp_ring_reset(tp_ring_mtp, 0, tp_st->dev);
+            std::fprintf(stderr, "xestrata serve: tensor parallel: a wait ran out in the %s exchanges since the last "
+                                 "command; both GPUs drained and the ring%s %s\n",
+                         v && d ? "decode windows' and the drafters'" : v ? "decode windows'" : "drafters'",
+                         v && d ? "s" : "", ok ? "start clean" : "could not be zeroed");
+            return ok;
+        };
         auto pipe_drain = [&]() -> bool {
             while (pipe_inflight())
                 if (!pump(false)) return false;
@@ -11888,6 +11907,31 @@ int main(int argc, char** argv) {
             if (!adapt_tick(true)) {
                 std::printf("ERR an adaptive refill failed\n");
                 return 1;
+            }
+            // tensor parallel: a wait in the drafters' exchanges that ran out sets their ring's fail word, and every
+            // later wait on it passes at once: each later draft adds a partial the other GPU never wrote (slower
+            // decoding, never a wrong token: the windows decide) with nothing to say so, until the engine restarts.
+            // With no slot decoding and no group in flight, both GPUs drain and the ring starts clean for this
+            // command.  The decode windows' ring is healed the same way, though a window whose wait ran out fails
+            // and ends the engine (exit 1, one slot or many; the server starts it again: window 11, 2026-12-10).
+            if (tp_st && !batch_on() && !(piped && pipe_inflight()) && !tp_rings_heal()) {
+                std::printf("ERR tensor parallel: zeroing an exchange ring failed\n");
+                return 1;
+            }
+            // XESTRATA_TP_RING_FAULT=<n> (test only, off by default): the n-th command (from 1) finds the drafters'
+            // ring's fail word set, as a wait that ran out leaves it: that command's drafts are garbage (its decoding
+            // slows), the next command heals the ring (above) and decodes at full speed again
+            if (tp_st) {
+                static const long ring_fault_at = [] {
+                    const char* v = strata::env_get("TP_RING_FAULT");
+                    return v != nullptr ? std::strtol(v, nullptr, 10) : 0L;
+                }();
+                static long commands = 0;
+                if (ring_fault_at > 0 && ++commands == ring_fault_at) {
+                    if (tp_ring_mtp.fail != nullptr) *reinterpret_cast<volatile uint32_t*>(tp_ring_mtp.fail) = 1;
+                    std::fprintf(stderr, "xestrata serve: XESTRATA_TP_RING_FAULT: the drafters' ring's fail word set at "
+                                         "command %ld (test only)\n", commands);
+                }
             }
             admit_slot = -1;
             if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
