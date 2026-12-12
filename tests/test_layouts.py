@@ -1,11 +1,14 @@
 """xeway's layouts and fit figures, without a GPU: the cards and the layer count are given.
 Run: python3 -m unittest discover -s tests"""
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.argv = ["xeway"]
@@ -289,6 +292,65 @@ class ManyCards(unittest.TestCase):
         self.assertEqual(X.gpus_of(cfg), 2)
         self.assertEqual(X.cards_of(cfg), [C, D])
 
+    def split_cfg(self):
+        """A Flash-Next 2-card config: a split itself, its shared pass on, as the owner's."""
+        cfg = {"exe": "/r/engine/strata", "gpu_pci": A, "parallel": 2, "layer_split": "24",
+               "args": ["--native", "/m/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", "--pack", "/p/pack",
+                        "--mtp", "/mtp/rt", "--max-context", "131072", "--expert-profile-save", "/s/profile-x.bin",
+                        "--resident-budget-gib", "14", "--vram-reserve-mib", "512", "--layer-split", "24",
+                        "--split-device", B, "--vram-reserve-later-mib", "861", "--no-prefill-borrow"],
+               "env": {"ONEAPI_DEVICE_SELECTOR": "level_zero:0,1", "STRATA_SHARE": "1", "STRATA_SHARE_PIECE": "1024",
+                       "STRATA_PIPED_MTP": "1"},
+               "xeway": {"family": "unsloth", "shared_restore": {"env": {"STRATA_SHARE": None}, "args": {}}}}
+        return json.loads(json.dumps(cfg))
+
+    def flash_next(self):
+        return [mock.patch.object(X, "tp_missing", lambda cfg: []), mock.patch.object(X, "tp_release", lambda cfg: True),
+                mock.patch.object(X, "model_need", lambda m: {"resident": 46.8 * GiB})]
+
+    def test_flash_next_split_to_tensor_and_back(self):
+        with contextlib.ExitStack() as st:
+            [st.enter_context(p) for p in self.flash_next()]
+            base = self.split_cfg()
+            self.assertEqual(X.layout_choices({"id": "x", "cfg": base})[0], ["one", "split", "tensor"])
+            cfg = X.layout_cfg(base, "tensor")
+            self.assertEqual(X.layout_choices({"id": "x", "cfg": cfg})[0], ["one", "split", "tensor"])
+        lay = X.layout_of(cfg)
+        self.assertEqual((lay["layout"], lay["cards"]), ("tensor", [A, B]))
+        self.assertEqual((X.layout_style(cfg), X.gpus_of(cfg), X.shared_on(cfg)), ("split", 2, False))
+        for flag in ("--layer-split", "--split-device", "--vram-reserve-later-mib"):
+            self.assertIsNone(X.arg_of(cfg, flag))
+        self.assertNotIn("layer_split", cfg)
+        self.assertNotIn("STRATA_SHARE", cfg["env"])
+        self.assertEqual(X.arg_of(cfg, "--resident-budget-gib"), "26")
+        self.assertEqual(X.arg_of(cfg, "--mtp"), "/p/pack-tp2-r0/mtp-rt")
+        back = X.undo_layout(cfg)
+        self.assertEqual(sorted(back.pop("args")), sorted(base.pop("args")))
+        self.assertEqual(back, base)
+
+    def test_flash_next_tensor_takes_no_other_layout_directly(self):
+        with self.assertRaises(ValueError):
+            X.layout_cfg(self.split_cfg(), "replicas")
+
+    def test_flash_next_set_layout_round_trip(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as st:
+            [st.enter_context(p) for p in self.flash_next()]
+            path = Path(d, "x.json")
+            path.write_text(json.dumps(self.split_cfg()))
+            m = {"id": "x", "path": str(path), "cfg": self.split_cfg()}
+            X.set_layout(m, "tensor")
+            self.assertEqual(X.layout_of(json.loads(path.read_text()))["layout"], "tensor")
+            with mock.patch.object(X, "gpus_error", lambda *a: ""), mock.patch.object(X, "host_memory", lambda: {}):
+                X.set_layout(m, "split")
+            now = json.loads(path.read_text())
+            self.assertEqual((X.layout_of(now)["layout"], X.arg_of(now, "--layer-split")), ("split", "24"))
+            self.assertTrue(X.shared_on(now))
+            self.assertEqual(now["env"]["STRATA_SHARE"], "1")
+
+    def test_flash_next_not_offered_without_the_engine(self):
+        with mock.patch.object(X, "tp_release", lambda cfg: False):
+            self.assertEqual(X.layout_choices({"id": "x", "cfg": self.split_cfg()})[0], ["one", "split"])
+
     def test_tensor_keeps_pictures_and_video(self):
         miss, need = X.tp_missing, X.model_need
         X.tp_missing, X.model_need = (lambda cfg: []), (lambda m: {"resident": 20 * GiB})
@@ -501,7 +563,20 @@ class TensorFit(unittest.TestCase):
         return {"args": a + (["--prefill", str(prefill)] if prefill else []), "parallel": par}
 
     def test_experts_read_from_the_pack(self):
-        self.assertEqual(X.tp_experts(X.tp_halves({})["pack"][0]), (10240, 1671168))
+        self.assertEqual(X.tp_experts(X.tp_halves({})["pack"][0]), (10240, 1671168, 10240 * 1671168))
+
+    def test_mixed_sizes_count_each_layers_own_with_a_ranking(self):
+        # Flash-Next UD-IQ3_XXS: the largest expert times all of them was 7 GiB above what the engine holds
+        pack = Path(X.tp_halves({})["pack"][0])
+        (pack / "native_experts.txt").write_text("# x (n_expert 512, total 0)\n0 22 20 0 1331200 0 0 0\n"
+                                                 "1 22 20 0 985600 0 0 0\n")
+        self.assertEqual(X.tp_experts(str(pack)), (1024, 1331200, 512 * (1331200 + 985600)))
+        cfg, card = self.cfg(131072), 31.89 * X.GiB
+        uniform = X.tp_fit(cfg, card=card)["need"]
+        ranking = pack / "profile.bin"
+        ranking.write_bytes(b"STRP")
+        cfg["args"] += ["--expert-profile", str(ranking)]
+        self.assertEqual(uniform - X.tp_fit(cfg, card=card)["need"], 512 * (1331200 - 985600))
 
     def test_q8_with_pictures_refused_at_256k_fits_at_128k(self):
         card = 31.89 * X.GiB
@@ -534,6 +609,11 @@ class TensorFit(unittest.TestCase):
         self.assertAlmostEqual(X.tp_prompt(self.cfg(1, prefill=1024)) / 2 ** 20, 840)
         self.assertEqual(X.tp_prompt(self.cfg(1)), X.tp_prompt(self.cfg(1, prefill=2048)))
         self.assertEqual(X.tp_prompt({"args": ["--prefill", "auto"]}), X.tp_prompt(self.cfg(1, prefill=2048)))
+        fn = {"xeway": {"layout_restore": {"base": "split"}}}                     # Flash-Next: the engine's own figures
+        for chunk, mib in ((2048, 699), (4096, 1489)):
+            got = X.tp_prompt({**fn, "args": ["--prefill", str(chunk)]}) / 2 ** 20
+            self.assertTrue(mib <= got <= mib + 64, (chunk, got))
+        self.assertGreater(X.tp_prompt({**fn, "args": ["--prefill", "8192"]}) / 2 ** 20, 5000)   # not measured
 
     def test_not_tensor_or_unpacked_cannot_tell(self):
         self.assertIsNone(X.tp_fit({"args": ["--max-context", "262144"]}, card=31.89 * X.GiB))

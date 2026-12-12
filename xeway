@@ -40,11 +40,16 @@
                            tensor parallel (both cards run every layer, each half of it: faster decode up to four
                            chats, prompts read slower, no image generation; from six chats the split is faster). On
                            four, six or eight cards tensor runs a pair on each two, behind one server (not yet run on
-                           four cards). A card pair that cannot run it goes back to the layer split at the start
+                           four cards). A card pair that cannot run it goes back to the layer split at the start.
+                           Qwen3.8-Flash-Next: split, or tensor on a release built with it (one chat decodes about a
+                           third faster, long prompts read about a quarter slower; 128K is one chat at a time there)
     xeway set ID ple disk|ram
                            where a Flash-Next or Qwen4 model's n-gram table is read from: disk (the default; the table
                            never sits in RAM) or ram (read into RAM at the start, locked there when ulimit -l allows:
                            prompts start ~2-9% sooner, decode the same; costs the table's size in RAM, ~11-27 GiB)
+    xeway set ID compiler default|VERSION
+                           which installed version of Intel's GPU compiler builds the engine's kernels (XeWay keeps its
+                           own copy and kernel cache of it); the first start with another one takes about 8 minutes
     xeway halves ID       the tensor layout's halves of model ID (its file cut in two and packed; once, about as much
                            disk again as the model)
     xeway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs KEY=VALUE[,KEY=VALUE]]...]
@@ -852,6 +857,10 @@ def launch_gap(m: dict) -> str | None:
     for p in (rel / ".venv/bin/python", rel / "serve/server.py", Path(cfg["exe"])):
         if not p.exists():
             return f"{p} is missing (release {rel})"
+    ver = compiler_of(cfg)
+    if ver and igc_version(IGC_DIR / ver) != ver:      # the server would pass over the missing folder and fill this
+        return (f"its GPU compiler {ver} is missing ({IGC_DIR / ver}); "             # compiler's cache with another's
+                f"xeway set {m['id']} compiler default uses the system's")
     return None
 
 
@@ -3278,6 +3287,9 @@ def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, g
     if cards:
         cards = card_list(cards)
         gpus = len(cards)
+    if arg_of(cfg, "--tp-device") and layout_style(cfg) == "split" and (
+            cards or split_at or (gpus is not None and gpus != gpus_of(cfg))):
+        cfg = undo_layout(cfg)                 # Flash-Next off the tensor layout: its split, then the cards asked for
     on_one = bool((cfg.get("xeway") or {}).get("all_cards"))
     if gpus is not None and gpus > 1 and gpus_of(all_cards_cfg(cfg)) > 1 and (
             cards or split_at or gpus != gpus_of(cfg)):
@@ -3741,13 +3753,15 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
     layout.  The cards are checked first, so a refusal leaves the config as it was.  The tensor layout's halves are
     made first where they are missing (minutes; `say` hears how it goes)."""
     cards = card_list(p["cards"]) if p.get("cards") else None
-    miss = tp_missing(m["cfg"]) if p.get("layout") == "tensor" and layout_style(m["cfg"]) != "split" else []
+    miss = tp_missing(m["cfg"]) if p.get("layout") == "tensor" else []
     if any(TP_ENGINE in x for x in miss):                   # no halves help a release without the engine
         raise ValueError(next(x for x in miss if TP_ENGINE in x))
     if miss:
         make_tp_halves(m, say or (lambda *a, **k: None), progress)
     if p.get("layout"):
-        if layout_style(m["cfg"]) == "split":          # Flash-Next's own split: the cards setting, then the points
+        if layout_style(m["cfg"]) == "split" and p["layout"] != "tensor":    # Flash-Next's own split: the cards
+            if arg_of(m["cfg"], "--tp-device"):                              # setting, then the points
+                set_layout(m, "split")
             p = {**p, "gpus": 1 if p["layout"] == "one" else
                  (len(cards) if cards else p.get("gpus") if (p.get("gpus") or 0) > 1 else gpus_of(all_cards_cfg(m["cfg"])))}
         else:
@@ -3794,7 +3808,8 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
 # the first card).  "replicas": a full copy of the model on each card behind one server ("replicas", each copy its own
 # concurrency).  "helper": the model on its card, the second card an extra expert cache (--expert-cache-device1 MiB).
 # Flash-Next's 2-card configs are already a split (their "cards" setting turns it off and on, all_cards_cfg); for them
-# only the split point is set here.  A one-card config (Qwen4-35B-A3B, Qwen3.6) gets any of the four: what a layout
+# the split point is set here, and the tensor layout, whose restore record says it came from a split ("base").  A
+# one-card config (Qwen4-35B-A3B, Qwen3.6) gets any of the four: what a layout
 # changes is kept in "xeway.layout_restore" and put back before the next one is written.
 LAYOUTS = ("one", "split", "tensor", "replicas", "helper")
 LAYOUT_WORDS = {"one": "one card", "split": "layer split", "tensor": "tensor parallel", "replicas": "a copy per card",
@@ -3847,8 +3862,9 @@ def model_layers(cfg: dict) -> int | None:
 def layout_style(cfg: dict) -> str:
     """"split": a config whose full layout is a layer split (Flash-Next's 2-card configs: the cards setting and a split
     point); "any": a one-card config (all four layouts)."""
-    if (cfg.get("xeway") or {}).get("layout_restore"):
-        return "any"
+    rs = (cfg.get("xeway") or {}).get("layout_restore")
+    if rs:
+        return rs.get("base") or "any"
     return "split" if gpus_of(all_cards_cfg(cfg)) > 1 else "any"
 
 
@@ -3879,21 +3895,36 @@ def layout_of(cfg: dict) -> dict:
     return {"layout": "one", "split_at": at, "helper_mib": None, "cards": cards}
 
 
+def tp_family(e: dict | None) -> bool:
+    """Whether a family's shape has a halved one (engine/include/strata/core/geometries/*_tp2.hpp): Qwen4-35B-A3B, and
+    Qwen3.8-Flash-Next's GGUF families (2026-12-12: one chat +40% decode on two B70s, prompts read slower)."""
+    return bool(e) and e.get("kind") == "gguf" and not e.get("plain") and e.get("arch") == "qwen" and \
+        (e.get("geometry") or "flash_next") in ("qwen4_35b_a3b", "flash_next")
+
+
+def tp_release(cfg: dict) -> bool:
+    """Whether the config's release has the tensor layout's engine."""
+    return (release_of(cfg) / "engine" / TP_ENGINE).is_file()
+
+
 def layout_choices(m: dict) -> tuple[list[str], str]:
     """The layouts model `m` can be set to on this machine, and why the others are missing."""
     have = [p for p, _ in _intel_cards()]
     if len(have) < 2:
         return ["one"], "this machine has one card"
     cfg = m["cfg"]
-    if layout_style(cfg) == "split":
-        return ["one", "split"], "a Flash-Next config: one card or its layer split"
     e = family_of(m)
+    if layout_style(cfg) == "split":
+        if tp_family(e) and tp_release(cfg):
+            return ["one", "split", "tensor"], "a Flash-Next config: one card, its layer split or tensor parallel"
+        return ["one", "split"], "a Flash-Next config: one card or its layer split" + \
+            (" (tensor parallel: from a release with its engine)" if tp_family(e) else "")
     if e and e.get("plain") and e.get("kind") == "gguf":
         return ["one", "split"], "the plain engine: one card or a layer split"
     if not (e and e.get("one_card") and e.get("arch") == "qwen"):
         return ["one"], "more cards are offered for the Qwen4-35B-A3B and Qwen3.6-35B-A3B families"
-    if e.get("geometry") != "qwen4_35b_a3b":
-        return [x for x in LAYOUTS if x != "tensor"], "tensor parallel: the Qwen4-35B-A3B family only"
+    if not tp_family(e):
+        return [x for x in LAYOUTS if x != "tensor"], "tensor parallel: Qwen4-35B-A3B and Qwen3.8-Flash-Next only"
     return list(LAYOUTS), ""
 
 
@@ -3936,14 +3967,18 @@ def tp_prompt(cfg: dict) -> float:
     """What GPU 0 keeps out of its expert cache for the prompt path's own buffers (the tensor layout lends it no cache
     slots): upstream's estimate, 160 MiB and 680 KiB a token of the chunk, which a TP engine before 2026-12-10 took
     as it is.  Later engines count the buffers (Prefill::bytes_needed: ~1.1 GiB at 4096 against this 2.81), so this
-    is an upper bound.  --prefill auto is a 2048-token chunk there (no cache to lend from); none is counted as auto."""
+    is an upper bound.  --prefill auto is a 2048-token chunk there (no cache to lend from); none is counted as auto.
+    Flash-Next (every engine that has its halves is later): as measured 2026-12-12, 699 MiB at 2048 and 1489 at 4096."""
     v = arg_of(cfg, "--prefill")
     chunk = int(v) if v and v.isdigit() and int(v) > 0 else 2048
+    if ((cfg.get("xeway") or {}).get("layout_restore") or {}).get("base") == "split" and chunk <= 4096:
+        return chunk * 1489 / 4096 * 2 ** 20
     return (160 + chunk * 680 / 1024) * 2 ** 20
 
 
-def tp_experts(pack: str) -> tuple[int, int] | None:
-    """A half pack's expert count and its largest blob (bytes), from its native_experts.txt; None without one."""
+def tp_experts(pack: str) -> tuple[int, int, int] | None:
+    """A half pack's expert count, its largest blob and all its blobs (bytes; they differ between layers where the
+    quant does), from its native_experts.txt; None without one."""
     import re
     try:
         lines = Path(pack, "native_experts.txt").read_text().splitlines()
@@ -3952,10 +3987,13 @@ def tp_experts(pack: str) -> tuple[int, int] | None:
     mt = re.search(r"n_expert (\d+)", lines[0]) if lines else None
     rows = [ln.split() for ln in lines[1:] if ln.strip() and not ln.startswith("#")]
     try:
-        blob = max(int(r[4]) for r in rows)
+        blobs = [(int(r[4]) + 255) // 256 * 256 for r in rows]
     except (ValueError, IndexError):
         return None
-    return (int(mt.group(1)) if mt else 256) * len(rows), blob
+    if not blobs:
+        return None
+    n = int(mt.group(1)) if mt else 256
+    return n * len(rows), max(blobs), n * sum(blobs)
 
 
 def tp_fit(cfg: dict, ctx: int | None = None, par: int | None = None, card: float | None = None) -> dict | None:
@@ -3980,8 +4018,9 @@ def tp_fit(cfg: dict, ctx: int | None = None, par: int | None = None, card: floa
         dense = 0
     res = arg_of(cfg, "--vram-reserve-mib")
     reserve = (int(res) if res and res.isdigit() else 768) * 2 ** 20
-    n, blob = ex
-    need = n * blob + reserve + TP_DRAFT + tp_prompt(cfg) + TP_SPARE
+    n, blob, total = ex
+    prof = arg_of(cfg, "--expert-profile")       # with a ranking each slot has its expert's size, without one the largest
+    need = (total if prof and Path(prof).is_file() else n * blob) + reserve + TP_DRAFT + tp_prompt(cfg) + TP_SPARE
     sessions = 1 if par == 1 else par + 1
 
     def free_at(c: int) -> float:
@@ -4029,8 +4068,8 @@ def make_tp_halves(m: dict, say=print, progress=None) -> bool:
     progress = progress or (lambda *a, **k: None)
     cfg = undo_layout(m["cfg"])
     e = family_of(m)
-    if not e or e.get("geometry") != "qwen4_35b_a3b":
-        raise ValueError("tensor parallel: the Qwen4-35B-A3B family only")
+    if not tp_family(e):
+        raise ValueError("tensor parallel: Qwen4-35B-A3B and Qwen3.8-Flash-Next only")
     rel = release_of(cfg)
     py = rel / ".venv/bin/python"
     py = str(py if py.exists() else sys.executable)
@@ -4055,6 +4094,8 @@ def make_tp_halves(m: dict, say=print, progress=None) -> bool:
             text = out.read()
         if sp.returncode != 0:
             raise RuntimeError("tp_shard: " + (text.strip().splitlines() or ["failed"])[-1])
+    rt = Path(arg_of(cfg, "--mtp")) if arg_of(cfg, "--mtp") else None
+    own_rt = rt is not None and not rt.is_relative_to(arg_of(cfg, "--pack"))   # Flash-Next's: not from the model's file
     for i in (0, 1):
         pk = Path(h["pack"][i])
         if not (pk / "native_experts.txt").is_file():
@@ -4064,11 +4105,18 @@ def make_tp_halves(m: dict, say=print, progress=None) -> bool:
                                 *(e.get("pack_args") or [])], cwd=str(rel), capture_output=True, text=True)
             if r.returncode != 0:
                 raise RuntimeError(f"the pack of half {i}: " + ((r.stderr or r.stdout).strip().splitlines() or ["failed"])[-1])
-        if h["mtp"][i] and not (Path(h["mtp"][i]) / "dense.txt").is_file():
+        if h["mtp"][i] and not own_rt and not (Path(h["mtp"][i]) / "dense.txt").is_file():
             say(f"{m['id']}: the MTP draft layer of half {i}")
             progress(f"the MTP draft layer of half {i + 1} of 2")
             if geometry_mtp(rel, h["native"][i], pk, say) is None:
                 raise RuntimeError(f"no MTP draft layer for half {i}")
+    if own_rt and not all((Path(x) / "dense.txt").is_file() for x in h["mtp"]):
+        say(f"{m['id']}: the MTP draft layer's halves")
+        progress("the MTP draft layer's halves")
+        r = subprocess.run([py, str(rel / "tools/mtp_rt_half.py"), "--rt", str(rt), "--out", *h["mtp"]], cwd=str(rel),
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("the draft layer's halves: " + ((r.stderr or r.stdout).strip().splitlines() or ["failed"])[-1])
     say(f"{m['id']}: the tensor layout's halves are ready")
     return True
 
@@ -4114,20 +4162,29 @@ def undo_layout(cfg: dict) -> dict:
             env.pop(key, None)
         else:
             env[key] = old
+    if rs.get("shared"):
+        cfg.setdefault("xeway", {})["shared_restore"] = rs["shared"]
     return cfg
 
 
 def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = None,
                cards: list[str] | None = None) -> dict:
     """A copy of one-card config `cfg` in `layout` (layout_style "any") on `cards` (None: every card, its own first):
-    a copy on each, a layer split over all of them, or the helper layout (two cards)."""
+    a copy on each, a layer split over all of them, or the helper layout (two cards).  A config that is a split itself
+    (Flash-Next's) takes "tensor" only; undone it is that split again, its shared pass with it."""
     cfg = undo_layout(cfg)
     if layout == "one":
         return cfg
+    base = layout_style(cfg)
+    if base == "split":
+        if layout != "tensor":
+            raise ValueError("a config that is a layer split itself takes the tensor layout only")
+        cfg = all_cards_cfg(cfg)
+        cards = cards or cards_of(cfg)
     given = cards
     cards, have = _layout_cards(cfg, cards)
     first, second = cards[0], cards[1]
-    rs: dict = {"args": {}, "keys": {}, "env": {}}
+    rs: dict = {"args": {}, "keys": {}, "env": {}, **({"base": base} if base != "any" else {})}
 
     def arg(flag, val):
         rs["args"].setdefault(flag, arg_of(cfg, flag))
@@ -4143,7 +4200,10 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
     def env(k, val):
         e = cfg.setdefault("env", {})
         rs["env"].setdefault(k, e.get(k))
-        e[k] = val
+        if val is None:
+            e.pop(k, None)
+        else:
+            e[k] = val
 
     def own_state(tag):                     # each layout learns and saves its own expert ranking and conversations
         for flag in ("--expert-profile-save", "--conversation-save"):
@@ -4220,7 +4280,7 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         # rows) (the config's "parallel" stays: the slots run on both cards)
         cache = release_has(cfg, "tensor-cache")
         save = cache and release_has(cfg, "tensor-save")
-        for flag in ("--batch", "--batch-groups", "--layer-split", "--split-device") + \
+        for flag in ("--batch", "--batch-groups", "--layer-split", "--split-device", "--vram-reserve-later-mib") + \
                 (() if cache else ("--conversation-cache-slots", "--conversation-cache-min-tokens")) + \
                 (() if save else ("--conversation-save", "--conversation-save-mib")):
             arg(flag, None)
@@ -4234,6 +4294,12 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
                 arg("--vram-reserve-mib", "512")       # (back with the pictures when the layout is undone)
             else:
                 set_arg(cfg, "--vram-reserve-mib", "512")   # left from pictures turned off: of no use anywhere
+        if base == "split":                  # what a split alone has: its point, and the shared pass
+            key("layer_split", None)
+            if (cfg.get("xeway") or {}).get("shared_restore"):
+                rs["shared"] = cfg["xeway"].pop("shared_restore")
+                for k in ("STRATA_SHARE", "STRATA_SHARE_PIECE"):
+                    env(k, None)
         key("images", None)
         key("gpu_pci", first)
         if len(pairs) == 1:
@@ -4309,15 +4375,32 @@ def set_layout(m: dict, layout: str, split_at=None, helper_mib: int | None = Non
     bak = path.with_suffix(".json.bak-pre-xeway-settings")
     if not bak.exists():
         bak.write_text(path.read_text())
+    if layout == "tensor" and layout_style(cfg) == "split":
+        new = layout_cfg(cfg, "tensor", cards=cards)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(new, indent=2))
+        tmp.replace(path)
+        m["cfg"] = new
+        return
+    before = path.read_text()
+    if layout_style(cfg) == "split" and arg_of(cfg, "--tp-device"):      # off the tensor layout: its split again first
+        cfg = undo_layout(cfg)
+        path.write_text(json.dumps(cfg, indent=2))
+        m["cfg"] = cfg
     if shared_on(cfg) and layout != "split":     # the shared pass is a split's: off before the layout changes
         save_shared(m, False)
         cfg = m["cfg"]
     if layout_style(cfg) == "split":
-        if layout == "one":
-            save_run_settings(m, gpus=1)
-        else:
-            save_run_settings(m, gpus=len(cards) if cards else gpus_of(all_cards_cfg(cfg)), cards=cards,
-                              split_at=split_at)
+        try:
+            if layout == "one":
+                save_run_settings(m, gpus=1)
+            else:
+                save_run_settings(m, gpus=len(cards) if cards else gpus_of(all_cards_cfg(cfg)), cards=cards,
+                                  split_at=split_at)
+        except ValueError:
+            path.write_text(before)
+            m["cfg"] = json.loads(before)
+            raise
         return
     new = plain_ram_cfg({**m, "cfg": layout_cfg(cfg, layout, split_at, helper_mib, cards)})
     tmp = path.with_suffix(".json.tmp")
@@ -4469,6 +4552,107 @@ KV_WORDS = {"fp16": "the reference: the attention cache as the model computes it
             "q4_0": "less accurate (4 bits after a rotation), half int8's memory: more context",
             "k8v4": "less accurate (8-bit keys keep the attention scores, 4-bit values), between int8 and q4_0"}
 
+# ---- the GPU compiler: Intel's graphics compiler (IGC) turns the engine's kernels into the card's machine code at the
+# first start, and its version changes their speed.  Measured 2026-12-12 on Flash-Next UD-IQ3_XXS, two B70s, the same
+# driver (26.44): 2.41.16 decodes a chat at 72.7 tok/s against 60.1 with the 2.43.9 that came with the driver.  That was
+# one kernel, and engines from 2026-12-12 time both its forms at the start (native_expert_form_tune): 73.6 with 2.43.9.
+# So it is for older releases and for the next compiler that slows something down.  Qwen4 on one card had gained from
+# that driver: a setting for each model, not for the machine.  A config that names a
+# version runs on XeWay's own copy of it (the package it came from may be removed), put before the system's by
+# "lib_dirs", and keeps its compiled kernels in folders of its own: the kernel cache is keyed by the driver's version,
+# not the compiler's, so in a shared one an engine would load the other compiler's kernels.
+IGC_DIR = Path.home() / ".local/share/xestrata/igc"           # VERSION/: a compiler's libraries
+IGC_CACHE = Path.home() / ".cache/xeway/igc"                  # VERSION/{sycl,neo}: the kernels it compiled
+IGC_FILES = ("libigc.so.2*", "libigdfcl.so.2*", "libiga64.so.2*", "libopencl-clang*.so.*", "libigc-clang*.so.*")
+IGC_ENV = {"SYCL_CACHE_DIR": "sycl", "NEO_CACHE_DIR": "neo"}
+
+
+def igc_version(folder: Path) -> str | None:
+    """The version of the GPU compiler in `folder`, from its library's file name (libigc.so.2.41.16+0: "2.41.16");
+    None where the folder has not all it takes to compile."""
+    import re
+    if not all((folder / f).exists() for f in ("libigc.so.2", "libigdfcl.so.2", "libiga64.so.2")):
+        return None
+    got = re.match(r"libigc\.so\.(\d+\.\d+\.\d+)", (folder / "libigc.so.2").resolve().name)
+    return got.group(1) if got else None
+
+
+def installed_compilers() -> list[tuple[str, Path]]:
+    """The machine's GPU compilers as (version, folder), in the loader's order: the first is the one programs get."""
+    import re
+    try:
+        text = subprocess.run(["ldconfig", "-p"], text=True, capture_output=True, timeout=10,
+                              env=dict(os.environ, PATH=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out: list[tuple[str, Path]] = []
+    for path in re.findall(r"^\s*libigc\.so\.2 .*=> (\S+)$", text, re.M):
+        ver = igc_version(Path(path).parent)
+        if ver and ver not in [v for v, _ in out]:
+            out.append((ver, Path(path).parent))
+    return out
+
+
+def compilers() -> tuple[str | None, dict[str, Path]]:
+    """(the version programs get by default, {version: folder} of every other one that can be chosen: kept or installed)"""
+    inst = installed_compilers()
+    other = dict(inst[1:])
+    for d in sorted(IGC_DIR.iterdir()) if IGC_DIR.is_dir() else []:
+        if igc_version(d) == d.name:
+            other[d.name] = d
+    return (inst[0][0] if inst else None), other
+
+
+def compiler_of(cfg: dict) -> str | None:
+    """The GPU compiler version a config names; None: the system's."""
+    return (cfg.get("xeway") or {}).get("gpu_compiler")
+
+
+def keep_compiler(ver: str) -> Path:
+    """XeWay's own copy of GPU compiler `ver`, made from the installed one when there is none yet."""
+    dst = IGC_DIR / ver
+    if igc_version(dst) == ver:
+        return dst
+    src = compilers()[1].get(ver)
+    if src is None:
+        raise ValueError(f"GPU compiler {ver} is not on this machine")
+    tmp = IGC_DIR / f".{ver}.tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    for pat in IGC_FILES:
+        for f in src.glob(pat):
+            shutil.copy2(f, tmp / f.name, follow_symlinks=False)
+    if igc_version(tmp) != ver:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise ValueError(f"GPU compiler {ver} in {src} could not be copied whole")
+    shutil.rmtree(dst, ignore_errors=True)
+    tmp.rename(dst)
+    return dst
+
+
+def compiler_cfg(cfg: dict, ver: str | None) -> None:
+    """Config `cfg` set to compile with GPU compiler `ver` (None: the system's); what else it carries is left."""
+    own = str(IGC_DIR) + os.sep
+    dirs = [d for d in cfg.get("lib_dirs") or [] if not str(d).startswith(own)]
+    env = cfg.setdefault("env", {})
+    for k in IGC_ENV:
+        if str(env.get(k, "")).startswith(str(IGC_CACHE) + os.sep):
+            del env[k]
+    if ver is None:
+        (cfg.get("xeway") or {}).pop("gpu_compiler", None)
+    else:
+        dirs.insert(0, str(keep_compiler(ver)))
+        for k, sub in IGC_ENV.items():
+            d = IGC_CACHE / ver / sub
+            d.mkdir(parents=True, exist_ok=True)
+            env[k] = str(d)
+        cfg.setdefault("xeway", {})["gpu_compiler"] = ver
+    if dirs:
+        cfg["lib_dirs"] = dirs
+    else:
+        cfg.pop("lib_dirs", None)
+
+
 # ---- engine options: the engine's own switches worth a choice, for the setup's Engine options step (a feature, not
 # hand-written flags).  Each says what it costs in accuracy: "exact" the answers do not change; "bits" no accuracy is
 # traded, but the sums are grouped another way, so a reply can differ in its last bits (at a near tie, now and then
@@ -4515,6 +4699,12 @@ ENGINE_OPTIONS = [
      "values": [None, "auto"], "words": {None: "where they start (default)", "auto": "spare cores"},
      "about": "Moves the engine's helper threads (expert swaps, prompt helpers, the GPU runtime's) to cores the CPU "
               "expert workers do not use. Threads only, never a result."},
+    {"key": "gpu_compiler", "compiler": True, "title": "GPU compiler", "accuracy": "bits", "values": [None],
+     "words": {None: "the system's (default)"},
+     "about": "Which installed version of Intel's graphics compiler builds the engine's GPU programs. Worth a try when "
+              "a driver update made a model slower. Measured 2026-12-12 on Flash-Next (two B70s): releases before "
+              "that day decode 21% faster with 2.41.16 than with 2.43.9, later ones the same with both. The first "
+              "start with another one compiles everything again (about 8 minutes)."},
     {"key": "cache_spread", "flag": "--prompt-cache-spread", "switch": True, "title": "Conversation checkpoints",
      "accuracy": "bits", "values": [False, True], "words": {False: "the most recent (default)", True: "spread back"},
      "about": "Keep a conversation's saved points spread back from its end instead of the most recent: a client that "
@@ -4543,7 +4733,14 @@ def engine_options(cfg: dict) -> list[dict]:
             continue
         if o.get("flag") and listed is not None and o["flag"] not in listed and o["flag"] not in a:
             continue
-        if o.get("switch"):
+        if o.get("compiler"):
+            cur = compiler_of(cfg)
+            default, other = compilers()
+            if not other and cur is None:
+                continue                                  # one compiler on the machine: nothing to choose
+            o = {**o, "values": [None, *sorted(other)],
+                 "words": {None: f"the system's ({default or 'default'})"}}
+        elif o.get("switch"):
             cur = o["flag"] in a
         elif o.get("flag"):
             cur = arg_of(cfg, o["flag"])
@@ -4569,7 +4766,10 @@ def save_options(m: dict, opts: dict) -> None:
             continue
         if v not in o["values"]:
             raise ValueError(f"{o['title']}: one of {', '.join(option_words(o, x) for x in o['values'])}")
-        if o.get("switch"):
+        if o.get("compiler"):
+            if v != o["current"]:
+                compiler_cfg(cfg, v)
+        elif o.get("switch"):
             a = cfg.setdefault("args", [])
             if v and o["flag"] not in a:
                 a.append(o["flag"])
@@ -5449,12 +5649,12 @@ def main(argv: list[str]) -> int:
     if cmd == "set":
         if len(argv) < 5 or argv[3] not in ("port", "alias", "access", "context", "concurrency", "gpus", "card",
                                             "cards", "vision", "apikey", "images", "kv", "flags", "layout", "shared",
-                                            "release", "ple"):
+                                            "release", "ple", "compiler"):
             print("usage: xeway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
                   "concurrency N | gpus N | card xeN | cards xe0,xe2[,..] | vision off|images|video | "
                   "apikey on|off | images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | "
                   "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]]|tensor|helper[:MiB] | shared on|off | "
-                  "release pin|follow | ple disk|ram")
+                  "release pin|follow | ple disk|ram | compiler default|VERSION")
             return 2
         m = next((m for m in models() if m["id"] == argv[2]), None)
         if m is None:
@@ -5515,6 +5715,12 @@ def main(argv: list[str]) -> int:
                     gib = ple_ram(m["cfg"], model_need(m)) / GiB
                     print(f"the n-gram table (~{gib:.1f} GiB) is read into RAM at the start; it is locked there when "
                           "the locked-memory limit allows (ulimit -l unlimited; LimitMEMLOCK=infinity for a service)")
+            elif what == "compiler":
+                default, other = compilers()
+                if val != "default" and val not in other:
+                    raise ValueError(f"compiler is default (the system's, {default or 'unknown'})"
+                                     + "".join(f" or {v}" for v in sorted(other)))
+                save_options(m, {"gpu_compiler": None if val == "default" else val})
             elif what == "layout":
                 kind, _, num = val.partition(":")
                 if num and not num.replace(",", "").isdigit():
@@ -5548,7 +5754,8 @@ def main(argv: list[str]) -> int:
         print(f"{m['id']}: port {port_of(cfg)}, {'network (0.0.0.0)' if network_of(cfg) else 'this machine only (127.0.0.1)'}, "
               f"aliases {', '.join(cfg.get('aliases') or []) or 'none'}, context {fmt_ctx(ctx_of(cfg))}, "
               f"concurrency {par_of(cfg)}, {gpus_words(gpus_of(cfg))} ({cards_words(cards_of(cfg))}), vision {vision_words(vision_mode(cfg), video_opts(cfg))}"
-              + (f", n-gram table {PLE_WORDS[ple_mode(cfg)]}" if ple_mode(cfg) else ""))
+              + (f", n-gram table {PLE_WORDS[ple_mode(cfg)]}" if ple_mode(cfg) else "")
+              + (f", GPU compiler {compiler_of(cfg)}" if compiler_of(cfg) else ""))
         try:
             ft = tp_fit(cfg)
         except (OSError, ValueError, KeyError):

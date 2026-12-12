@@ -246,7 +246,11 @@ cards, but at six chats the split serves more (about 260 against 315 tok/s). On 
 layout runs a pair on each two cards behind the model's one server, each pair its own chats (as vLLM's data parallel
 over tensor-parallel groups); this has not been run on four cards yet. The first switch cuts the
 model's file in two (`xeway halves ID`, about as much disk again). A start that fails on it goes back to the layer
-split. The router's **Settings** page (`http://HOST:32123/settings`) changes the layout, chats at once and context of
+split. Qwen3.8-Flash-Next has it too, on releases built with its second engine (the features line lists
+`tensor-parallel`): on two B70s with UD-IQ3_XXS one chat decodes at about 97 tok/s against 72 on the split and a 67K prompt
+reads at 1,750 tok/s against 2,400; every expert has to fit on the cards, so 128K is one chat at a time.
+
+The router's **Settings** page (`http://HOST:32123/settings`) changes the layout, chats at once and context of
 each model from a browser, as the UI's setup does.
 
 A model starts from the newest release whose engine is the same as its own, byte for byte (only the server and the web
@@ -257,6 +261,7 @@ xeway set ID context 128k          # tokens of context per chat
 xeway set ID concurrency 4         # chats served at the same time
 xeway set ID gpus 2                # run on one card or split across 2 (or more) cards
 xeway set ID layout split:20       # one | replicas | split[:LAYER[,LAYER..]] | tensor | helper[:MiB]
+xeway set ID compiler 2.41.16      # another installed version of Intel's GPU compiler (default: the system's)
 xeway set ID shared on             # a split's shared pass: prompts read while the other chats keep decoding
 xeway set ID cards xe0,xe2         # which cards a split or a copy per card uses (the first holds the first layers)
 xeway set ID card xe1              # which card a one-card model uses

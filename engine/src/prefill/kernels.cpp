@@ -1009,6 +1009,7 @@ template <class F> void gdn_dispatch(int64_t h_k, int64_t h_v, const char* what,
     else if (h_k == 16 && h_v == 32) f(Gdn<16, 32>{});
     else if (h_k == 16 && h_v == 16) f(Gdn<16, 16>{});
     else if (h_k == 8 && h_v == 16) f(Gdn<8, 16>{});   // one GPU's half of Qwen4-35B-A3B (tensor parallel)
+    else if (h_k == 8 && h_v == 24) f(Gdn<8, 24>{});   // one GPU's half of Qwen3.8-Flash-Next (tensor parallel)
     else throw core::DeviceError(std::string(what) + ": no kernels for " + std::to_string(h_k) + " key and " +
                                  std::to_string(h_v) + " value heads");
 }

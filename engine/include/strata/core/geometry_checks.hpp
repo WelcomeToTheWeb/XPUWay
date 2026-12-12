@@ -20,9 +20,10 @@ inline constexpr const ModelGeometry& g = kCompiledGeometry;
 // ---- held fixed: the same in every published Qwen3-Next / 3.5 / 3.6 config and in Flash-Next; the kernels unroll them
 static_assert(g.ssm_state_size == 128,
               "geometry: ssm.state_size must be 128 (the GDN kernels: 4 rows a lane, 128-thread blocks, 32x32 state tiles)");
-static_assert(g.ssm_k_heads == 16 || (g.ssm_k_heads == 8 && g.ssm_v_heads == 16),
-              "geometry: ssm.group_count must be 16, or 8 with 16 value heads (the GDN kernels' instantiated shapes; "
-              "8/16 is one GPU's half of Qwen4-35B-A3B in the tensor-parallel layout)");
+static_assert(g.ssm_k_heads == 16 || (g.ssm_k_heads == 8 && (g.ssm_v_heads == 16 || g.ssm_v_heads == 24)),
+              "geometry: ssm.group_count must be 16, or 8 with 16 or 24 value heads (the GDN kernels' instantiated "
+              "shapes; 8/16 and 8/24 are one GPU's halves of Qwen4-35B-A3B and Qwen3.8-Flash-Next in the "
+              "tensor-parallel layout)");
 static_assert(g.ssm_d_conv == 4, "geometry: ssm.conv_kernel must be 4 (3 history taps and 4 weights are unrolled)");
 static_assert(g.head_dim == 256,
               "geometry: attention.key_length must be 256 (the QSA decode: one work-item a dimension, 4 warps x 64)");

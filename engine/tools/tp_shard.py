@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Cut a qwen4exp GGUF (Qwen4-35B-A3B) into the two halves of the tensor-parallel layout.
+"""Cut a qwen4exp GGUF (Qwen4-35B-A3B, Qwen3.8-Flash-Next) into the two halves of the tensor-parallel layout.
 
 Each GPU of the layout runs every layer on half of every projection's width: half the attention heads (and its KV
 head), half the GDN heads (with their conv channels and state), half of every expert's and the shared expert's FFN
 width.  Its half is an ordinary GGUF whose metadata says the halved shape, so the engine built for the halved geometry
-(-DSTRATA_GEOMETRY=qwen4_35b_a3b_tp2) loads it with its usual loaders; the window adds the two GPUs' partial sums
+(-DSTRATA_GEOMETRY=qwen4_35b_a3b_tp2 or flash_next_tp2) loads it with its usual loaders; the window adds the two GPUs' partial sums
 after each mixer and FFN (kernels/tp_exchange.hpp).
 
   tp_shard.py SRC-00001-of-0000N.gguf OUTDIR      writes OUTDIR/tp2-r0/ and OUTDIR/tp2-r1/ (every shard of SRC)
@@ -97,6 +97,13 @@ def rule(name: str, shape: list[int], s: Shape, c: int):
                         heads_rows(vh, s.ds, 2 * qk + vd))
     if t == "ssm_beta_alpha.weight":
         return "rows", vh + [s.hv + h for h in vh]
+    # Flash-Next's files keep the gate and the two step projections as tensors of their own
+    if t == "attn_qkv.weight":
+        return "rows", heads_rows(kh, s.ds) + heads_rows(kh, s.ds, qk) + heads_rows(vh, s.ds, 2 * qk)
+    if t == "attn_gate.weight":
+        return "rows", heads_rows(vh, s.ds)
+    if t in ("ssm_alpha.weight", "ssm_beta.weight"):
+        return "rows", vh
     if t == "ssm_conv1d.weight":   # [d_conv, channels]: a row a channel
         return "rows", heads_rows(kh, s.ds) + heads_rows(kh, s.ds, qk) + heads_rows(vh, s.ds, 2 * qk)
     if t in ("ssm_a", "ssm_dt.bias"):

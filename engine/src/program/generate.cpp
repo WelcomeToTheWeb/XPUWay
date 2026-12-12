@@ -5017,7 +5017,7 @@ int main(int argc, char** argv) {
         o.no_prefill_borrow = true;   // each prompt path its own buffers: both GPUs' caches keep every expert
         if (strata::core::kCompiledGeometry.n_head_kv * strata::core::kCompiledGeometry.head_dim != 256) {
             std::fprintf(stderr, "xestrata generate: --tp-pack needs the engine built for a halved geometry "
-                                 "(-DSTRATA_GEOMETRY=qwen4_35b_a3b_tp2)\n");
+                                 "(-DSTRATA_GEOMETRY=qwen4_35b_a3b_tp2 or flash_next_tp2)\n");
             return 2;
         }
         int tdev = -1;

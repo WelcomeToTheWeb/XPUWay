@@ -10,7 +10,8 @@
 #   BUILD_DIR      the CMake build folder (holds xestrata-engine, xestrata-vision, ...)
 #   TOOLCHAIN_DIR  the DPC++ install the engine was built with (holds lib/libsycl.so.*)
 #   GEOMETRY       the model shape the engine was compiled for (default flash_next)
-#   TP_BUILD_DIR   (environment) a build of the same source for the halved shape (qwen4_35b_a3b_tp2): its engine goes
+#   TP_BUILD_DIR   (environment) a build of the same source for the halved shape (GEOMETRY_tp2: qwen4_35b_a3b_tp2 or
+#                  flash_next_tp2): its engine goes
 #                  in as engine/xestrata-engine-tp2, the tensor layout's (xeway set ID layout tensor)
 set -euo pipefail
 
