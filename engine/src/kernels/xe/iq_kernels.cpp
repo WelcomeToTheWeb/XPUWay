@@ -1712,13 +1712,21 @@ sycl::event launch_native_down_lds(sycl::queue& q, size_t cap_groups, const unsi
 // default kernels).  The window's entries' q8_1 rows are read once into local memory instead of by every weight row
 // (upstream f7eaf2de's STRATA_EXPDEC idea): B70 decode +0.8..+1.1% at 1K and 32K (two A/B runs), RTX 4070 equal.
 // STRATA_EXP_MODE=<another value> (0): the default kernels; upstream's modes 1-7 are gfx906's and not here.
-bool exp_mode8(sycl::queue& q) {
+// Without the switch a format that native_expert_form_tune timed takes the faster of the two: which one that is depends
+// on the GPU compiler (Intel's IGC 2.43.9 made mode 8's IQ3_XXS gate/up 3-5 times slower than 2.41.16 did).
+int exp_mode_env() {
     static const int env = [] {
         const char* v = strata::env_get("EXP_MODE");
         return v != nullptr ? (int) std::strtol(v, nullptr, 10) : -1;
     }();
-    (void) q;
-    return env < 0 || env == 8;
+    return env;
+}
+using ExpertFormKey = std::tuple<int, int, int, int64_t, int64_t>;   // gate, up and down types, n_embd, n_ff
+core::TimedCache<sycl::device, ExpertFormKey, bool> g_expert_forms;  // true: mode 8
+ExpertFormKey expert_form_key(const NativeExpertLayout& L) { return {L.gu_type, L.up_type, L.d_type, L.n_embd, L.n_ff}; }
+bool exp_mode8(sycl::queue& q, const NativeExpertLayout& L) {
+    if (exp_mode_env() >= 0) return exp_mode_env() == 8;
+    return g_expert_forms.get(q.get_device(), expert_form_key(L)).value_or(true);
 }
 
 size_t local_mem_bytes(sycl::queue& q) {
@@ -3834,7 +3842,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // the fused gate/up that writes q8_1 itself)
     const bool had = L.had_block > 0;
     const bool m8 = !(grid_groups > 0 && grid_groups < cap_groups) && !had &&
-                    (mode8_override < 0 ? exp_mode8(q) : mode8_override != 0);
+                    (mode8_override < 0 ? exp_mode8(q, L) : mode8_override != 0);
     const size_t xbytes = (size_t) kEntriesPass * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
     const size_t grid_bytes = L.gu_type == 22 ? sizeof(iq2s_grid) : L.gu_type == 16 ? sizeof(iq2xxs_grid)
                               : L.gu_type == 18 ? sizeof(iq3xxs_grid) : L.gu_type == 21 ? sizeof(iq3s_grid)
@@ -3954,6 +3962,62 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: throw core::DeviceError("native_expert_grouped: down type " + std::to_string(L.d_type));
     }
     sync_if_needed(stream, e, "native_expert_grouped");
+}
+
+void native_expert_form_tune(const NativeExpertLayout& L, void* stream) {
+    const auto one_of = [](int ty, std::initializer_list<int> in) { return std::find(in.begin(), in.end(), ty) != in.end(); };
+    // forced, or a format mode 8 has neither a gate/up nor a down for (native_expert_grouped's fused_gu and lds_down)
+    if (exp_mode_env() >= 0 || L.had_block > 0 ||
+        !(one_of(L.gu_type, {16, 18, 21, 22, 23, nvfp4::kType}) || one_of(L.d_type, {20, 42, nvfp4::kType}))) return;
+    auto& q = queue_for(stream);
+    if (g_expert_forms.get(q.get_device(), expert_form_key(L))) return;
+    // native_expert_latent_a_tune's hits: kEnt routes over kGrp experts, and sets of blobs that together are twice the
+    // device's cache, taken in turn, so that every run reads its blobs from memory as a decode window does
+    constexpr int kGrp = 24, kEnt = 32;
+    const size_t cache = q.get_device().get_info<sycl::info::device::global_mem_cache_size>();
+    const size_t set_bytes = (size_t) kGrp * L.bytes;
+    const int sets = (int) std::min<size_t>(64, 2 * cache / set_bytes + 2);
+    std::vector<void*> allocated;
+    auto alloc = [&](size_t bytes) { void* p = sycl::malloc_device(bytes, q); if (!p) throw core::DeviceError("no VRAM for it"); allocated.push_back(p); return p; };
+    bool mode8 = true;
+    try {
+        auto* blob = static_cast<uint8_t*>(alloc((size_t) sets * set_bytes));
+        auto* ptr = static_cast<unsigned long long*>(alloc((size_t) sets * kGrp * sizeof(unsigned long long)));
+        auto* ints = static_cast<int32_t*>(alloc((kGrp + 1 + 1 + kEnt) * sizeof(int32_t)));   // starts, count, entries
+        const size_t xbytes = (size_t) kEnt * (L.n_embd / 32) * sizeof(block_q8_1);
+        void* x = alloc(xbytes);
+        void* scratch = alloc(native_expert_scratch_bytes(kEnt, L.n_ff));
+        auto* out = static_cast<float*>(alloc((size_t) kEnt * L.n_embd * sizeof(float)));
+        std::vector<unsigned long long> hp((size_t) sets * kGrp);
+        for (size_t b = 0; b < hp.size(); ++b) hp[b] = (unsigned long long) (uintptr_t) (blob + b * L.bytes);
+        std::vector<int32_t> hi(kGrp + 1 + 1 + kEnt);
+        for (int g = 0, e = 0; g <= kGrp; ++g) { hi[(size_t) g] = e; if (g < kGrp) e += g < kEnt - kGrp ? 2 : 1; }
+        hi[kGrp + 1] = kGrp;
+        for (int e = 0; e < kEnt; ++e) hi[(size_t) (kGrp + 2 + e)] = e;
+        q.memset(blob, 0x11, (size_t) sets * set_bytes);
+        q.memset(x, 0x11, xbytes);
+        q.memcpy(ptr, hp.data(), hp.size() * sizeof(unsigned long long));
+        q.memcpy(ints, hi.data(), hi.size() * sizeof(int32_t)).wait_and_throw();
+        int next = 0;
+        std::vector<core::TimedCandidate> tc;
+        for (const int form : {1, 0})
+            tc.push_back({[&, form] {
+                native_expert_grouped(L, ptr + (size_t) next * kGrp, ints, ints + kGrp + 1, ints + kGrp + 2,
+                                      ints + kGrp + 2, kGrp, kEnt, x, scratch, out, stream, 0, form);
+                next = (next + 1) % sets;
+                return true;
+            }});
+        const auto m = core::timed_choice(tc, [&] { q.wait_and_throw(); }, 5, 1.05, 0.1);
+        mode8 = m.pick != 1;
+        std::fprintf(stderr, "xestrata: expert kernels, gate/up type %d, down type %d, width %lld: %s (mode 8 %.0f us, "
+                             "default %.0f us)\n", L.gu_type, L.d_type, (long long) L.n_ff,
+                     mode8 ? "mode 8" : "the default ones", 1e6 * m.seconds[0], 1e6 * m.seconds[1]);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata: timing the expert kernels: %s; mode 8 is used\n", e.what());
+        try { q.wait(); } catch (const std::exception&) {}   // drained for the frees; the failure is said above
+    }
+    for (void* p : allocated) sycl::free(p, q);
+    g_expert_forms.put(q.get_device(), expert_form_key(L), mode8);
 }
 
 namespace {

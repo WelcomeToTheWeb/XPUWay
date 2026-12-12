@@ -209,6 +209,19 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
         }
     }
 
+    // The experts' kernels (mode 8 or the default ones) are captured in a verify graph too: each format timed beforehand
+    if (lay.native && !latent_ && !lay.mixed()) {
+        try {
+            for (const auto& f : lay.fmt)
+                if (!f.had_d && f.gu_type != 30)   // rotated and BF16 experts have one form
+                    strata::kernels::native_expert_form_tune(
+                        strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type), nullptr);
+        } catch (const std::exception& e) {
+            err = std::string("moe window: expert kernel timing: ") + e.what();
+            return false;
+        }
+    }
+
     const uint64_t T = (uint64_t) shape.max_t, N = (uint64_t) shape.n_embd, K = (uint64_t) shape.k;
     bool ok = mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&

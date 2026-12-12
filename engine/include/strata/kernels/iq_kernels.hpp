@@ -185,6 +185,11 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 /// XESTRATA_LATENT_A_ENTRIES force a value.
 void native_expert_latent_a_tune(const NativeExpertLayout& L, void* stream);
 
+/// Times native_expert_grouped's two forms (upstream's mode 8 and the default kernels: the same bits) for this layout on
+/// the stream's device, once, and keeps the faster for its later calls.  Called before a graph that has them is
+/// captured.  XESTRATA_EXP_MODE forces a form: nothing is timed.
+void native_expert_form_tune(const NativeExpertLayout& L, void* stream);
+
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
 

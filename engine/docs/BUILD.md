@@ -153,7 +153,7 @@ One is the routed experts' "mode 8": gate/up, SwiGLU and the q8_1 quantization i
 The other is the hyper-connection read's norm and up projection, with the weights loaded ahead to hide the latency (`src/kernels/xe/fused_gr.cpp`, upstream aaa323fe: 50.9 -> 46.7 µs a read on a V100).
 Both give the default kernels' output bit for bit.
 The read's norm and up are the default on every GPU (Qwen3.8-Flash-Next's decode on the RTX 4070 23.75 -> 24.8 tok/s, the B70 and the RX 9060 XT equal). `XESTRATA_GR_FAST=0` keeps the former kernels.
-Mode 8 is the default on every GPU whose local memory holds it (B70 decode +0.8-1.1% at 1K and 32K, RTX 4070 equal; the idea of upstream f7eaf2de's STRATA_EXPDEC). `XESTRATA_EXP_MODE=0` keeps the former kernels.
+Mode 8 needs its tables in the GPU's local memory (B70 decode +0.8-1.1% at 1K and 32K, RTX 4070 equal; the idea of upstream f7eaf2de's STRATA_EXPDEC). At the start the engine times both forms for each of the model's expert formats and keeps the faster, since the GPU compiler decides it: with Intel's IGC 2.43.9 mode 8's IQ3_XXS gate/up took 254 us against the former kernels' 94 (Flash-Next UD-IQ3_XXS on two B70s: 60 -> 74 tok/s), while its IQ4_XS stayed the faster one. `XESTRATA_EXP_MODE=8` or `=0` forces mode 8 or the former kernels.
 Built with sm_70 code only and run on an RTX 3070, CTest passed its 71 tests with and without them, and the experts' and the read's outputs were the default's bit for bit (on an RX 9060 XT as well).
 
 ### The engine's parts and tests
