@@ -77,6 +77,14 @@ if [ -d "$E/third_party/main/llama.cpp/gguf-py" ]; then
     mkdir -p "$D/third_party/main/llama.cpp"
     rsync -a --exclude __pycache__ "$E/third_party/main/llama.cpp/gguf-py/" "$D/third_party/main/llama.cpp/gguf-py/"
 fi
+# other projects' files the server and the tools load at run time, each folder whole (its license with it): the web
+# page's font, formulas and diagrams, the translation APIs' language detection, strata_inspect.py's reader.  They are in
+# the repository, so a missing one is an error: the page would only fall back in silence.
+for t in outfit katex mermaid py3langid quantscope; do
+    [ -d "$E/third_party/main/$t" ] || { echo "engine/third_party/main/$t is missing" >&2; exit 1; }
+    mkdir -p "$D/third_party/main/$t"
+    rsync -a --exclude __pycache__ --exclude '*.pyc' "$E/third_party/main/$t/" "$D/third_party/main/$t/"
+done
 cp "$E/requirements.txt" "$D/"
 
 echo "release/$N: creating the Python venv ..."
