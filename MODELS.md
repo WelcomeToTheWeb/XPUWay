@@ -90,6 +90,57 @@ needs the second engine build (`release/xeway-1.0-qwen4`), which `./install.sh` 
 | Q8_0 | 60.0 GB | 35.6 GiB | ~ 256K × 1 | ✓ 128K × 6 | 8-bit: 35.6 + 20.3 GiB, two cards |
 | UD-Q8_K_XL | 62.3 GB | 37.7 GiB | ~ 256K × 1 | ✓ 128K × 6 | untested size |
 
+### Qwen4-35B-A3B (ISTA-DASLab GSQ-RCO)
+
+`qwen4-35b-gsq` · by Qwen; GSQ-RCO quants by ISTA-DASLab · [huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · Apache-2.0
+
+The original model in 2.75 to 3.5 bits, each tensor's type chosen by a search; IQ3_XXS scores as the full model in its authors' tests; pictures and video.
+
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| IQ2_S | 35.1 GB | 12.5 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 2.75 bits, the smallest: 12.5 + 20.3 GiB (n-gram table) |
+| IQ3_XXS | 37.3 GB | 14.5 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3.25 bits, its authors' best: 14.5 + 20.3 GiB |
+| IQ3_S | 38.4 GB | 15.5 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3.5 bits: 15.5 + 20.3 GiB |
+
+Every size uses the repository's one Q8_0 n-gram table (21.8 GB of the download). It is the same file as in Unsloth's
+Q6 and Q8_0 sizes, so it is linked, not downloaded, when one of those is installed. The repository's fourth size,
+Q2_K_XL, is not offered: the engine has no GPU kernel for one of its layers. Checked from the files' headers; not run
+on a GPU yet.
+
+### Swift Qwen4-35B-A3B (UkisAI)
+
+`qwen4-35b-swift` · by UkisAI's fine-tune of Qwen4-35B-A3B, Unsloth's quantization recipe · [huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF) · Apache-2.0
+
+Thinks shorter (about half the thinking tokens on Terminal-Bench 2.1 by its authors' numbers, its scores at or above the original's in most tests); made for effort xhigh; pictures and video.
+
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| IQ2_XXS | 23.4 GB | 11.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| IQ2_S | 25.5 GB | 13.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| Q2_K_XL | 27.7 GB | 15.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| IQ3_XXS | 28.7 GB | 16.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit i-quant: 16.0 + 10.7 GiB (n-gram table) |
+| IQ3_S | 29.8 GB | 17.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| Q3_K_XL | 30.9 GB | 18.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| IQ4_XS | 32.0 GB | 19.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | ~4-bit i-quant: 19.1 + 10.7 GiB |
+| IQ4_NL | 33.1 GB | 20.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| Q4_K_S | 34.2 GB | 21.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| Q4_K_M | 35.2 GB | 22.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| Q4_K_XL | 36.2 GB | 23.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 4-bit, its authors' everyday pick: 23.0 + 10.7 GiB |
+| Q5_K_S | 41.3 GB | 24.1 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| Q5_K_M | 42.4 GB | 25.2 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| Q5_K_XL | 43.2 GB | 25.9 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 5-bit: 25.9 + 14.3 GiB |
+| Q6_K | 50.9 GB | 27.2 GiB | ✓ 256K × 1 | ✓ 128K × 6 | untested size |
+| Q6_K_XL | 52.2 GB | 28.4 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 6-bit: 28.4 + 20.3 GiB |
+| Q8_0 | 60.0 GB | 35.6 GiB | ~ 256K × 1 | ✓ 128K × 6 | 8-bit: 35.6 + 20.3 GiB, two cards |
+| Q8_K_XL | 62.3 GB | 37.7 GiB | ~ 256K × 1 | ✓ 128K × 6 | untested size |
+
+The n-gram tables are Unsloth's own files: they are linked when an Unsloth size with the same table is installed.
+Checked from the files' headers; not run on a GPU yet.
+
 ### Qwen4-35B-A3B Uncensored (AtomicChat)
 
 `qwen4-35b-atomicchat` · by Qwen; AtomicChat's abliterated quantizations · [huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · Apache-2.0

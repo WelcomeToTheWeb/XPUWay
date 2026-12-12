@@ -1499,7 +1499,9 @@ KV_SHARE_MAX = 0.30       # past this the KV eats the expert cache noticeably
 # The families XeWay can fetch sizes of.  "pattern" picks a size's shards out of the repository's file list; "ple":
 # where the per-layer token table is (the same file in every size, read from the SSD, not held in memory): "last" = its
 # own last shard, or its size in GiB (in whichever shard: write_config finds it by its tensor), or a size per quant
-# ({tier: GiB, "*": the rest}) where the table is quantized with the size (ple_bytes).  "max_par": the
+# ({tier: GiB, "*": the rest}) where the table is quantized with the size (ple_bytes).  "table": the repository's path
+# of a last shard it keeps once for every size, saved beside each size's own shards under the last shard's name.
+# "max_par": the
 # concurrency recommended at most (Hy4: Strata offers no batch slots for it - settable, untested).  "kv_token": KV bytes a token (Qwen: 12 full-attention layers of
 # 2 int8 heads, setup.py's ~2.8 GB at 200K; Hy4: 12 of 42 layers full MLA, 576 + a 128 indexer key, fp16 - the other
 # 30 keep 512 tokens); "seq_gib": the state each running request keeps besides (Qwen's linear-attention layers).
@@ -1637,6 +1639,44 @@ CATALOG = [
      "quants": {"AD-IQ3_S": "3-bit i-quant: 29.0 GiB with the token table", "AD-IQ4_XS": "~4-bit: 33.0 GiB",
                 "AD-Q4_K_M": "4-bit: 35.9 GiB", "AD-Q5_K_M": "5-bit: 40.7 GiB", "AD-Q6_K": "6-bit: 50.4 GiB",
                 "Q8_0": "8-bit: 55.9 GiB"}},
+    # ISTA-DASLab's files are shard 1 of 2 alone: the n-gram table, shard 2, is one file for every size, in ngram/
+    # ("table").  Its Q8_0 table is the one in Unsloth's Q8_0 and Q6 files (the same sha256), so it is linked where one
+    # of those is here; the BF16 one (41 GB) is twice the size, and UkisAI measured no difference in KLD between them
+    # on their GSQ-RCO files of the same allocations.  Not its Q2_K_XL: layer 12's down rows are IQ1_S, which the
+    # engine has no GPU kernel for (xestrata-engine --check-model, 2026-12-12).
+    {"family": "qwen4-35b-gsq", "group": "qwen4", "title": "Qwen4-35B-A3B (ISTA-DASLab GSQ-RCO)", "arch": "qwen",
+     "kind": "gguf", "by": "Qwen; GSQ-RCO quants by ISTA-DASLab", "engine": "unsloth", "geometry": "qwen4_35b_a3b",
+     "about": "the original model in 2.75 to 3.5 bits, each tensor's type chosen by a search; IQ3_XXS scores as the "
+              "full model in its authors' tests; pictures and video",
+     "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+     "pattern": r"^Qwen4-35B-A3B-GSQ-RCO-(?P<tier>IQ2_S|IQ3_XXS|IQ3_S)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "table": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+     "dir": "ista-Qwen4-35B-A3B-GSQ-RCO-{tier}", "pack": "ista-qwen4-35b-a3b-gsq-rco-{tl}",
+     "pack_args": ["--compat-bf16"],
+     "id": "xeway-qwen4-35b-a3b-gsq-{tl}", "ple": "last", "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
+     "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "ista-Qwen4-35B-A3B-GSQ-RCO-",
+     "license": "Apache-2.0",
+     "mmproj": {"repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "path": "mmproj-Qwen4-35B-A3B-BF16.gguf"},
+     "quants": {"IQ2_S": "2.75 bits, the smallest: 12.5 + 20.3 GiB (n-gram table)",
+                "IQ3_XXS": "3.25 bits, its authors' best: 14.5 + 20.3 GiB",
+                "IQ3_S": "3.5 bits: 15.5 + 20.3 GiB"}},
+    # UkisAI's Swift of Qwen4: the sizes in folders, each with its table (IQ4_NL, Q5_1 or Q8_0: Unsloth's own files,
+    # linked where they are here).  The repository's GSQ-RCO files at its top level have no table and are not offered.
+    {"family": "qwen4-35b-swift", "group": "qwen4", "title": "Swift Qwen4-35B-A3B (UkisAI)", "arch": "qwen",
+     "kind": "gguf", "by": "UkisAI's fine-tune of Qwen4-35B-A3B, Unsloth's quantization recipe", "engine": "unsloth",
+     "geometry": "qwen4_35b_a3b",
+     "about": "thinks shorter (about half the thinking tokens on Terminal-Bench 2.1 by its authors' numbers, its "
+              "scores at or above the original's in most tests); made for effort xhigh; pictures and video",
+     "repo": "ukisai/Swift-Qwen4-35B-A3B-GGUF",
+     "pattern": r"^(?P<tier>[A-Z0-9_]+)/Swift-Qwen4-35B-A3B-(?P=tier)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "dir": "ukisai-Swift-Qwen4-35B-A3B-{tier}", "pack": "ukisai-swift-qwen4-35b-a3b-{tl}",
+     "pack_args": ["--compat-bf16"],
+     "id": "xeway-qwen4-35b-a3b-swift-{tl}", "ple": "last", "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
+     "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "Swift-Qwen4-35B-A3B-", "license": "Apache-2.0",
+     "mmproj": {"repo": "ukisai/Swift-Qwen4-35B-A3B-GGUF", "path": "mmproj-BF16.gguf"},
+     "quants": {"IQ3_XXS": "3-bit i-quant: 16.0 + 10.7 GiB (n-gram table)", "IQ4_XS": "~4-bit i-quant: 19.1 + 10.7 GiB",
+                "Q4_K_XL": "4-bit, its authors' everyday pick: 23.0 + 10.7 GiB", "Q5_K_XL": "5-bit: 25.9 + 14.3 GiB",
+                "Q6_K_XL": "6-bit: 28.4 + 20.3 GiB", "Q8_0": "8-bit: 35.6 + 20.3 GiB, two cards"}},
     # ---- Hy4-Flash (Project Maya): XeWay's own path (the engine's hy_v4 kernels; the Maya quants are peasantsmith's)
     {"family": "hy4-maya", "group": "hy4", "title": "Hy4-Flash Maya (peasantsmith)", "arch": "hy4", "kind": "gguf",
      "by": "peasantsmith's Maya quantizations of Hy4-Flash", "engine": "(XeWay: hy_v4 kernels)",
@@ -1756,7 +1796,7 @@ GROUPS = [("qwen38", "Qwen 3.8 Flash-Next", "the 512-expert MoE: 66-94 GB, one o
           ("sensenova", "SenseNova-Loop-9B", "9B dense, a 32-layer loop run 56 times, 512K, text and images"),
           ("qwen36", "Qwen3.6-35B-A3B", "35B, 3B active: one card, or two (layer split); MTP drafts; up to 256K"),
           ("qwen4", "Qwen4-35B-A3B", "Flash-Next's architecture at 35B-A3B: one card, MTP, pictures + video; "
-                                     "Unsloth and AtomicChat (uncensored)")]
+                                     "Unsloth, ISTA-DASLab, Swift, AtomicChat (uncensored)")]
 
 
 def variants(group: str) -> list[dict]:
@@ -1890,8 +1930,15 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
         t = tiers.setdefault((sub, tier), {"tier": tier, "sub": sub, "dir": dirn, "n": n, "files": []})
         t["files"].append({"path": f["path"], "name": f["path"].rsplit("/", 1)[-1], "i": i,
                            "size": int(f.get("size") or 0), "sha256": (f.get("lfs") or {}).get("oid")})
+    table = next((f for f in files if f["path"] == e["table"]), None) if e.get("table") else None
     out = []
     for t in tiers.values():
+        if table is not None and t["files"] and not any(x["i"] == t["n"] for x in t["files"]):
+            # the last shard every size shares ("table"), under the name the engine looks for beside the first
+            x = t["files"][0]
+            t["files"].append({"path": table["path"], "i": t["n"], "name": x["name"].replace(
+                f"-{x['i']:05d}-of-", f"-{t['n']:05d}-of-"), "size": int(table.get("size") or 0),
+                "sha256": (table.get("lfs") or {}).get("oid")})
         t["files"].sort(key=lambda x: x["i"])
         if len(t["files"]) != t["n"]:            # an incomplete upload
             continue
@@ -2408,10 +2455,23 @@ def extra_files(e: dict, t: dict) -> list[dict]:
     return out
 
 
+def recorded_copy(sha256: str | None, size: int) -> Path | None:
+    """A file of any installed model with this sha256, by the folders' download records (the n-gram table of Qwen4 is
+    the same file in several publishers' repositories); None: none here."""
+    if not sha256:
+        return None
+    for rec in sorted(MODELS_DIR.glob(f"*/{SOURCE_FILE}")):
+        for name, x in (source_read(rec.parent).get("files") or {}).items():
+            f = rec.parent / name
+            if x.get("sha256") == sha256 and x.get("size") == size and local_sha256(f) == sha256:
+                return f
+    return None
+
+
 def fetch_plan(e: dict, t: dict) -> dict:
     """What a fetch of size `t` does: the files to download (its shards, the side files beside a .strata model, its
-    vision encoder and drafter), the shards hard-linked from another size already here (the per-layer table is one file
-    in every size: the same sha256), and the bytes it needs on the disk."""
+    vision encoder and drafter), the shards hard-linked from another size or model already here (the per-layer table is
+    one file in every size: the same sha256), and the bytes it needs on the disk."""
     link, get = {}, []
     for x in t["files"]:
         dst = t["dir"] / x["name"]
@@ -2425,6 +2485,7 @@ def fetch_plan(e: dict, t: dict) -> dict:
                 cand = other["dir"] / y["name"]
                 if y["sha256"] and y["sha256"] == x["sha256"] and cand.is_file() and cand.stat().st_size == y["size"]:
                     src = cand
+        src = src or recorded_copy(x["sha256"], x["size"])
         if src is not None:
             link[x["name"]] = src
         else:
@@ -2764,6 +2825,11 @@ def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
             os.symlink(src.resolve(), t["dir"] / name)
             how = "symlinked"
         say(f"{name}: the same file as {src.parent.name}'s - {how}")
+        # its sha256 goes into this folder's record too: the link keeps the first download's time, which the update
+        # check would take for older than a repository uploaded since
+        sha = local_sha256(src)
+        if sha:
+            source_note(t["dir"], name, sha)
     procs = []
     # every file of the family's repository from the one commit main is at now (a repository changed during the
     # download cannot mix old and new shards), recorded with each file's sha256 (xeway-source.json: update checks)

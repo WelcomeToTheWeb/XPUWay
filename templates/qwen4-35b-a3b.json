@@ -73,7 +73,9 @@
   "template": {
     "families": [
       "qwen4-35b-unsloth",
-      "qwen4-35b-atomicchat"
+      "qwen4-35b-atomicchat",
+      "qwen4-35b-gsq",
+      "qwen4-35b-swift"
     ],
     "arch": "qwen"
   }
