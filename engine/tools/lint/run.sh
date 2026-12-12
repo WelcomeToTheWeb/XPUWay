@@ -127,6 +127,11 @@ fi
   --config-basedir .lint "${css[@]}"
 [ ${#js[@]} -gt 0 ] && run eslint eslint --no-eslintrc -c "$C/eslintrc.js" "${js[@]}"
 for f in "${html[@]}"; do run "tidy $f" tidy -config "$C/tidy.conf" -errors -quiet "$f"; done
+# the web page's catalogs against its text, when the page or a catalog changed (tools/web_i18n.py)
+if [ -n "$(pick '^serve/web/(.*\.(js|html)|locales/.*\.json)$')" ]; then
+  echo "== web catalogs"
+  python3 tools/web_i18n.py || status=1
+fi
 [ ${#text[@]} -gt 0 ] && run codespell codespell --config "$C/codespell.cfg" "${text[@]}"
 for f in "${all[@]}"; do
   [ -f "$f" ] || continue

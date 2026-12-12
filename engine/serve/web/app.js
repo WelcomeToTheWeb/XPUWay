@@ -15,9 +15,6 @@ const SPRITE = "web/sprite.svg";
 const icon = (name, cls = "st-icon") => `<svg class="${cls}" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
-const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
-// a context size: 32768 -> "32K" (powers of two), else like kfmt
-const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));   // memory in binary GB
 
 const store = {
@@ -1368,14 +1365,30 @@ $("cfg-save").addEventListener("click", () => {
 });
 
 // ------------------------------------------------------------------ Markdown (escaped first, then formatted)
+// Bold and italic with * or _, and ~~strike~~. Bold first, its content may hold a single * (so **a *b* c** nests);
+// _ only at a word's edge, so snake_case stays as written.
+function emphasis(s) {
+  // as CommonMark: a marker opens only before a non-space and closes only after one, so 2 * 3 * 4 stays as written
+  return s
+    .replace(/\*\*(?![*\s])((?:[^*\n]|\*(?!\*))*?[^*\s])\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^\w])__(?![_\s])([^_\n]*?[^_\s])__(?!\w)/g, "$1<strong>$2</strong>")
+    .replace(/(^|[^*\w])\*(?![*\s])([^*\n]*?[^*\s])\*(?![*\w])/g, "$1<em>$2</em>")
+    .replace(/(^|[^\w])_(?![_\s])([^_\n]*?[^_\s])_(?!\w)/g, "$1<em>$2</em>")
+    .replace(/~~(?![~\s])([^~\n]*?[^~\s])~~/g, "<del>$1</del>");
+}
 function inline(s) {
-  const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
-  s = esc(s)
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  // the NUL around a stashed code span is the marker set above
+  const codes = [], links = [];
+  // the text's own NUL and SOH go first: they would read as the markers below
+  // eslint-disable-next-line no-control-regex
+  s = s.replace(/[\u0000\u0001]/g, "").replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  // links are set aside before the emphasis, so an _ or * in a URL stays in it; their text is formatted on its own
+  s = emphasis(esc(s).replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, t, u) => {
+    links.push([t, u]);
+    return `\u0001${links.length - 1}\u0001`;
+  }));
+  // the NUL and SOH around a stashed code span and link are the markers set above
+  // eslint-disable-next-line no-control-regex
+  s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => `<a href="${links[+i][1]}" target="_blank" rel="noopener noreferrer">${emphasis(links[+i][0])}</a>`);
   // eslint-disable-next-line no-control-regex
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
 }
@@ -1416,19 +1429,61 @@ function codeBlock(lang, code, complete) {
 }
 function blocks(text) {
   const out = [], lines = text.split("\n");
-  let para = [], list = null;
+  // lists: a stack of the open ones, the outermost first; an item indented 2 or more columns past its list's starts a
+  // list inside the last item, a shallower one goes back out to the list it lines up with
+  let para = [], lists = [];
   const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
-  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join("")}</${list.tag}>`); list = null; };
+  const item = (t) => {
+    const m = t.match(/^\[([ xX])\]\s+(.*)$/);   // a task item: - [ ] or - [x]
+    return m ? `<input type="checkbox" disabled${m[1] === " " ? "" : " checked"}> ${inline(m[2])}` : inline(t);
+  };
+  const listHtml = (L) => `<${L.tag}>${L.items.map((it) => `<li>${item(it.text)}${it.subs.map(listHtml).join("")}</li>`).join("")}</${L.tag}>`;
+  const flushList = () => { if (lists.length) out.push(listHtml(lists[0])); lists = []; };
+  const addItem = (indent, tag, text) => {
+    const top = lists[lists.length - 1];
+    if (top && indent >= top.indent + 2) {                 // deeper: inside the last item
+      const sub = {tag, indent, items: []};
+      top.items[top.items.length - 1].subs.push(sub);
+      lists.push(sub);
+    } else {
+      while (lists.length > 1 && indent < lists[lists.length - 1].indent) lists.pop();
+      const cur = lists[lists.length - 1];
+      if (!cur || cur.tag !== tag) {                        // a new list, or the other kind at the same depth
+        const sub = {tag, indent, items: []};
+        if (lists.length > 1) {
+          lists.pop();
+          const parent = lists[lists.length - 1];
+          parent.items[parent.items.length - 1].subs.push(sub);
+        } else flushList();
+        lists.push(sub);
+      }
+    }
+    lists[lists.length - 1].items.push({text, subs: []});
+  };
+  // a table row's cells: split on |, but not on an escaped \| or one inside a `code span`
+  const cells = (row) => {
+    const r = row.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+    const got = [];
+    let cur = "", tick = false;
+    for (let k = 0; k < r.length; k++) {
+      const c = r[k];
+      if (c === "\\" && r[k + 1] === "|") { cur += "|"; k++; continue; }
+      if (c === "`" && (tick || r.indexOf("`", k + 1) >= 0)) tick = !tick;
+      if (c === "|" && !tick) { got.push(cur); cur = ""; continue; }
+      cur += c;
+    }
+    got.push(cur);
+    return got.map((c) => inline(c.trim()));
+  };
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     let m;
     if (!l.trim()) { flushPara(); flushList(); continue; }
     if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
-    if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
+    if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
     if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
     if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
       flushPara(); flushList();
-      const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
       let html = `<table><thead><tr>${cells(l).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
       i += 2;
       while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
@@ -1436,14 +1491,16 @@ function blocks(text) {
       out.push(html + "</tbody></table>");
       continue;
     }
-    if ((m = l.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
+    if ((m = l.match(/^(\s*)(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
       flushPara();
-      const tag = m[1] ? "ol" : "ul";
-      if (!list || list.tag !== tag) { flushList(); list = {tag, items: []}; }
-      list.items.push(m[2]);
+      addItem(m[1].replace(/\t/g, "    ").length, m[2] ? "ol" : "ul", m[3]);
       continue;
     }
-    if (list && /^\s{2,}\S/.test(l)) { list.items[list.items.length - 1] += " " + l.trim(); continue; }
+    if (lists.length && /^\s{2,}\S/.test(l)) {          // a wrapped line of the last item
+      const L = lists[lists.length - 1];
+      L.items[L.items.length - 1].text += " " + l.trim();
+      continue;
+    }
     flushList();
     para.push(l);
   }
@@ -2189,7 +2246,9 @@ async function readReply(r, rid, signal, onData) {
           seen++;
           const data = line.slice(5).trim();
           if (data === "[DONE]") ended = true;
-          onData(data);
+          try { onData(data); } catch (e) {               // the page's own fault, not the connection's: not fetched again
+            throw Object.assign(e instanceof Error ? e : new Error(String(e)), {fromStream: true});
+          }
         }
       }
     } catch (e) {

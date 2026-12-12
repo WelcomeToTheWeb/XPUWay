@@ -802,7 +802,6 @@ def bench(app, cv, top, bottom, x0, cw) -> None:
 
 
 def bench_detail(app, cv, y, bottom, x0, cw, B, j) -> None:
-    g = app.g
     pr = j.get("progress") or {}
     busy = j.get("status") in ("starting", "running", "stopping")
     cv.segs(y, x0, [(j["id"], "text"), (f"  {j.get('status')}", "accent" if busy else "mute"),
@@ -831,6 +830,7 @@ def bench_detail(app, cv, y, bottom, x0, cw, B, j) -> None:
             cv.segs(y, x0, [(f"{r['variant'][:vw]:<{vw}} ", "text"), (r["error"], "bad")], cw)
             y += 1
             continue
+
         def f(v, fmt="{:.1f}"):
             return fmt.format(v) if isinstance(v, (int, float)) else "-" if v is None else str(v)
         d = r.get("delta")

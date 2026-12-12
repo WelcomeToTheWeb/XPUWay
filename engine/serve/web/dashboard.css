@@ -22,7 +22,6 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 .dash .kpi .l { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--st-ink-muted); white-space: nowrap;
                 overflow: hidden; text-overflow: ellipsis; }
 .dash .kpi .v { font-size: 20px; font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.dash .kpi .v small { font-size: 13px; font-weight: 400; color: var(--st-ink-muted); margin-left: 3px; }
 .dash .kpi .s { font-size: 12px; color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dash .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
 .dash .xpu .top { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 10px; }
@@ -40,11 +39,8 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 .dash .ring svg { width: 120px; height: 120px; transform: rotate(-90deg); }
 .dash .ring .track { stroke: var(--st-surface-2); }
 .dash .ring .lbl { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
-.dash .ring .lbl b { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.dash .ring .lbl span { font-size: 11px; color: var(--st-ink-muted); }
 .dash .bars { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .dash .bar .bl { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
-.dash .bar .bl span:last-child { color: var(--st-ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .dash .track1 { height: 6px; border-radius: 3px; background: var(--st-surface-2); overflow: hidden; margin-top: 3px; }
 .dash .fill { height: 100%; border-radius: 3px; background: var(--st-accent); transition: width .4s; }
 .dash .fill.info { background: var(--st-info); }
@@ -67,10 +63,11 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 .dash .tip { position: absolute; pointer-events: none; background: var(--st-surface); border: 1px solid var(--st-line); box-shadow: var(--st-sh-pop);
              border-radius: 8px; padding: 7px 9px; font-size: 12px; white-space: nowrap; z-index: 3; }
 .dash .tip .tr { display: flex; align-items: center; gap: 6px; }
-.dash .tip .tr b { margin-left: auto; padding-left: 10px; font-variant-numeric: tabular-nums; }
 .dash .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; margin-top: 6px; }
 .dash .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .dash .legend i { width: 10px; height: 10px; border-radius: 3px; }
+.dash .counters { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--st-ink-muted); margin-top: 10px; }
+.dash .counters b { color: var(--st-ink); font-variant-numeric: tabular-nums; }
 .dash .lanes { display: flex; flex-direction: column; gap: 8px; }
 .dash .lane { display: grid; grid-template-columns: 72px 92px minmax(0, 1fr) 120px; gap: 10px; align-items: center; padding: 8px 10px; border-radius: var(--st-r-md);
               background: var(--st-bg); }
@@ -83,15 +80,20 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 .dash .lane .rate { text-align: right; font-variant-numeric: tabular-nums; }
 .dash .lane .rate b { font-size: 18px; font-weight: 600; }
 .dash .lane .rate small { color: var(--st-ink-muted); margin-left: 2px; }
-.dash .counters { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--st-ink-muted); margin-top: 10px; }
-.dash .counters b { color: var(--st-ink); font-variant-numeric: tabular-nums; }
 .dash .sys { display: flex; flex-direction: column; gap: 9px; }
 .dash dl.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 6px 0 0; font-size: 12.5px; }
 .dash dl.kv dt { color: var(--st-ink-muted); }
 .dash dl.kv dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+/* the deeper rules ending on small, b or span come after the plainer ones (stylelint no-descending-specificity); they style other elements, so the order changes nothing */
+.dash .kpi .v small { font-size: 13px; font-weight: 400; color: var(--st-ink-muted); margin-left: 3px; }
+.dash .ring .lbl b { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.dash .ring .lbl span { font-size: 11px; color: var(--st-ink-muted); }
+.dash .bar .bl span:last-child { color: var(--st-ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dash .tip .tr b { margin-left: auto; padding-left: 10px; font-variant-numeric: tabular-nums; }
 /* the Requests part: a row opens its prompt and answer */
 #req-body tr[data-req] { cursor: pointer; }
-#req-body tr[data-req]:hover td, #req-body tr[aria-selected="true"] td { background: var(--st-accent-tint); }
+#req-body tr[aria-selected="true"] td { background: var(--st-accent-tint); }
+#req-body tr[data-req]:hover td { background: var(--st-accent-tint); }
 .req-detail { display: flex; flex-direction: column; gap: var(--st-s-3); min-width: 0; }
 .req-detail .req-head { display: flex; align-items: center; gap: var(--st-s-3); }
 .req-detail .req-head .card-title { font-family: var(--st-font-mono); overflow-wrap: anywhere; }
